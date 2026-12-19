@@ -484,15 +484,12 @@ void build_sidebar(Context& ctx, Painter& painter, const application::AssetCatal
             ctx.section_header(txt.character_section, sidebar_x, curr_y, sidebar.width,
                                kSectionHeaderHeight, style);
         curr_y += kSectionHeaderHeight;
-        if (is_row_visible(curr_y, kSwitchRowHeight))
+        if (is_row_visible(curr_y, kSwitchRowHeight) &&
+            ctx.switch_row(txt.lock_transform, controller.config().lock_transform, sidebar_x,
+                           curr_y, sidebar.width, kSwitchRowHeight, style))
         {
-            if (ctx.switch_row(txt.lock_transform, menu.locked, sidebar_x, curr_y, sidebar.width,
-                               kSwitchRowHeight, style))
-            {
-                controller.config().lock_transform = menu.locked;
-                if (!controller.no_save())
-                    controller.save_config(controller.config_path());
-            }
+            if (!controller.no_save())
+                controller.save_config(controller.config_path());
         }
         curr_y += kSwitchRowHeight;
         if (is_row_visible(curr_y, kSwitchRowHeight))

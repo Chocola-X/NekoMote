@@ -249,7 +249,7 @@ TEST_CASE("Controller drives physics during a held drag without accumulating its
     REQUIRE(value() > held); // releasing injects the opposite impulse on the next tick
 }
 
-TEST_CASE("Controller short click reacts on release but long hold does not react",
+TEST_CASE("Controller distinguishes clicks from drag gestures",
           "[controller][pointer][integration]")
 {
     const fs::path directory = "assets/characters/chocola/date-a";
@@ -271,20 +271,45 @@ TEST_CASE("Controller short click reacts on release but long hold does not react
     const auto point = regions.front()->center;
     using namespace std::chrono_literals;
     const WallpaperController::PointerTime start{1s};
-    c.pointer_press(point, start);
-    REQUIRE(session->reaction_phase() == ReactionPhase::Idle);
     SECTION("short release selects a reaction")
     {
+        c.pointer_press(point, start);
+        REQUIRE(session->reaction_phase() == ReactionPhase::Idle);
         c.pointer_release(point, start + 50ms);
         REQUIRE(session->reaction_phase() == ReactionPhase::Playing);
     }
-    SECTION("long hold translates without triggering a reaction")
+    SECTION("movement outside the click tolerance drags the unlocked model")
     {
+        c.pointer_press(point, start);
         c.pointer_move({point.x + 20, point.y + 30}, start + 350ms);
         c.pointer_release({point.x + 20, point.y + 30}, start + 360ms);
         REQUIRE(session->reaction_phase() == ReactionPhase::Idle);
         REQUIRE(c.origin().x == 20.0f);
         REQUIRE(c.origin().y == 430.0f);
+    }
+    SECTION("locking position and size preserves clicks and suppresses transform gestures")
+    {
+        c.config().lock_transform = true;
+        c.pointer_press(point, start);
+        SECTION("a click with slight motion still triggers a reaction")
+        {
+            c.pointer_move({point.x + 1, point.y}, start + 10ms);
+            c.pointer_release(point, start + 50ms);
+            REQUIRE(session->reaction_phase() == ReactionPhase::Playing);
+        }
+        SECTION("a drag returning to its start stays consumed")
+        {
+            c.pointer_move({point.x + 20, point.y + 30}, start + 10ms);
+            REQUIRE(c.origin().x == 0.0f);
+            REQUIRE(c.origin().y == 400.0f);
+            c.pointer_release(point, start + 50ms);
+            REQUIRE(session->reaction_phase() == ReactionPhase::Idle);
+        }
+        c.zoom_at(point, 1);
+        REQUIRE(c.origin().x == 0.0f);
+        REQUIRE(c.origin().y == 400.0f);
+        REQUIRE(c.scale() == 1.0f);
+        REQUIRE_FALSE(c.config().transform_saved);
     }
 }
 

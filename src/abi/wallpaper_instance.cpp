@@ -141,7 +141,6 @@ nekomote_error WallpaperInstance::set_assets_dir(const std::filesystem::path& di
             config.mute ? application::AudioMode::Disabled : application::AudioMode::Device;
     }
     panel_.fps_limit = config.fps;
-    panel_.locked = config.lock_transform;
     panel_.icon = {};
     panel_.sidebar = {};
     if (config.icon_position_saved)
@@ -955,7 +954,6 @@ void WallpaperInstance::draw_ui(float dt)
         ui::MenuState menu;
         menu.sidebar = panel_.sidebar;
         menu.fps_limit = panel_.fps_limit;
-        menu.locked = panel_.locked;
         menu.muted = panel_.muted;
         menu.volume = panel_.volume;
         menu.volume_dragging = panel_.volume_dragging;
@@ -964,7 +962,6 @@ void WallpaperInstance::draw_ui(float dt)
                               output_height_);
         panel_.sidebar = menu.sidebar;
         panel_.fps_limit = menu.fps_limit;
-        panel_.locked = menu.locked;
         const bool muted_changed = panel_.muted != menu.muted;
         panel_.muted = menu.muted;
         const bool volume_changed = std::abs(panel_.volume - menu.volume) > 0.0001f;
@@ -1005,8 +1002,6 @@ nekomote_error WallpaperInstance::pointer_move(double x, double y,
     }
     const float cx = px - static_cast<float>(output_width_) * .5f;
     const float cy = py - static_cast<float>(output_height_) * .5f;
-    if (panel_.locked)
-        controller_.cancel_pointer_gesture();
     controller_.pointer_move({cx, cy}, now);
     return NEKOMOTE_OK;
 }
@@ -1057,7 +1052,7 @@ void WallpaperInstance::clear_gaze_target()
 
 nekomote_error WallpaperInstance::touch(float x, float y)
 {
-    if (!initialized_ || paused_ || minimized_ || panel_.locked)
+    if (!initialized_ || paused_ || minimized_)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
     ui_context_.mouse_move(x, y);
@@ -1076,7 +1071,7 @@ nekomote_error WallpaperInstance::mouse_button(int button, int action,
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
     ui_context_.mouse_button(button, action);
-    if (ui_captures_mouse() || panel_.locked || paused_ || minimized_)
+    if (ui_captures_mouse() || paused_ || minimized_)
     {
         controller_.cancel_pointer_gesture();
         return NEKOMOTE_OK;
@@ -1100,8 +1095,6 @@ nekomote_error WallpaperInstance::mouse_scroll(double amount)
     presentation_dirty_ = true;
     ui_context_.mouse_scroll(amount);
     if (ui_captures_mouse())
-        return NEKOMOTE_OK;
-    if (panel_.locked)
         return NEKOMOTE_OK;
     controller_.zoom_at({ui_context_.mouse_x() - static_cast<float>(output_width_) * .5f,
                          ui_context_.mouse_y() - static_cast<float>(output_height_) * .5f},

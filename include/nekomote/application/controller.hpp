@@ -170,8 +170,8 @@ class WallpaperController
     float scale() const noexcept;
     using PointerTime = std::chrono::steady_clock::time_point;
     // Positions use centered output pixels, Y down. Hosts forward only events
-    // not consumed by UI. A left click touches on release; held-button movement past 4px drags
-    // immediately.
+    // not consumed by UI. A left click touches on release. Held-button movement past 4px
+    // consumes the click and drags immediately when the transform is unlocked.
     void pointer_press(Vec2 position, PointerTime now = std::chrono::steady_clock::now());
     void pointer_move(Vec2 position, PointerTime now = std::chrono::steady_clock::now());
     void pointer_release(Vec2 position, PointerTime now = std::chrono::steady_clock::now());

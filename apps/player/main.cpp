@@ -531,7 +531,6 @@ struct Surface
 {
     application::WallpaperController* controller;
     GLFWwindow* window;
-    bool locked{false};
     bool paused{false}, minimized{false}, output_unavailable{false};
     bool presentation_dirty{true};
     ui::Context* ui_context{nullptr};
@@ -602,8 +601,6 @@ struct Surface
             s.controller->pointer_leave();
             return;
         }
-        if (s.locked)
-            s.controller->cancel_pointer_gesture();
         s.controller->pointer_move(p);
     }
     static void enter(GLFWwindow* w, int entered) noexcept
@@ -633,7 +630,7 @@ struct Surface
             s.ui_context->mouse_move(x, y);
             s.ui_context->mouse_button(button, action);
         }
-        if (s.captures_mouse() || s.paused || s.minimized || s.locked)
+        if (s.captures_mouse() || s.paused || s.minimized)
         {
             s.controller->cancel_pointer_gesture();
             return;
@@ -656,8 +653,6 @@ struct Surface
             if (s.captures_mouse())
                 return;
         }
-        if (s.locked)
-            return;
         double x = 0, y = 0;
         glfwGetCursorPos(w, &x, &y);
         const auto p = s.point(x, y);
@@ -968,7 +963,6 @@ int run(int argc, char** argv)
         }
     }
     Surface surface{&controller, window.get()};
-    surface.locked = controller.config().lock_transform;
     player::BackendUiRenderer ui_renderer;
     ui::Context ui_context;
     ui::FpsOverlay fps_overlay;
@@ -1405,7 +1399,6 @@ int run(int argc, char** argv)
                 ui::MenuState menu;
                 menu.sidebar = ui_sidebar;
                 menu.fps_limit = current_fps_limit;
-                menu.locked = surface.locked;
                 menu.muted = o.mute;
                 const float previous_volume = controller.config().volume;
                 menu.volume = previous_volume;
@@ -1414,7 +1407,6 @@ int run(int argc, char** argv)
                     ui::build_sidebar(ui_context, *p, controller.catalog(), controller, menu, h);
                 ui_sidebar = menu.sidebar;
                 current_fps_limit = menu.fps_limit;
-                surface.locked = menu.locked;
                 surface.volume_dragging = menu.volume_dragging;
                 const bool muted_changed = o.mute != menu.muted;
                 const bool volume_changed = std::abs(previous_volume - menu.volume) > 0.0001f;

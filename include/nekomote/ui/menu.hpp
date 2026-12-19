@@ -12,7 +12,6 @@ struct MenuState
 {
     SidebarState sidebar{};
     int fps_limit{60};
-    bool locked{false};
     bool muted{false};
     float volume{0.5f};
     bool volume_dragging{false};

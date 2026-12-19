@@ -550,8 +550,9 @@ extern "C"
      * Hosts convert logical pointer positions using their logical/output sizes.
      * UI consumes hits first; remaining model input is centered by the instance.
      * Button convention: 0=left, 1=right. Forward both press and release.
-     * Unconsumed left click touches on release; holding at least 300ms then
-     * moving drags the model. Wheel zooms around the pointer outside UI.
+     * An unconsumed left click touches on release. Held movement past 4 pixels
+     * consumes the click and drags when position and size are unlocked. The
+     * same setting gates wheel zoom around the pointer.
      * Hosts must not also call touch for the same mouse press. Right button
      * is reserved for the desktop and is not required for model control.
      * timestamp_ms is captured when the event is collected, from one monotonic

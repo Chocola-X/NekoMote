@@ -516,14 +516,14 @@ TEST_CASE("Position lock preference persists only after a panel action", "[ui_me
     fixture.ctx.mouse_move(option->x + 20, option->y + 7);
     fixture.ctx.mouse_button(0, 1);
     fixture.render();
-    REQUIRE(fixture.menu.locked);
+    REQUIRE(fixture.controller.config().lock_transform);
     REQUIRE(nekomote::application::WallpaperConfig::load(path).lock_transform);
     fixture.ctx.mouse_button(0, 0);
     fixture.render();
     fixture.controller.set_no_save(true);
     fixture.ctx.mouse_button(0, 1);
     fixture.render();
-    REQUIRE_FALSE(fixture.menu.locked);
+    REQUIRE_FALSE(fixture.controller.config().lock_transform);
     REQUIRE(nekomote::application::WallpaperConfig::load(path).lock_transform);
 }
 

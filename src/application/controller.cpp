@@ -881,7 +881,7 @@ void WallpaperController::pointer_move(Vec2 position, PointerTime now)
         const float dy = position.y - press_position_.y;
         pointer_moved_ =
             pointer_moved_ || dx * dx + dy * dy > kClickMotionTolerance * kClickMotionTolerance;
-        if (pointer_moved_)
+        if (pointer_moved_ && !config_.lock_transform)
         {
             const auto old_origin = origin();
             controller_config_.origin = {old_origin.x + position.x - drag_previous_.x,
@@ -900,7 +900,7 @@ void WallpaperController::pointer_release(Vec2 position, PointerTime now)
         return;
     pointer_move(position, now);
     const bool click = !pointer_moved_;
-    const bool dragged = pointer_moved_;
+    const bool dragged = pointer_moved_ && !config_.lock_transform;
     cancel_pointer_gesture();
     if (dragged)
         persist_character_transform();
@@ -915,6 +915,8 @@ void WallpaperController::cancel_pointer_gesture() noexcept
 
 void WallpaperController::zoom_at(Vec2 position, double wheel_steps)
 {
+    if (config_.lock_transform)
+        return;
     constexpr float kMinimumModelScale = .05f;
     constexpr float kMaximumModelScale = 5.0f;
     constexpr double kWheelScaleFactor = 1.1;
