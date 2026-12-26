@@ -12,3 +12,5 @@ target_link_libraries(nekomote_preview
         nlohmann_json::nlohmann_json)
 
 target_compile_features(nekomote_preview PRIVATE cxx_std_20)
+
+target_include_directories(nekomote_preview PRIVATE ${PROJECT_SOURCE_DIR}/apps)

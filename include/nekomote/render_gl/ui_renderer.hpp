@@ -11,7 +11,7 @@
 namespace nekomote::render_gl
 {
 
-// GPU font atlas texture. Owns a GL R8 texture and uploads glyph bitmaps
+// GPU font atlas texture. Owns a single-channel texture and uploads glyph bitmaps
 // delivered by FontMetrics via callbacks. All GL calls require a current
 // context on the owning graphics thread.
 class FontAtlas
@@ -40,7 +40,7 @@ class FontAtlas
     }
 
   private:
-    std::uint32_t texture_{0};
+    std::uint32_t texture_{0}, format_{0};
     int texture_width_{0};
     int texture_height_{0};
 };

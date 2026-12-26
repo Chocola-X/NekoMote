@@ -1,5 +1,7 @@
 # NekoMote 开发路线图
 
+2026-12-26：共享 GL 渲染器新增桌面 GL 2.x 与 GLES 2.0 路径。独立程序默认协商 GL 版本，Plasma 沿用 Qt 上下文。见 [选择与验证](docs/opengl.md)。
+
 2026-11-17 GPU1：从 `d6a8e38` 为 player、X11、layer-shell 新增进程级 PCI 选卡和硬件枚举。
 保持默认策略及 Plasma 宿主设备，共享宿主核验真实身份；双卡隔离 GL/Vulkan、CPU、
 GL-only 和 GCC10 定向结果见 [验收](docs/gpu-selection-2026-11-17.md)，

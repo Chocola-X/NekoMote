@@ -7,6 +7,7 @@
 #ifndef GLFW_INCLUDE_NONE
 #define GLFW_INCLUDE_NONE
 #endif
+#include <nekomote/graphics_backend.hpp>
 #include <nekomote/image.hpp>
 #include <nekomote/render_frame.hpp>
 #include <nekomote/render_gl/renderer.hpp>
@@ -30,11 +31,6 @@
 
 namespace nekomote::player
 {
-enum class BackendKind
-{
-    OpenGL,
-    Vulkan
-};
 struct BackendView
 {
     float origin_x{0}, origin_y{0}, scale{1};
@@ -58,14 +54,14 @@ struct BackendCapacity
 class BackendRenderer
 {
   public:
-    explicit BackendRenderer(BackendKind kind
+    explicit BackendRenderer(GraphicsBackend kind
 #if defined(NEKOMOTE_HAS_VULKAN)
                              ,
                              const render_vk::DeviceContext* context = nullptr
 #endif
     )
     {
-        if (kind == BackendKind::OpenGL)
+        if (kind != GraphicsBackend::Vulkan)
             gl_ = std::make_unique<render_gl::Renderer>(glfwGetProcAddress);
         else
         {
@@ -203,14 +199,14 @@ class BackendRenderer
 class BackendUiRenderer
 {
   public:
-    bool init(BackendKind kind, int width, int height
+    bool init(GraphicsBackend kind, int width, int height
 #if defined(NEKOMOTE_HAS_VULKAN)
               ,
               const render_vk::DeviceContext* context = nullptr
 #endif
     )
     {
-        if (kind == BackendKind::OpenGL)
+        if (kind != GraphicsBackend::Vulkan)
         {
             gl_ = std::make_unique<render_gl::UiRenderer>();
             return gl_->init(width, height);

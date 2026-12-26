@@ -44,6 +44,8 @@
 #include <utility>
 #include <vector>
 
+#include "glfw_context.hpp"
+
 namespace
 {
 using namespace nekomote;
@@ -63,10 +65,10 @@ struct Options
     bool mute{false}, transparent{false}, fit{false}, no_save{false}, ui_open{false};
     bool show_touch_regions{false};
     bool scale_set{false}, origin_x_set{false}, origin_y_set{false};
-    player::BackendKind backend{player::BackendKind::OpenGL};
+    GraphicsBackend backend{GraphicsBackend::OpenGL};
     bool vulkan() const noexcept
     {
-        return backend == player::BackendKind::Vulkan;
+        return backend == GraphicsBackend::Vulkan;
     }
     std::uint32_t seed{1};
     float scale{1};
@@ -103,8 +105,7 @@ std::optional<Options> options(int argc, char** argv)
         o.model = saved.model_path;
         o.session = saved.session_path;
         o.state = saved.state_path;
-        o.backend =
-            saved.backend == "vulkan" ? player::BackendKind::Vulkan : player::BackendKind::OpenGL;
+        o.backend = graphics_backend(saved.backend).value();
         o.width = static_cast<int>(saved.width);
         o.height = static_cast<int>(saved.height);
     }
@@ -167,13 +168,10 @@ std::optional<Options> options(int argc, char** argv)
             o.show_touch_regions = true;
         else if (key == "--backend")
         {
-            const auto name = value();
-            if (name == "opengl")
-                o.backend = player::BackendKind::OpenGL;
-            else if (name == "vulkan")
-                o.backend = player::BackendKind::Vulkan;
-            else
-                throw std::runtime_error("backend must be opengl or vulkan");
+            const auto backend = graphics_backend(value());
+            if (!backend)
+                throw std::runtime_error("invalid --backend");
+            o.backend = *backend;
         }
         else if (key == "--scale")
         {
@@ -238,7 +236,8 @@ std::optional<Options> options(int argc, char** argv)
                 "  Panel changes save automatically; assets have no default location.\n"
                 "  [--no-save] [--mute] [--fit] [--scale 1] [--origin-x 0 --origin-y 400]\n"
                 "  [--width 800 --height 1080] [--fps 60] [--seed 1]\n"
-                "  [--backend opengl|vulkan] (default opengl; Vulkan requires enabled build)\n"
+                "  [--backend opengl|opengl33|gles3|opengl2|gles2|vulkan] (default opengl; Vulkan "
+                "requires enabled build)\n"
                 "Or: nekomote_player --model model.nkm --session session.nks.json\n"
                 "  [--background image.png] [--mute] [--fit] [--scale 1] [--origin-x 0 --origin-y "
                 "400]\n"
@@ -387,8 +386,7 @@ struct GpuHolder
 };
 
 void finish_candidate_gpu(GpuHolder& gpu, const application::CandidateCpu& candidate,
-                          const player::BackendRenderer* resource_source,
-                          player::BackendKind backend
+                          const player::BackendRenderer* resource_source, GraphicsBackend backend
 #if defined(NEKOMOTE_HAS_VULKAN)
                           ,
                           const nekomote::render_vk::DeviceContext* vk_ctx = nullptr
@@ -436,7 +434,7 @@ struct GpuCandidate
 // owners, then commit the CPU candidate and these ready resources together.
 GpuCandidate prepare_candidate_gpu(application::CandidateCpu& candidate, const GpuHolder& current,
                                    const fs::path& background, int width, int height,
-                                   player::BackendKind backend, application::AudioMode audio_mode
+                                   GraphicsBackend backend, application::AudioMode audio_mode
 #if defined(NEKOMOTE_HAS_VULKAN)
                                    ,
                                    const nekomote::render_vk::DeviceContext* vk_ctx = nullptr
@@ -694,7 +692,7 @@ struct Surface
 bool try_switch_sync(application::WallpaperController& controller, GpuHolder& gpu,
                      const application::CharacterEntry& entry,
                      const application::ControllerConfig& cfg, const fs::path& background,
-                     GLFWwindow* window, player::BackendKind backend
+                     GLFWwindow* window, GraphicsBackend backend
 #if defined(NEKOMOTE_HAS_VULKAN)
                      ,
                      const nekomote::render_vk::DeviceContext* vk_ctx = nullptr
@@ -760,7 +758,7 @@ int run(int argc, char** argv)
         saved.model_path = o.model.string();
         saved.session_path = o.session.string();
         saved.state_path = o.state.string();
-        saved.backend = o.vulkan() ? "vulkan" : "opengl";
+        saved.backend = backend_name(o.backend);
         saved.width = static_cast<std::uint32_t>(o.width);
         saved.height = static_cast<std::uint32_t>(o.height);
         o.launch->save(std::move(saved));
@@ -874,10 +872,6 @@ int run(int argc, char** argv)
     }
     else
     {
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-        glfwWindowHint(GLFW_CONTEXT_CREATION_API, GLFW_EGL_CONTEXT_API);
         glfwWindowHint(GLFW_VISIBLE, o.capture.empty() ? GLFW_TRUE : GLFW_FALSE);
         glfwWindowHint(GLFW_ALPHA_BITS, 8);
         if (!o.check_window.empty() || o.measure != 0)
@@ -885,9 +879,7 @@ int run(int argc, char** argv)
             glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
             glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
         }
-        window.reset(glfwCreateWindow(o.width, o.height, "NekoMote", nullptr, nullptr));
-        if (!window)
-            throw std::runtime_error("OpenGL window creation failed");
+        window.reset(host_gpu::create_gl_window(o.backend, o.width, o.height, "NekoMote"));
         glfwMakeContextCurrent(window.get());
         host_gpu::verify_opengl(o.gpu, glfwGetProcAddress, eglGetCurrentDisplay());
         // Measurement uses the explicit application FPS budget. On some EGL

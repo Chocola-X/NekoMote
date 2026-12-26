@@ -1,3 +1,4 @@
+#include <nekomote/host_gpu/gl_context.hpp>
 #include <nekomote/host_gpu/gpu.hpp>
 
 #include <unistd.h>
@@ -9,6 +10,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "identity.hpp"
 #include "pci_names.hpp"
@@ -20,6 +23,22 @@ void require(bool condition)
     if (!condition)
         throw std::runtime_error("GPU host contract failed");
 }
+const unsigned char* mesa_es_string(unsigned field)
+{
+    if (field == 0x1F02) // GL_VERSION
+        return reinterpret_cast<const unsigned char*>("OpenGL ES 3.0 Mesa");
+    return reinterpret_cast<const unsigned char*>("Mesa");
+}
+
+nekomote::host_gpu::Proc mesa_resolve(const char* name)
+{
+    if (std::string_view(name) == "glGetString")
+        return reinterpret_cast<nekomote::host_gpu::Proc>(mesa_es_string);
+    if (std::string_view(name) == "glGetUnsignedBytei_vEXT")
+        throw std::logic_error("unexpected NVIDIA UUID probe on Mesa ES");
+    return nullptr;
+}
+
 void reject(const std::string& selector)
 {
     try
@@ -39,6 +58,30 @@ int main()
     namespace fs = std::filesystem;
     try
     {
+        using nekomote::GraphicsBackend;
+        std::vector<GraphicsBackend> attempts;
+        const auto last_only = [&](gpu::GlRequest request)
+        {
+            attempts.push_back(request.backend);
+            return request.es && request.major == 2;
+        };
+        require(gpu::create_gl_context(GraphicsBackend::OpenGL, last_only) ==
+                GraphicsBackend::Gles2);
+        require(attempts ==
+                std::vector<GraphicsBackend>{GraphicsBackend::OpenGL33, GraphicsBackend::Gles3,
+                                             GraphicsBackend::OpenGL2, GraphicsBackend::Gles2});
+        attempts.clear();
+        bool rejected = false;
+        try
+        {
+            gpu::create_gl_context(GraphicsBackend::OpenGL33, last_only);
+        }
+        catch (const std::runtime_error&)
+        {
+            rejected = true;
+        }
+        require(rejected && attempts == std::vector<GraphicsBackend>{GraphicsBackend::OpenGL33});
+        gpu::verify_opengl("", mesa_resolve);
         require(gpu::normalize_selector("pci:ABCD:EF:1F.7") == "pci:abcd:ef:1f.7");
         for (const auto* input : {"", "0", "NVIDIA", "pci:0000:01:20.0", "pci:0000:01:00.8",
                                   "pci:0000:01:00.0!", "pci:0:01:00.0", "pci:0000:gg:00.0"})

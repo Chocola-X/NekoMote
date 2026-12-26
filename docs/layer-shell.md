@@ -24,7 +24,7 @@
 
 - `pkg-config`、`wayland-scanner`、Wayland client ≥ 1.20。
 - `wayland-egl`、`wayland-cursor` 开发文件与 EGL ≥ 1.5。
-- OpenGL 开发头文件和可创建 desktop OpenGL 3.3 core 上下文的 EGL 驱动。
+- OpenGL 开发头文件和可创建[桌面 GL 或 GLES 上下文](opengl.md)的 EGL 驱动。
 - 启用 Vulkan 时需要 Vulkan 开发文件与支持 Wayland WSI 的 Vulkan 驱动。
 - 运行环境提供默认光标主题（interactive 模式）。
 
@@ -79,7 +79,7 @@ build/layer-shell/bin/nekomote_layer_shell --assets /path/to/assets --backend vu
 | `--config FILE` | 启动配置文件，显式参数覆盖已保存值 |
 | `--state FILE` | 面板偏好文件，默认由启动文件路径派生 |
 | `--save-config` | 显式保存启动设置并退出，无需显示服务器 |
-| `--backend opengl\|vulkan` | 图形后端，默认 OpenGL；Vulkan 需要构建时启用 |
+| `--backend opengl\|opengl33\|gles3\|opengl2\|gles2\|vulkan` | 图形后端，默认 OpenGL；Vulkan 需要构建时启用 |
 | `--input interactive` | 默认；背景可见处接收本地指针，转发共享 UI 和模型交互 |
 | `--global-gaze on\|off` | 默认开启，可用 `--save-config` 保存。只影响角色视线，与本地输入模式独立。 |
 | `--input passthrough` | 空输入区域；点击、拖动、滚轮全部穿透，不接收本地视线事件。可以单独启用桌面视线。 |
@@ -144,7 +144,7 @@ GPU 读回或忙循环。帧回调暂停期间不推进求值，恢复时传入�
 及工作线程，之后释放图形设备、surface 和 Wayland 连接。启动连接中的同步
 roundtrip 没有独立内部超时。
 
-OpenGL 路径使用 EGL/desktop GL；Vulkan 路径在同一 layer surface 上创建原生
+OpenGL 路径使用 EGL/桌面 GL 或 GLES；Vulkan 路径在同一 layer surface 上创建原生
 `VkWaylandSurfaceKHR`，不创建 EGL 上下文或 `wl_egl_window`。共享
 `nekomote::host_vulkan` 管理设备、交换链和单帧提交，壳保持 configure/ack、
 buffer scale 和 frame callback 节奏。每次修改共享实例（包括输入、resize、advance）前

@@ -1,17 +1,13 @@
 #pragma once
 
+#include <nekomote/graphics_backend.hpp>
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
 
 namespace nekomote::layer_shell
 {
-enum class Backend
-{
-    opengl,
-    vulkan,
-};
-
 enum class InputMode
 {
     interactive,
@@ -34,7 +30,7 @@ struct Options
     std::filesystem::path config;
     std::filesystem::path state;
     std::filesystem::path capture;
-    Backend backend = Backend::opengl;
+    GraphicsBackend backend = GraphicsBackend::OpenGL;
     InputMode input = InputMode::interactive;
     SurfaceRole role = SurfaceRole::layer;
     bool desktop_input = false;    // GNOME Shell owns stdin when enabled.

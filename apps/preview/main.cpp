@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "glfw_context.hpp"
+
 namespace
 {
 using namespace nekomote;
@@ -35,6 +37,7 @@ struct Options
     std::string icon;
     int width{800}, height{1080}, frames{0}, benchmark{0};
     float x{400}, y{540}, scale{1}, opacity{1};
+    GraphicsBackend backend{GraphicsBackend::OpenGL};
     bool hidden{false}, geometry{false}, animation{false}, playback{false};
     bool disable_eye_controller{false};
     int steps{0};
@@ -201,6 +204,13 @@ Options parse(int argc, char** argv)
         };
         if (flag == "--asset")
             o.asset = next();
+        else if (flag == "--backend")
+        {
+            const auto backend = graphics_backend(next());
+            if (!backend || *backend == GraphicsBackend::Vulkan)
+                throw std::runtime_error("expected --backend opengl|opengl33|gles3|opengl2|gles2");
+            o.backend = *backend;
+        }
         else if (flag == "--playback-script")
             o.playback_script = next();
         else if (flag == "--icon")
@@ -328,16 +338,10 @@ struct WindowDeleter
 int run(const Options& o)
 {
     Glfw glfw;
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-    glfwWindowHint(GLFW_CONTEXT_CREATION_API, GLFW_EGL_CONTEXT_API);
     glfwWindowHint(GLFW_VISIBLE, o.hidden ? GLFW_FALSE : GLFW_TRUE);
     glfwWindowHint(GLFW_ALPHA_BITS, 8);
     std::unique_ptr<GLFWwindow, WindowDeleter> window(
-        glfwCreateWindow(o.width, o.height, "NekoMote preview", nullptr, nullptr));
-    if (!window)
-        throw std::runtime_error("cannot create OpenGL 3.3 window");
+        host_gpu::create_gl_window(o.backend, o.width, o.height, "NekoMote preview"));
     glfwMakeContextCurrent(window.get());
     glfwSwapInterval(o.benchmark ? 0 : 1);
     render_gl::Renderer renderer(glfwGetProcAddress);

@@ -84,19 +84,10 @@ Options parse_options(int argc, char** argv)
         else if (option == "--backend")
         {
             backend_set = true;
-            const auto backend = value();
-            if (backend == "opengl")
-                result.backend = Backend::opengl;
-            else if (backend == "vulkan")
-            {
-#if defined(NEKOMOTE_HAS_VULKAN)
-                result.backend = Backend::vulkan;
-#else
-                throw std::runtime_error("Vulkan backend is not enabled in this build");
-#endif
-            }
-            else
-                throw std::runtime_error("--backend expects opengl or vulkan");
+            const auto backend = graphics_backend(value());
+            if (!backend)
+                throw std::runtime_error("invalid --backend");
+            result.backend = *backend;
         }
         else if (option == "--input")
         {
@@ -167,10 +158,9 @@ Options parse_options(int argc, char** argv)
     if (!state_set)
         result.state = saved.state_path;
     if (!backend_set)
-        result.backend =
-            std::string_view(saved.backend) == "vulkan" ? Backend::vulkan : Backend::opengl;
+        result.backend = graphics_backend(saved.backend).value();
 #if !defined(NEKOMOTE_HAS_VULKAN)
-    if (result.backend == Backend::vulkan)
+    if (result.backend == GraphicsBackend::Vulkan)
         throw std::runtime_error("Vulkan backend is not enabled in this build");
 #endif
     if (!input_set)
@@ -205,7 +195,7 @@ Options parse_options(int argc, char** argv)
         values.model_path = result.model.c_str();
         values.session_path = result.session.c_str();
         values.output = result.output.c_str();
-        values.backend = result.backend == Backend::vulkan ? "vulkan" : "opengl";
+        values.backend = backend_name(result.backend);
         values.input = result.input == InputMode::passthrough ? "passthrough" : "interactive";
         values.global_gaze = result.global_gaze ? 1 : 0;
         const auto state = result.state.string();
@@ -224,7 +214,7 @@ void print_help()
            "       nekomote_x11 --list-outputs\n\n"
            "  --gpu pci:DDDD:BB:DD.F         select a GPU for this process only\n"
            "  --list-gpus                   list PCI graphics hardware, without assets\n"
-           "  --backend opengl|vulkan       graphics backend, default opengl\n"
+           "  --backend opengl|opengl33|gles3|opengl2|gles2|vulkan (default opengl)\n"
            "  --output NAME                 XRandR output name (otherwise primary/first active)\n"
            "  --config FILE                 launch configuration (default XDG config)\n"
            "  --state FILE                  panel state (default CONFIG_STEM.panel.json)\n"
@@ -238,7 +228,8 @@ void print_help()
            "  --frames N                    diagnostic: fixed 1/60 step, muted, no save\n"
            "  --capture FILE                diagnostic: final frame as binary PPM\n"
            "  --help                        show this help\n\n"
-           "Requires X11, an EWMH desktop-window WM, XRandR 1.3 and OpenGL 3.3 or Vulkan 1.0.\n"
+           "Requires X11, an EWMH desktop-window WM, XRandR 1.3 and OpenGL 2.0 with FBO, OpenGL ES "
+           "2.0 or Vulkan 1.0.\n"
            "Native X11 supports global gaze, including with local input set to passthrough.\n"
            "No keyboard focus is requested. Run one process per output for multiple screens.\n";
 }

@@ -437,7 +437,7 @@ def executable(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=executable)
-    parser.add_argument("--backend", choices=("opengl", "vulkan"), default="opengl")
+    parser.add_argument("--backend", choices=("opengl", "opengl33", "gles3", "opengl2", "gles2", "vulkan"), default="opengl")
     parser.add_argument("--retry-preload", type=lambda value: pathlib.Path(value).resolve(strict=True),
                         help="optional diagnostic present OUT_OF_DATE interposer (Vulkan only)")
     parser.add_argument("--importer", required=True, type=executable)

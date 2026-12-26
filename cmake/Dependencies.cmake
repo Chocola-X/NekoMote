@@ -108,7 +108,9 @@ else()
         # A comma-separated spec keeps glad 2.0.8's CMake output list consistent
         # with MERGE: both APIs are emitted into gl.h/gl.c, not a second gles2.c.
         glad_add_library(nekomote_gl_loader STATIC REPRODUCIBLE MERGE
-            API "gl:core=3.3,gles2=3.0" EXTENSIONS GL_EXT_sRGB_write_control)
+            API "gl:core=3.3,gles2=3.0" EXTENSIONS GL_EXT_sRGB_write_control
+                GL_ARB_framebuffer_object GL_EXT_framebuffer_object
+                GL_ARB_framebuffer_sRGB GL_EXT_framebuffer_sRGB)
     endif()
     set(NEKOMOTE_STB_INCLUDE_DIR "${stb_SOURCE_DIR}")
 endif()

@@ -43,7 +43,9 @@ struct Capacity
 class Renderer
 {
   public:
-    // Accepts desktop OpenGL 3.3 core or OpenGL ES 3.0 (e.g. Qt Wayland).
+    // Desktop GL 3.3 core, GL 2.x with ARB/EXT_framebuffer_object or ES 2.0+.
+    // ES 2 requires highp fragment floats. The current context selects the shader dialect.
+    // ES 2 uses 16-bit element indices. ProtectedStraight requires RGBA8 and RGB5_A1.
     explicit Renderer(GlLoader loader);
     ~Renderer();
     Renderer(Renderer&&) noexcept;

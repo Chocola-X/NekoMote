@@ -81,12 +81,13 @@ struct Context
         if (!glfwInit())
             throw std::runtime_error("GLFW init failed");
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+        const bool legacy = std::getenv("NEKOMOTE_TEST_GL2") != nullptr;
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, legacy ? 2 : 3);
         const bool gles = std::getenv("NEKOMOTE_TEST_GLES") != nullptr;
         glfwWindowHint(GLFW_CLIENT_API, gles ? GLFW_OPENGL_ES_API : GLFW_OPENGL_API);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, gles ? 0 : 3);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, gles || legacy ? 0 : 3);
         glfwWindowHint(GLFW_OPENGL_PROFILE,
-                       gles ? GLFW_OPENGL_ANY_PROFILE : GLFW_OPENGL_CORE_PROFILE);
+                       gles || legacy ? GLFW_OPENGL_ANY_PROFILE : GLFW_OPENGL_CORE_PROFILE);
         glfwWindowHint(GLFW_CONTEXT_CREATION_API, GLFW_EGL_CONTEXT_API);
         window = glfwCreateWindow(64, 64, "GPU regression", nullptr, nullptr);
         if (!window)
@@ -95,6 +96,12 @@ struct Context
             throw std::runtime_error("GLFW context failed");
         }
         glfwMakeContextCurrent(window);
+        if (legacy && glfwGetWindowAttrib(window, GLFW_CONTEXT_VERSION_MAJOR) != 2)
+        {
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            SKIP("driver upgraded the requested GL/ES 2 context");
+        }
     }
     ~Context()
     {
@@ -122,7 +129,11 @@ struct Output
     void resize(int w, int h)
     {
         glBindTexture(GL_TEXTURE_2D, texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, std::getenv("NEKOMOTE_TEST_GL2") ? GL_RGBA : GL_RGBA8, w, h,
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
         REQUIRE(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
@@ -157,7 +168,7 @@ TEST_CASE("GPU cropped atlas storage preserves filtering and original clamp edge
         {
             glGenTextures(1, &handle);
             glActiveTexture(GL_TEXTURE0);
-            if (!std::getenv("NEKOMOTE_TEST_GLES"))
+            if (!std::getenv("NEKOMOTE_TEST_GLES") && !std::getenv("NEKOMOTE_TEST_GL2"))
                 glBindTexture(GL_TEXTURE_RECTANGLE, handle);
         }
         ~HostRectangle()
@@ -186,7 +197,8 @@ TEST_CASE("GPU cropped atlas storage preserves filtering and original clamp edge
         const TextureId original_id{edge ? 3U : 1U}, cropped_id{edge ? 4U : 2U};
         glActiveTexture(GL_TEXTURE0);
         GLint before = 0;
-        const bool rectangle = !std::getenv("NEKOMOTE_TEST_GLES");
+        const bool rectangle =
+            !std::getenv("NEKOMOTE_TEST_GLES") && !std::getenv("NEKOMOTE_TEST_GL2");
         if (rectangle)
             glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &before);
         renderer.upload_texture(original_id, full);
@@ -416,8 +428,11 @@ TEST_CASE("GPU protected straight colour differs from ordinary premultiplied ove
     REQUIRE_THROWS(renderer.render({output.framebuffer, 64, 64}, {}));
     renderer.resize_output(64, 64);
     GLint green_bits = 0;
-    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                          GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green_bits);
+    if (std::getenv("NEKOMOTE_TEST_GL2"))
+        glGetIntegerv(GL_GREEN_BITS, &green_bits);
+    else
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                              GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green_bits);
     INFO("mask attachment green bits=" << green_bits);
     renderer.render({output.framebuffer, 64, 64}, {});
     auto sample = pixel(renderer.capture({output.framebuffer, 64, 64}), 32, 32);
@@ -545,8 +560,11 @@ TEST_CASE("GPU alpha masks union with observed five-bit precision and reuse resi
     renderer.prepare(frame);
     renderer.resize_output(64, 64);
     GLint green_bits = 0;
-    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                          GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green_bits);
+    if (std::getenv("NEKOMOTE_TEST_GL2"))
+        glGetIntegerv(GL_GREEN_BITS, &green_bits);
+    else
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                              GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green_bits);
     INFO("mask attachment green bits=" << green_bits);
     renderer.render({output.framebuffer, 64, 64}, {});
     auto sample = pixel(renderer.capture({output.framebuffer, 64, 64}), 32, 32);
@@ -1661,4 +1679,34 @@ TEST_CASE("FPS outline stays in one text batch without warmed C++ allocations", 
     REQUIRE(allocation_count == 0);
     REQUIRE(painter.draw_call_count() == 1);
     REQUIRE(glGetError() == GL_NO_ERROR);
+}
+
+TEST_CASE("GPU element indices at the unsigned short boundary", "[gpu][index]")
+{
+    Context context;
+    render_gl::Renderer renderer(glfwGetProcAddress);
+    std::vector<RenderVertex> vertices(65537);
+    auto corners = quad(0.5f, 0.5f, 0.5f, 0.5f);
+    std::copy(corners.begin(), corners.end(), vertices.begin() + 65532);
+    vertices.back() = corners.back();
+    std::array<std::uint32_t, 6> indices{65532, 65533, 65534, 65532, 65534, 65535};
+    const std::array<DrawCommand, 1> commands{{{TextureId{1}, 0, 6}}};
+    renderer.reserve({vertices.size(), indices.size(), 1, 1});
+    renderer.upload_texture(TextureId{1}, ImageRgba8{1, 1, {255, 0, 0, 255}});
+    Output output;
+    output.resize(64, 64);
+    const auto draw = [&]
+    {
+        renderer.prepare({vertices, indices, commands});
+        renderer.render({output.framebuffer, 64, 64}, {});
+        REQUIRE(pixel(renderer.capture({output.framebuffer, 64, 64}), 12, 48)[0] == 255);
+    };
+    draw();
+    indices.back() = 65536;
+    if (std::getenv("NEKOMOTE_TEST_GL2") && std::getenv("NEKOMOTE_TEST_GLES"))
+    {
+        REQUIRE_THROWS_AS(renderer.prepare({vertices, indices, commands}), std::runtime_error);
+        indices.back() = 65535;
+    }
+    draw();
 }

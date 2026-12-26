@@ -9,6 +9,20 @@ add_test(NAME renderer_gles_gpu COMMAND ${NEKOMOTE_RENDER_FLOCK}
 set_tests_properties(renderer_gles_gpu PROPERTIES
     LABELS "gpu;gles" WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ENVIRONMENT "NEKOMOTE_TEST_GLES=1")
+# EGL may upgrade an ES 2 request to ES 3. Mesa can cap the actual API for this run.
+add_test(NAME renderer_gles2_gpu COMMAND ${NEKOMOTE_RENDER_FLOCK}
+    ${PROJECT_SOURCE_DIR}/build/gpu-validation.lock $<TARGET_FILE:nekomote_render_tests>)
+set_tests_properties(renderer_gles2_gpu PROPERTIES
+    LABELS "gpu;gles;gles2" SKIP_RETURN_CODE 4 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ENVIRONMENT "NEKOMOTE_TEST_GLES=1;NEKOMOTE_TEST_GL2=1;MESA_GLES_VERSION_OVERRIDE=2.0")
+
+foreach(version IN ITEMS 2.0 2.1)
+    add_test(NAME renderer_gl${version}_gpu COMMAND ${NEKOMOTE_RENDER_FLOCK}
+        ${PROJECT_SOURCE_DIR}/build/gpu-validation.lock $<TARGET_FILE:nekomote_render_tests>)
+    set_tests_properties(renderer_gl${version}_gpu PROPERTIES
+        LABELS "gpu;gl2" SKIP_RETURN_CODE 4 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ENVIRONMENT "NEKOMOTE_TEST_GL2=1;MESA_GL_VERSION_OVERRIDE=${version}")
+endforeach()
 
 if(NEKOMOTE_BUILD_ABI)
     target_link_libraries(nekomote_render_tests PRIVATE nekomote::abi)

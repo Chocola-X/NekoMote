@@ -1,5 +1,7 @@
 #pragma once
 
+#include <nekomote/graphics_backend.hpp>
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -10,12 +12,6 @@ enum class InputMode
 {
     interactive,
     passthrough,
-};
-
-enum class Backend
-{
-    opengl,
-    vulkan,
 };
 
 struct Options
@@ -29,7 +25,7 @@ struct Options
     std::filesystem::path state;
     std::filesystem::path capture;
     InputMode input = InputMode::interactive;
-    Backend backend = Backend::opengl;
+    GraphicsBackend backend = GraphicsBackend::OpenGL;
     uint64_t frames = 0;
     bool ui_open = false;
     bool muted = false;

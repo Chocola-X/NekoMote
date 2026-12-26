@@ -339,6 +339,9 @@ extern "C"
 
     /* ------------------------------------------------------------------ */
     /* Renderer (OpenGL backend, C wrapper)                               */
+    /* The current context selects desktop GL 3.3, GL 2.x with ARB/EXT
+     * framebuffer_object, ES 3.x or ES 2.0. ES 2 needs fragment highp and
+     * indices <= 65535. Protected composition needs RGBA8 and RGB5_A1. */
     /* ------------------------------------------------------------------ */
 
     typedef struct nekomote_renderer nekomote_renderer;

@@ -35,7 +35,7 @@ if(NEKOMOTE_BUILD_PREVIEW OR NEKOMOTE_BUILD_ABI)
     set(glad_headers "${glad_output}/include/glad/gl.h" "${glad_output}/include/KHR/khrplatform.h")
     add_custom_command(OUTPUT "${glad_source}" ${glad_headers}
         COMMAND "${NEKOMOTE_GLAD_EXECUTABLE}" --quiet --reproducible --merge
-            --api "gl:core=3.3,gles2=3.0" --extensions GL_EXT_sRGB_write_control
+            --api "gl:core=3.3,gles2=3.0" --extensions GL_EXT_sRGB_write_control,GL_ARB_framebuffer_object,GL_EXT_framebuffer_object,GL_ARB_framebuffer_sRGB,GL_EXT_framebuffer_sRGB
             --out-path "${glad_output}" c
         DEPENDS "${NEKOMOTE_GLAD_EXECUTABLE}"
         COMMENT "Generating GL/GLES loader with system glad ${glad_version}"

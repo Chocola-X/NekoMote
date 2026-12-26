@@ -13,3 +13,5 @@ if(NEKOMOTE_BUILD_VULKAN)
 endif()
 
 install(TARGETS nekomote_player RUNTIME DESTINATION bin COMPONENT runtime)
+
+target_include_directories(nekomote_player PRIVATE ${PROJECT_SOURCE_DIR}/apps)

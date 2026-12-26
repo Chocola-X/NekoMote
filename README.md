@@ -25,7 +25,7 @@ https://github.com/user-attachments/assets/3df1f1a2-87f2-4c4a-a4eb-06ccd43b34a8
 ## 核心特性
 
 - **自研原生求值核心**：完整实现参数化、时间线、差分姿态叠加、网格变形、嵌套遮罩、软弹簧物理、视线追踪与触摸反应。
-- **现代化双渲染后端**：原生支持 **OpenGL 3.3 Core** 与 **Vulkan 1.0** 双后端，启动运行前通过参数或配置指定，支持 PCI 硬件选卡（`--gpu pci:...`）。**不支持运行时热切换**，更换后端需重启壁纸进程或重新载入插件。
+- **图形后端**：默认按 OpenGL 3.3 Core、GLES 3.0、OpenGL 2.x、GLES 2.0 顺序选择可用上下文，也支持 [手动指定 GL 版本](docs/opengl.md) 或选择 Vulkan 1.0。启动运行前通过参数或配置指定，支持 PCI 硬件选卡（`--gpu pci:...`）。**不支持运行时热切换**，更换后端需重启壁纸进程或重新载入插件。
 - **主流 Linux 桌面壁纸壳支持**：
   - **KDE Plasma 6 / 5 插件**：直接嵌入 Plasma Shell 场景图，提供原生图形化配置界面与多显示器管理。
   - **Wayland layer-shell 独立壳**：针对 Sway、Hyprland、niri、river 等现代 Wayland 合成器，支持全屏背景层常驻与全局视线追踪。
@@ -328,7 +328,7 @@ assets/
 - **构建工具**：CMake ≥ 3.25、Ninja、支持 C++20 的编译器（GCC ≥ 11 或 Clang ≥ 14）、Python 3 + Jinja2
 - **核心依赖**：libpng 1.6、zlib、Fontconfig（文本渲染与多语言字体发现）、PulseAudio（libpulse ≥ 13.99）
 - **显示与后端库**：
-  - OpenGL 3.3 Core 驱动；Vulkan 1.0 支持需 Vulkan SDK（headers + `glslangValidator`）及 ICD loader
+  - [兼容的 OpenGL 或 GLES 驱动](docs/opengl.md)；Vulkan 1.0 支持需 Vulkan SDK（headers + `glslangValidator`）及 ICD loader
   - X11 壳需 `libX11`、`libXrandr`、`libXext` 开发包
   - Wayland layer-shell 壳需 `wayland-client ≥ 1.20`、`wayland-scanner`、`wayland-egl`、`wayland-cursor` 与 `EGL ≥ 1.5`
   - Plasma 插件需 Qt Quick（Plasma 6 需 Qt ≥ 6.4；Plasma 5 需 Qt ≥ 5.12）
@@ -433,7 +433,7 @@ Plasma 在 X11 下约 58.8 次/秒壁纸绘制和窗口交换，独立壳约 57.
 src/model/            强类型不可变模型资产定义、几何与数学基础
 src/runtime/          参数化、场景图、时间线动画、网格变形、软弹簧物理求值
 src/asset_io/         紧凑格式加载、资产校验、图集与 PNG 硬件解码
-src/render_gl/        OpenGL 3.3 Core 渲染后端执行器与 GPU 状态管理
+src/render_gl/        OpenGL / GLES 渲染后端执行器与 GPU 状态管理
 src/render_vk/        Vulkan 1.0 渲染后端执行器与设备命令录制
 src/application/      壁纸全局 Controller、会话调度、配置持久化、音频与交互状态机
 src/ui/               后端无关轻量 UI 面板布局、Hit-Test、多语言与绘制协议

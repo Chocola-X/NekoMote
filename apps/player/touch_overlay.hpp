@@ -19,7 +19,7 @@ namespace nekomote::player
 class TouchOverlay
 {
   public:
-    explicit TouchOverlay(BackendKind kind
+    explicit TouchOverlay(GraphicsBackend kind
 #if defined(NEKOMOTE_HAS_VULKAN)
                           ,
                           const render_vk::DeviceContext* context = nullptr

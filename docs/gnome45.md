@@ -37,7 +37,7 @@ gnome-extensions prefs nekomote@nekopara.uk
 在偏好页选择含 `characters/` 的资产根目录。资产目录和渲染程序路径均可浏览选择或手动输入。
 偏好页随 GNOME 会话语言显示，当前提供英文和简体中文。
 启用扩展时会填入找到的默认程序路径，优先使用 `~/.local/bin/nekomote_gnome45`，
-其次搜索 `PATH`。自定义渲染程序需与扩展来自同一构建。默认使用 OpenGL。
+其次搜索 `PATH`。自定义渲染程序需与扩展来自同一构建。默认使用 OpenGL 自动选择上下文，也可在偏好页[指定 GL 版本](opengl.md)。
 清空资产目录或禁用扩展即可恢复静态背景。
 启动失败可在用户会话的 GNOME Shell 日志中查找 `NekoMote`。
 

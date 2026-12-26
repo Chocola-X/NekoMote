@@ -12,6 +12,10 @@
     <key name="backend" type="s">
       <choices>
         <choice value="opengl"/>
+        <choice value="opengl33"/>
+        <choice value="gles3"/>
+        <choice value="opengl2"/>
+        <choice value="gles2"/>
         <choice value="vulkan"/>
       </choices>
       <default>'opengl'</default>

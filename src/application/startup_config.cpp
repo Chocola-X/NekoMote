@@ -1,4 +1,5 @@
 #include <nekomote/application/startup_config.hpp>
+#include <nekomote/graphics_backend.hpp>
 
 #include <cstdlib>
 #include <stdexcept>
@@ -46,8 +47,8 @@ void validate(LaunchOptions& values, const fs::path& config_path, const fs::path
                               &values.output, &values.backend, &values.input, &values.state_path})
         if (value->find('\0') != std::string::npos)
             throw std::invalid_argument("launch configuration contains an embedded NUL");
-    if (values.backend != "opengl" && values.backend != "vulkan")
-        throw std::invalid_argument("launch backend must be opengl or vulkan");
+    if (!graphics_backend(values.backend))
+        throw std::invalid_argument("invalid launch backend: " + values.backend);
     if (values.input != "interactive" && values.input != "passthrough")
         throw std::invalid_argument("launch input must be interactive or passthrough");
     if (values.width < 64 || values.width > 8192 || values.height < 64 || values.height > 8192)

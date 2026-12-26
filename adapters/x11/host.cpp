@@ -2,6 +2,7 @@
 
 #include "nekomote/abi.h"
 
+#include <nekomote/host_gpu/gl_context.hpp>
 #include <nekomote/host_gpu/gpu.hpp>
 #include <nekomote/host_session/display_context.hpp>
 #include <nekomote/host_session/monitor.hpp>
@@ -362,12 +363,9 @@ void Host::Impl::create_window()
     XOwned<XVisualInfo> gl_visual;
     Visual* visual = DefaultVisual(display_, DefaultScreen(display_));
     int depth = DefaultDepth(display_, DefaultScreen(display_));
-    if (options_.backend == Backend::opengl)
+    if (options_.backend != GraphicsBackend::Vulkan)
     {
         extensions = glXQueryExtensionsString(display_, DefaultScreen(display_));
-        if (!extension(extensions, "GLX_ARB_create_context") ||
-            !extension(extensions, "GLX_ARB_create_context_profile"))
-            throw std::runtime_error("GLX_ARB_create_context and core profiles are required");
         const std::array<int, 19> attributes{GLX_X_RENDERABLE,
                                              True,
                                              GLX_DRAWABLE_TYPE,
@@ -449,23 +447,48 @@ void Host::Impl::create_window()
         XShapeCombineRectangles(display_, window_, ShapeInput, 0, 0, nullptr, 0, ShapeSet,
                                 Unsorted);
     }
-    if (options_.backend == Backend::opengl)
+    if (options_.backend != GraphicsBackend::Vulkan)
     {
         auto create = reinterpret_cast<PFNGLXCREATECONTEXTATTRIBSARBPROC>(
             load_gl("glXCreateContextAttribsARB"));
-        if (!create)
-            throw std::runtime_error("GLX core context creation function unavailable");
-        const std::array<int, 7> context_attributes{GLX_CONTEXT_MAJOR_VERSION_ARB,
-                                                    3,
-                                                    GLX_CONTEXT_MINOR_VERSION_ARB,
-                                                    3,
-                                                    GLX_CONTEXT_PROFILE_MASK_ARB,
-                                                    GLX_CONTEXT_CORE_PROFILE_BIT_ARB,
-                                                    None};
-        XTransaction transaction(display_);
-        context_ = create(display_, configs.get()[0], nullptr, True, context_attributes.data());
-        if (transaction.finish() || !context_)
-            throw std::runtime_error("cannot create OpenGL 3.3 core context");
+        options_.backend = host_gpu::create_gl_context(
+            options_.backend,
+            [&](host_gpu::GlRequest request)
+            {
+                XTransaction transaction(display_);
+                GLXContext candidate = nullptr;
+                const bool legacy = request.backend == GraphicsBackend::OpenGL2;
+                const bool can_request = create && extension(extensions, "GLX_ARB_create_context");
+                if (legacy && !can_request)
+                {
+                    // GLX 1.3 also works on drivers without ARB_create_context.
+                    candidate = glXCreateNewContext(display_, configs.get()[0], GLX_RGBA_TYPE,
+                                                    nullptr, True);
+                }
+                else
+                {
+                    if (!can_request ||
+                        (!legacy && !extension(extensions, "GLX_ARB_create_context_profile")))
+                        return false;
+                    if (request.es && !extension(extensions, "GLX_EXT_create_context_es_profile") &&
+                        !(request.major == 2 &&
+                          extension(extensions, "GLX_EXT_create_context_es2_profile")))
+                        return false;
+                    const int attributes[] = {GLX_CONTEXT_MAJOR_VERSION_ARB,
+                                              request.major,
+                                              GLX_CONTEXT_MINOR_VERSION_ARB,
+                                              request.minor,
+                                              legacy ? 0 : GLX_CONTEXT_PROFILE_MASK_ARB,
+                                              request.es ? GLX_CONTEXT_ES2_PROFILE_BIT_EXT
+                                                         : GLX_CONTEXT_CORE_PROFILE_BIT_ARB,
+                                              None};
+                    candidate = create(display_, configs.get()[0], nullptr, True, attributes);
+                }
+                if (transaction.finish() || !candidate)
+                    return false;
+                context_ = candidate;
+                return true;
+            });
         if (!glXMakeCurrent(display_, window_, context_))
             throw std::runtime_error("cannot make GLX context current");
         nekomote::host_gpu::verify_opengl(options_.gpu, load_gl);
@@ -495,15 +518,15 @@ void Host::Impl::create_window()
     if (setup.finish())
         throw std::runtime_error("X11 desktop window/graphics initialization failed");
     std::cout << "X11 wallpaper window=0x" << std::hex << window_ << std::dec
-              << " backend=" << (options_.backend == Backend::opengl ? "opengl" : "vulkan")
-              << " output=" << output_.name << " geometry=" << width_ << 'x' << height_ << '+'
-              << output_.x << '+' << output_.y << std::endl;
+              << " backend=" << backend_name(options_.backend) << " output=" << output_.name
+              << " geometry=" << width_ << 'x' << height_ << '+' << output_.x << '+' << output_.y
+              << std::endl;
 }
 
 void Host::Impl::initialize_wallpaper()
 {
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == GraphicsBackend::Vulkan)
     {
         nekomote_vk_device_context context{};
         context.instance = vk_host_.instance;
@@ -764,7 +787,7 @@ void Host::Impl::capture()
         throw std::runtime_error("capture dimensions overflow");
     std::vector<uint8_t> pixels(row_bytes * static_cast<size_t>(height_));
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == GraphicsBackend::Vulkan)
     {
         if (pixels.size() / 3 > std::numeric_limits<size_t>::max() / 4)
             throw std::runtime_error("capture RGBA dimensions overflow");
@@ -789,9 +812,17 @@ void Host::Impl::capture()
 #endif
     {
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, width_, height_, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        // ES guarantees RGBA/UNSIGNED_BYTE readback. Compact in place for PPM.
+        const auto count = pixels.size() / 3;
+        if (count > std::numeric_limits<size_t>::max() / 4)
+            throw std::runtime_error("capture RGBA dimensions overflow");
+        pixels.resize(count * 4);
+        glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
         if (glGetError() != GL_NO_ERROR)
             throw std::runtime_error("diagnostic framebuffer readback failed");
+        for (size_t i = 0; i < count; ++i)
+            for (size_t channel = 0; channel < 3; ++channel)
+                pixels[i * 3 + channel] = pixels[i * 4 + channel];
     }
     const int descriptor =
         open(options_.capture.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
@@ -859,7 +890,7 @@ void Host::Impl::render()
     }
     idle_wait_ = false;
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == GraphicsBackend::Vulkan)
     {
         nekomote_vk_target target{};
         if (vk_host_c_begin_frame(&vk_host_, width_, height_, options_.capture.empty(), &target) !=
@@ -873,7 +904,7 @@ void Host::Impl::render()
     if (!options_.capture.empty() && rendered_frames_ + 1 == options_.frames)
         capture();
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == GraphicsBackend::Vulkan)
     {
         if (vk_host_c_present(&vk_host_) < 0)
             throw std::runtime_error("cannot present Vulkan frame");
@@ -895,7 +926,7 @@ void Host::Impl::render()
 
 void Host::Impl::run()
 {
-    if (!options_.list_outputs && options_.backend == Backend::opengl)
+    if (!options_.list_outputs && options_.backend != GraphicsBackend::Vulkan)
         nekomote::host_gpu::prepare_opengl(options_.gpu, nekomote::host_gpu::GlPlatform::Glx);
     initialize_display();
     if (options_.list_outputs)
@@ -911,7 +942,7 @@ void Host::Impl::run()
 #if defined(NEKOMOTE_HAS_VULKAN)
         // Events can resize or advance the wallpaper (availability flush), so
         // retire the previous submission before both input and frame mutation.
-        if (options_.backend == Backend::vulkan && vk_host_c_wait_ready(&vk_host_) != 0)
+        if (options_.backend == GraphicsBackend::Vulkan && vk_host_c_wait_ready(&vk_host_) != 0)
             throw std::runtime_error("cannot retire Vulkan frame");
 #endif
         // A busy input producer cannot starve presentation indefinitely.

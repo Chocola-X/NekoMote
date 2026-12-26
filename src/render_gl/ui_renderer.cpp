@@ -38,10 +38,10 @@ void append_colors(std::vector<float>& colors, ui::Color& uniform, std::size_t p
 }
 
 constexpr const char* kRectVertexShader = R"(
-layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec2 a_uv;
+ATTR(0) vec2 a_pos;
+ATTR(1) vec2 a_uv;
 uniform vec2 u_viewport;
-out vec2 v_uv;
+VERT_OUT vec2 v_uv;
 void main() {
     v_uv = a_uv;
     vec2 ndc = (a_pos / u_viewport) * 2.0 - 1.0;
@@ -50,8 +50,8 @@ void main() {
 )";
 
 constexpr const char* kRectFragmentShader = R"(
-in vec2 v_uv;
-out vec4 frag;
+FRAG_IN vec2 v_uv;
+FRAG_OUT
 uniform vec4 u_fill;
 uniform vec4 u_border;
 uniform float u_border_width;
@@ -79,12 +79,12 @@ void main() {
 )";
 
 constexpr const char* kTextVertexShader = R"(
-layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec2 a_uv;
-layout(location = 2) in vec4 a_color;
+ATTR(0) vec2 a_pos;
+ATTR(1) vec2 a_uv;
+ATTR(2) vec4 a_color;
 uniform vec2 u_viewport;
-out vec2 v_uv;
-out vec4 v_color;
+VERT_OUT vec2 v_uv;
+VERT_OUT vec4 v_color;
 void main() {
     v_uv = a_uv;
     v_color = a_color;
@@ -94,21 +94,21 @@ void main() {
 )";
 
 constexpr const char* kTextFragmentShader = R"(
-in vec2 v_uv;
-in vec4 v_color;
-out vec4 frag;
+FRAG_IN vec2 v_uv;
+FRAG_IN vec4 v_color;
+FRAG_OUT
 uniform sampler2D u_atlas;
 void main() {
-    float a = texture(u_atlas, v_uv).r;
+    float a = SAMPLE(u_atlas, v_uv).r;
     frag = vec4(v_color.rgb, v_color.a * a);
 }
 )";
 
 constexpr const char* kIconVertexShader = R"(
-layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec2 a_uv;
+ATTR(0) vec2 a_pos;
+ATTR(1) vec2 a_uv;
 uniform vec2 u_viewport;
-out vec2 v_uv;
+VERT_OUT vec2 v_uv;
 void main() {
     v_uv = a_uv;
     vec2 ndc = (a_pos / u_viewport) * 2.0 - 1.0;
@@ -117,21 +117,21 @@ void main() {
 )";
 
 constexpr const char* kIconFragmentShader = R"(
-in vec2 v_uv;
-out vec4 frag;
+FRAG_IN vec2 v_uv;
+FRAG_OUT
 uniform vec4 u_tint;
 uniform sampler2D u_texture;
 void main() {
-    vec4 tex = texture(u_texture, v_uv);
+    vec4 tex = SAMPLE(u_texture, v_uv);
     frag = vec4(tex.rgb * u_tint.rgb, tex.a * u_tint.a);
 }
 )";
 
 constexpr const char* kTriVertexShader = R"(
-layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec4 a_color;
+ATTR(0) vec2 a_pos;
+ATTR(1) vec4 a_color;
 uniform vec2 u_viewport;
-out vec4 v_color;
+VERT_OUT vec4 v_color;
 void main() {
     v_color = a_color;
     vec2 ndc = (a_pos / u_viewport) * 2.0 - 1.0;
@@ -140,8 +140,8 @@ void main() {
 )";
 
 constexpr const char* kTriFragmentShader = R"(
-in vec4 v_color;
-out vec4 frag;
+FRAG_IN vec4 v_color;
+FRAG_OUT
 void main() {
     frag = v_color;
 }
@@ -165,11 +165,14 @@ std::uint32_t compile_shader(GLenum type, const char* source)
     return shader;
 }
 
-std::uint32_t link_program(std::uint32_t vertex, std::uint32_t fragment)
+std::uint32_t link_program(std::uint32_t vertex, std::uint32_t fragment, GLuint color_location = 2)
 {
     std::uint32_t program = glCreateProgram();
     glAttachShader(program, vertex);
     glAttachShader(program, fragment);
+    glBindAttribLocation(program, 0, "a_pos");
+    glBindAttribLocation(program, 1, "a_uv");
+    glBindAttribLocation(program, color_location, "a_color");
     glLinkProgram(program);
     int success = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &success);
@@ -215,8 +218,12 @@ bool FontAtlas::init(int texture_width, int texture_height)
     const std::vector<unsigned char> zeros(
         static_cast<std::size_t>(texture_width_) * static_cast<std::size_t>(texture_height_), 0);
     glBindTexture(GL_TEXTURE_2D, texture_);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, texture_width_, texture_height_, 0, GL_RED,
-                 GL_UNSIGNED_BYTE, zeros.data());
+    const bool legacy = legacy_shader(shader_api());
+    format_ = legacy ? GL_LUMINANCE : GL_RED;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, legacy ? GL_LUMINANCE : GL_R8, texture_width_, texture_height_,
+                 0, format_, GL_UNSIGNED_BYTE, zeros.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -236,7 +243,7 @@ void FontAtlas::upload_glyph(const nekomote::ui::Glyph& glyph, const unsigned ch
     glBindTexture(GL_TEXTURE_2D, texture_);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexSubImage2D(GL_TEXTURE_2D, 0, glyph.atlas_x, glyph.atlas_y, glyph.atlas_w, glyph.atlas_h,
-                    GL_RED, GL_UNSIGNED_BYTE, bitmap);
+                    format_, GL_UNSIGNED_BYTE, bitmap);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glBindTexture(GL_TEXTURE_2D, 0);
 }
@@ -296,7 +303,8 @@ bool UiRenderer::init(int viewport_width, int viewport_height)
         return false;
     if (!create_tri_shader())
         return false;
-    glGenVertexArrays(1, &vao_);
+    if (!legacy_shader(shader_api()))
+        glGenVertexArrays(1, &vao_);
     glGenBuffers(1, &vbo_);
     glGenBuffers(1, &uv_vbo_);
     glGenBuffers(1, &color_vbo_);
@@ -423,7 +431,7 @@ bool UiRenderer::create_tri_shader()
     auto fs = compile_shader(GL_FRAGMENT_SHADER, kTriFragmentShader);
     if (!vs || !fs)
         return false;
-    tri_shader_ = link_program(vs, fs);
+    tri_shader_ = link_program(vs, fs, 1);
     if (!tri_shader_)
         return false;
     tri_uniforms_.viewport = glGetUniformLocation(tri_shader_, "u_viewport");
@@ -585,7 +593,8 @@ void UiRenderer::flush_rects()
 {
     if (rect_vertices_.empty())
         return;
-    glBindVertexArray(vao_);
+    if (vao_)
+        glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(rect_vertices_.size() * sizeof(float)),
                  rect_vertices_.data(), GL_STREAM_DRAW);
@@ -661,7 +670,8 @@ void UiRenderer::flush_text()
 {
     if (!initialized_ || text_vertices_.empty())
         return;
-    glBindVertexArray(vao_);
+    if (vao_)
+        glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(text_vertices_.size() * sizeof(float)),
                  text_vertices_.data(), GL_STREAM_DRAW);
@@ -720,7 +730,8 @@ void UiRenderer::flush_icons()
 {
     if (!initialized_ || icon_vertices_.empty())
         return;
-    glBindVertexArray(vao_);
+    if (vao_)
+        glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(icon_vertices_.size() * sizeof(float)),
                  icon_vertices_.data(), GL_STREAM_DRAW);
@@ -791,7 +802,8 @@ void UiRenderer::flush_triangles()
 {
     if (!initialized_ || tri_vertices_.empty())
         return;
-    glBindVertexArray(vao_);
+    if (vao_)
+        glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(tri_vertices_.size() * sizeof(float)),
                  tri_vertices_.data(), GL_STREAM_DRAW);

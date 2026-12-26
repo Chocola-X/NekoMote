@@ -18,7 +18,7 @@
 
 namespace
 {
-using nekomote::layer_shell::Backend;
+using nekomote::GraphicsBackend;
 using nekomote::layer_shell::InputMode;
 using nekomote::layer_shell::Options;
 using nekomote::layer_shell::SurfaceRole;
@@ -182,10 +182,10 @@ TEST_CASE("Layer shell discovery does not require model assets", "[layer-shell][
 
 TEST_CASE("Layer shell backend selection respects build capabilities", "[layer-shell][options]")
 {
-    REQUIRE(parse({"--model", "model"}).backend == Backend::opengl);
-    REQUIRE(parse({"--model", "model", "--backend", "opengl"}).backend == Backend::opengl);
+    REQUIRE(parse({"--model", "model"}).backend == GraphicsBackend::OpenGL);
+    REQUIRE(parse({"--model", "model", "--backend", "opengl"}).backend == GraphicsBackend::OpenGL);
 #if defined(NEKOMOTE_HAS_VULKAN)
-    REQUIRE(parse({"--model", "model", "--backend", "vulkan"}).backend == Backend::vulkan);
+    REQUIRE(parse({"--model", "model", "--backend", "vulkan"}).backend == GraphicsBackend::Vulkan);
 #else
     REQUIRE_THROWS_WITH(parse({"--model", "model", "--backend", "vulkan"}),
                         "Vulkan backend is not enabled in this build");
@@ -234,11 +234,19 @@ TEST_CASE("Layer shell launch settings save explicitly and merge CLI overrides",
     REQUIRE(restored.output == "DP-1");
     REQUIRE(restored.state == state);
     REQUIRE(restored.input == InputMode::passthrough);
-    REQUIRE(restored.backend == Backend::opengl);
+    REQUIRE(restored.backend == GraphicsBackend::OpenGL);
+    for (auto backend : {GraphicsBackend::OpenGL33, GraphicsBackend::OpenGL2,
+                         GraphicsBackend::Gles2, GraphicsBackend::Gles3})
+    {
+        parse({"--config", config.string(), "--backend", backend_name(backend), "--save-config"});
+        REQUIRE(parse({"--config", config.string()}).backend == backend);
+    }
+    parse({"--config", config.string(), "--backend", "opengl", "--save-config"});
 #if defined(NEKOMOTE_HAS_VULKAN)
     parse({"--config", config.string(), "--backend", "vulkan", "--save-config"});
-    REQUIRE(parse({"--config", config.string()}).backend == Backend::vulkan);
-    REQUIRE(parse({"--config", config.string(), "--backend", "opengl"}).backend == Backend::opengl);
+    REQUIRE(parse({"--config", config.string()}).backend == GraphicsBackend::Vulkan);
+    REQUIRE(parse({"--config", config.string(), "--backend", "opengl"}).backend ==
+            GraphicsBackend::OpenGL);
     parse({"--config", config.string(), "--backend", "opengl", "--save-config"});
 #endif
     const auto override =
@@ -298,12 +306,13 @@ TEST_CASE("Layer shell saved Vulkan backend respects build capabilities", "[laye
     values.backend = "vulkan";
     REQUIRE(nekomote_launch_config_save(config.get(), values) == NEKOMOTE_OK);
 #if defined(NEKOMOTE_HAS_VULKAN)
-    REQUIRE(parse({"--config", path.string()}).backend == Backend::vulkan);
+    REQUIRE(parse({"--config", path.string()}).backend == GraphicsBackend::Vulkan);
 #else
     REQUIRE_THROWS_WITH(parse({"--config", path.string()}),
                         "Vulkan backend is not enabled in this build");
 #endif
-    REQUIRE(parse({"--config", path.string(), "--backend", "opengl"}).backend == Backend::opengl);
+    REQUIRE(parse({"--config", path.string(), "--backend", "opengl"}).backend ==
+            GraphicsBackend::OpenGL);
     const auto panel = environment.root / "relative-panel.json";
     const auto relative_panel = std::filesystem::relative(panel, std::filesystem::current_path());
     parse({"--config", path.string(), "--backend", "opengl", "--state", relative_panel.string(),

@@ -41,15 +41,15 @@ struct RectangleBinding
         glActiveTexture(static_cast<GLenum>(active));
     }
 };
-constexpr const char* kVertexShader = R"(layout(location=0) in vec2 position;
-layout(location=1) in vec2 uv;
-layout(location=2) in vec4 color;
+constexpr const char* kVertexShader = R"(ATTR(0) vec2 position;
+ATTR(1) vec2 uv;
+ATTR(2) vec4 color;
 uniform vec2 output_size;
 uniform vec3 view;
 uniform int flip_x;
 uniform vec2 projection;
-out vec2 texture_uv;
-out vec4 vertex_color;
+VERT_OUT vec2 texture_uv;
+VERT_OUT vec4 vertex_color;
 void main() {
     vec2 centered=position*view.z+(view.xy-output_size*0.5);
     if (flip_x != 0) centered.x=-centered.x;
@@ -57,11 +57,14 @@ void main() {
     texture_uv=uv;
     vertex_color=color;
 })";
-constexpr const char* kFragmentShader = R"(in vec2 texture_uv;
-in vec4 vertex_color;
-#ifdef GL_ES
-uniform highp sampler2D atlas;
+constexpr const char* kFragmentShader = R"(FRAG_IN vec2 texture_uv;
+FRAG_IN vec4 vertex_color;
+#if defined(GL_ES) || __VERSION__ < 130
+uniform sampler2D atlas;
 uniform vec2 atlas_extent;
+#if __VERSION__ < 130
+uniform vec2 atlas_storage;
+#endif
 #else
 uniform sampler2DRect atlas;
 #endif
@@ -73,42 +76,53 @@ uniform int use_mask;
 uniform sampler2D alpha_mask;
 uniform vec2 mask_output_size;
 uniform float global_alpha;
-out vec4 output_color;
+FRAG_OUT
 void main() {
     vec2 texels=texture_uv*atlas_texels.xy+atlas_texels.zw;
-#ifdef GL_ES
-    // Binary scaling preserves the original texel position on ES, which has no
+#if defined(GL_ES) || __VERSION__ < 130
+    // Binary scaling preserves the original texel position without a
     // rectangle sampler. Clamp to the uploaded crop, excluding storage padding.
-    vec4 sampled=texture(atlas,clamp(texels,vec2(0.5),atlas_extent-vec2(0.5)) /
-                                vec2(textureSize(atlas,0)));
+#if __VERSION__ >= 130
+    vec2 atlas_storage=vec2(textureSize(atlas,0));
+#endif
+    vec4 sampled=SAMPLE(atlas,clamp(texels,vec2(0.5),atlas_extent-vec2(0.5)) /
+                                atlas_storage);
 #else
-    vec4 sampled=texture(atlas,texels);
+    vec4 sampled=SAMPLE(atlas,texels);
 #endif
     if (mask_write != 0) {
-        output_color=vec4(0.0,sampled.a,0.0,0.0);
+        frag=vec4(0.0,sampled.a,0.0,0.0);
         return;
     }
     vec4 color=sampled*vertex_color;
     color.a*=global_alpha;
-    if (use_mask != 0) color.a*=texture(alpha_mask,gl_FragCoord.xy/mask_output_size).g;
+    if (use_mask != 0) color.a*=SAMPLE(alpha_mask,gl_FragCoord.xy/mask_output_size).g;
     if (protection_pass != 0 && color.a < 0.0000001) discard;
-    output_color=vec4(premultiply != 0 ? color.rgb*color.a : color.rgb,color.a);
+    frag=vec4(premultiply != 0 ? color.rgb*color.a : color.rgb,color.a);
 })";
-constexpr const char* kBlitVertex = R"(out vec2 texture_uv;
+constexpr const char* kBlitVertex = R"(
+#if __VERSION__ < 130
+attribute vec2 position;
+#endif
+VERT_OUT vec2 texture_uv;
 void main() {
+#if __VERSION__ < 130
+    vec2 p=position;
+#else
     vec2 p=vec2((gl_VertexID << 1) & 2,gl_VertexID & 2);
+#endif
     texture_uv=p;
     gl_Position=vec4(p*2.0-1.0,0.0,1.0);
 })";
-constexpr const char* kBlitFragment = R"(in vec2 texture_uv;
+constexpr const char* kBlitFragment = R"(FRAG_IN vec2 texture_uv;
 uniform sampler2D scene;
 uniform float global_alpha;
-out vec4 output_color;
+FRAG_OUT
 void main() {
-    vec4 c=texture(scene,texture_uv);
+    vec4 c=SAMPLE(scene,texture_uv);
     c.a*=global_alpha;
     if(c.a<=0.003) discard;
-    output_color=vec4(c.rgb*c.a,c.a);
+    frag=vec4(c.rgb*c.a,c.a);
 })";
 struct Shader
 {
@@ -145,6 +159,9 @@ GLuint link_program(const char* vertex_source, const char* fragment_source)
     const GLuint program = glCreateProgram();
     glAttachShader(program, vertex.handle);
     glAttachShader(program, fragment.handle);
+    glBindAttribLocation(program, 0, "position");
+    glBindAttribLocation(program, 1, "uv");
+    glBindAttribLocation(program, 2, "color");
     glLinkProgram(program);
     GLint ok = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &ok);
@@ -178,7 +195,11 @@ void check_gl(const char* operation)
     if (error != GL_NO_ERROR)
         throw std::runtime_error(std::string(operation) + ": GL error " + std::to_string(error));
 }
-std::unique_ptr<Intermediate> intermediate(int width, int height, GLint format)
+bool has_pixel_buffers(ShaderApi api)
+{
+    return api == ShaderApi::Es3 || (api != ShaderApi::Es2 && GLAD_GL_VERSION_2_1);
+}
+std::unique_ptr<Intermediate> intermediate(int width, int height, GLenum type, ShaderApi api)
 {
     auto target = std::make_unique<Intermediate>();
     target->width = width;
@@ -186,9 +207,12 @@ std::unique_ptr<Intermediate> intermediate(int width, int height, GLint format)
     glGenTextures(1, &target->texture);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, target->texture);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, GL_RGBA,
-                 format == GL_RGB5_A1 ? GL_UNSIGNED_SHORT_5_5_5_1 : GL_UNSIGNED_BYTE, nullptr);
+    if (has_pixel_buffers(api))
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    const GLint format = api == ShaderApi::Es2      ? GL_RGBA
+                         : type == GL_UNSIGNED_BYTE ? GL_RGBA8
+                                                    : GL_RGB5_A1;
+    glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, GL_RGBA, type, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -277,6 +301,8 @@ struct Renderer::Impl
 {
     struct Programs
     {
+        ShaderApi api{ShaderApi::Desktop};
+        GLuint blit_vbo{0};
         GLenum atlas_target{GL_TEXTURE_RECTANGLE};
         bool srgb_control{true};
         GLuint program{0}, blit_program{0};
@@ -284,9 +310,11 @@ struct Renderer::Impl
             mask_output_size{-1};
         GLint global_alpha{-1}, blit_global_alpha{-1};
         GLint output_size{-1}, view{-1}, projection{-1}, flip_x{-1}, atlas_texels{-1},
-            atlas_extent{-1};
+            atlas_extent{-1}, atlas_storage{-1};
         ~Programs()
         {
+            if (blit_vbo)
+                glDeleteBuffers(1, &blit_vbo);
             if (program)
                 glDeleteProgram(program);
             if (blit_program)
@@ -298,12 +326,33 @@ struct Renderer::Impl
     explicit Impl(std::shared_ptr<Programs> programs) : shared(std::move(programs))
     {
     }
+    std::vector<std::uint16_t> short_indices;
+    bool legacy() const noexcept
+    {
+        return legacy_shader(shared->api);
+    }
+    bool es2() const noexcept
+    {
+        return shared->api == ShaderApi::Es2;
+    }
+    std::size_t index_size() const noexcept
+    {
+        return es2() ? sizeof(std::uint16_t) : sizeof(std::uint32_t);
+    }
+    void draw_elements(const DrawCommand& command) const
+    {
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(command.index_count),
+                       es2() ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+                       reinterpret_cast<const void*>(
+                           static_cast<std::uintptr_t>(command.first_index) * index_size()));
+    }
     GLuint vao{0}, vbo{0}, ebo{0};
     ColorComposition composition{ColorComposition::PremultipliedOver};
     std::unique_ptr<Intermediate> color_target, mask_target;
     struct AtlasImage
     {
         GLuint handle{0};
+        std::array<float, 2> storage{};
         AtlasImage() = default;
         AtlasImage(const AtlasImage&) = delete;
         AtlasImage& operator=(const AtlasImage&) = delete;
@@ -342,10 +391,19 @@ struct Renderer::Impl
     }
     void initialize_geometry()
     {
-        glGenVertexArrays(1, &vao);
+        if (!legacy())
+            glGenVertexArrays(1, &vao);
         glGenBuffers(1, &vbo);
         glGenBuffers(1, &ebo);
-        glBindVertexArray(vao);
+        if (vao)
+        {
+            glBindVertexArray(vao);
+            bind_attributes();
+        }
+    }
+    // GL 2.x and ES 2.0 share attribute state with UI, peers and the host.
+    void bind_attributes() const
+    {
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
         glEnableVertexAttribArray(0);
@@ -367,6 +425,8 @@ struct Renderer::Impl
         glUniform4fv(shared->atlas_texels, 1, it->texel_transform.data());
         if (shared->atlas_target == GL_TEXTURE_2D)
             glUniform2fv(shared->atlas_extent, 1, it->extent.data());
+        if (legacy())
+            glUniform2fv(shared->atlas_storage, 1, it->image->storage.data());
         uv_texture = id;
     }
     const Texture* find_texture(TextureId id) const
@@ -392,12 +452,49 @@ Renderer::Renderer(GlLoader loader)
     if (!version)
         throw std::runtime_error("OpenGL requires a current context");
     const bool gles = std::strncmp(version, "OpenGL ES", 9) == 0;
-    if (gles ? (!gladLoadGLES2(loader) || !GLAD_GL_ES_VERSION_3_0)
-             : (!gladLoadGL(loader) || !GLAD_GL_VERSION_3_3))
-        throw std::runtime_error("OpenGL 3.3 core or OpenGL ES 3.0 required");
+    // Merged glad retains pointers from earlier loads. Its extension probe
+    // chooses the GL 3 enumeration API solely from this pointer's presence.
+    if (std::strncmp(version, "OpenGL ES 2.", 12) == 0 || version[0] == '2')
+        glad_glGetStringi = nullptr;
+    if (gles ? (!gladLoadGLES2(loader) || !GLAD_GL_ES_VERSION_2_0)
+             : (!gladLoadGL(loader) || !GLAD_GL_VERSION_2_0))
+        throw std::runtime_error("OpenGL 2.0 or OpenGL ES 2.0 required");
     auto& p = *impl_;
-    p.shared->atlas_target = gles ? GL_TEXTURE_2D : GL_TEXTURE_RECTANGLE;
-    p.shared->srgb_control = !gles || GLAD_GL_EXT_sRGB_write_control;
+    p.shared->api = shader_api();
+    if (!gles && !GLAD_GL_VERSION_3_0 && !GLAD_GL_ARB_framebuffer_object)
+    {
+        if (!GLAD_GL_EXT_framebuffer_object)
+            throw std::runtime_error("OpenGL 2.x requires ARB or EXT framebuffer_object");
+        // EXT exposes suffixed names. Only the common GL_FRAMEBUFFER subset
+        // is used by the legacy path, including capture and UI.
+        glBindFramebuffer = glBindFramebufferEXT;
+        glGenFramebuffers = glGenFramebuffersEXT;
+        glDeleteFramebuffers = glDeleteFramebuffersEXT;
+        glFramebufferTexture2D = glFramebufferTexture2DEXT;
+        glCheckFramebufferStatus = glCheckFramebufferStatusEXT;
+    }
+    if (!glBindFramebuffer || !glGenFramebuffers || !glDeleteFramebuffers ||
+        !glFramebufferTexture2D || !glCheckFramebufferStatus)
+        throw std::runtime_error("incomplete GL framebuffer entry points");
+    if (p.es2())
+    {
+        GLint range[2]{}, precision{};
+        glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, range, &precision);
+        if (!precision)
+            throw std::runtime_error(
+                "OpenGL ES 2.0 requires highp fragment floats for atlas sampling");
+    }
+    if (p.legacy())
+    {
+        constexpr GLfloat triangle[] = {0, 0, 2, 0, 0, 2};
+        glGenBuffers(1, &p.shared->blit_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, p.shared->blit_vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(triangle), triangle, GL_STATIC_DRAW);
+    }
+    p.shared->atlas_target = gles || p.legacy() ? GL_TEXTURE_2D : GL_TEXTURE_RECTANGLE;
+    p.shared->srgb_control =
+        gles ? GLAD_GL_EXT_sRGB_write_control
+             : GLAD_GL_VERSION_3_0 || GLAD_GL_ARB_framebuffer_sRGB || GLAD_GL_EXT_framebuffer_sRGB;
     p.shared->program = link_program(kVertexShader, kFragmentShader);
     p.shared->blit_program = link_program(kBlitVertex, kBlitFragment);
     glUseProgram(p.shared->blit_program);
@@ -414,6 +511,8 @@ Renderer::Renderer(GlLoader loader)
     p.shared->projection = glGetUniformLocation(p.shared->program, "projection");
     p.shared->flip_x = glGetUniformLocation(p.shared->program, "flip_x");
     p.shared->atlas_texels = glGetUniformLocation(p.shared->program, "atlas_texels");
+    if (p.legacy())
+        p.shared->atlas_storage = glGetUniformLocation(p.shared->program, "atlas_storage");
     p.shared->atlas_extent = glGetUniformLocation(p.shared->program, "atlas_extent");
     glUseProgram(p.shared->program);
     glUniform1i(glGetUniformLocation(p.shared->program, "atlas"), 0);
@@ -449,12 +548,15 @@ void Renderer::reserve(Capacity capacity)
     p.prepared_producer.reset();
     p.prepared_revision = 0;
     p.has_prepared_frame = false;
-    glBindVertexArray(p.vao);
+    if (p.vao)
+        glBindVertexArray(p.vao);
     glBindBuffer(GL_ARRAY_BUFFER, p.vbo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, p.ebo);
     glBufferData(GL_ARRAY_BUFFER, byte_size(vertices, sizeof(RenderVertex)), nullptr,
                  GL_DYNAMIC_DRAW);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, byte_size(indices, sizeof(std::uint32_t)), nullptr,
+    if (p.es2() && p.short_indices.size() < indices)
+        p.short_indices.resize(indices);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, byte_size(indices, p.index_size()), nullptr,
                  GL_DYNAMIC_DRAW);
     check_gl("reserve buffers");
     p.vertex_capacity = vertices;
@@ -482,14 +584,18 @@ void Renderer::upload_texture(TextureId id, ImageViewRgba8 image, TextureRegion 
     glGenTextures(1, &atlas->handle);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(p.shared->atlas_target, atlas->handle);
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    if (has_pixel_buffers(p.shared->api))
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    if (!p.es2())
+    {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
     if (p.shared->atlas_target == GL_TEXTURE_2D)
     {
-        // GLES has only normalized samplers. Power-of-two storage gives exact
+        // ES and GL 2 use normalized samplers. Power-of-two storage gives exact
         // binary scaling; arbitrary crop dimensions caused mask-amplified errors.
         const auto storage_size = [max_size](int value)
         {
@@ -497,13 +603,15 @@ void Renderer::upload_texture(TextureId id, ImageViewRgba8 image, TextureRegion 
             while (result < value)
             {
                 if (result > max_size / 2)
-                    throw std::runtime_error("OpenGL ES atlas padding exceeds texture limits");
+                    throw std::runtime_error("GL atlas padding exceeds texture limits");
                 result *= 2;
             }
             return result;
         };
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, storage_size(image.width),
-                     storage_size(image.height), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        const int width = storage_size(image.width), height = storage_size(image.height);
+        atlas->storage = {static_cast<float>(width), static_cast<float>(height)};
+        glTexImage2D(GL_TEXTURE_2D, 0, p.es2() ? GL_RGBA : GL_RGBA8, width, height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width, image.height, GL_RGBA,
                         GL_UNSIGNED_BYTE, image.pixels.data());
     }
@@ -563,9 +671,19 @@ void Renderer::prepare(RenderFrame frame)
                         [](float value) { return !std::isfinite(value); }))
             throw std::runtime_error("nonfinite vertex");
     }
-    for (auto index : frame.indices)
+    for (std::size_t i = 0; i < frame.indices.size(); ++i)
+    {
+        const auto index = frame.indices[i];
         if (index >= frame.vertices.size())
             throw std::runtime_error("frame vertex index out of range");
+        if (p.es2())
+        {
+            if (index > std::numeric_limits<std::uint16_t>::max())
+                throw std::runtime_error("OpenGL ES 2.0 vertex index exceeds 65535");
+            if (!reuse_indices)
+                p.short_indices[i] = static_cast<std::uint16_t>(index);
+        }
+    }
     const auto validate = [&p, &frame](const DrawCommand& command)
     {
         if (!p.find_texture(command.texture) || command.first_index > frame.indices.size() ||
@@ -634,15 +752,16 @@ void Renderer::prepare(RenderFrame frame)
                 content.include(b.right, b.bottom);
             }
         }
-    glBindVertexArray(p.vao);
+    if (p.vao)
+        glBindVertexArray(p.vao);
     glBindBuffer(GL_ARRAY_BUFFER, p.vbo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, p.ebo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, byte_size(frame.vertices.size(), sizeof(RenderVertex)),
                     frame.vertices.data());
     if (!reuse_indices)
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0,
-                        byte_size(frame.indices.size(), sizeof(std::uint32_t)),
-                        frame.indices.data());
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, byte_size(frame.indices.size(), p.index_size()),
+                        p.es2() ? static_cast<const void*>(p.short_indices.data())
+                                : frame.indices.data());
     p.commands.assign(frame.commands.begin(), frame.commands.end());
     p.mask_commands.assign(frame.mask_commands.begin(), frame.mask_commands.end());
     p.masks.assign(frame.masks.begin(), frame.masks.end());
@@ -684,13 +803,27 @@ void Renderer::resize_output(int width, int height)
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
     if (width > maximum || height > maximum)
         throw std::runtime_error("output exceeds GPU texture dimensions");
-    auto color = intermediate(width, height, GL_RGBA8);
+    auto color = intermediate(width, height, GL_UNSIGNED_BYTE, p.shared->api);
+    if (p.es2())
+    {
+        for (const GLenum channel : {GL_RED_BITS, GL_GREEN_BITS, GL_BLUE_BITS, GL_ALPHA_BITS})
+        {
+            GLint bits = 0;
+            glGetIntegerv(channel, &bits);
+            if (bits != 8)
+                throw std::runtime_error("OpenGL ES 2.0 requires RGBA8 color storage");
+        }
+    }
     // Reference readback, rather than its upload type, establishes five-bit
     // stored coverage. Alpha is carried in green; the attachment alpha is unused.
-    auto mask = intermediate(floor_power_two(width), floor_power_two(height), GL_RGB5_A1);
+    auto mask = intermediate(floor_power_two(width), floor_power_two(height),
+                             GL_UNSIGNED_SHORT_5_5_5_1, p.shared->api);
     GLint green_bits = 0;
-    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                          GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green_bits);
+    if (p.legacy())
+        glGetIntegerv(GL_GREEN_BITS, &green_bits);
+    else
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                              GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green_bits);
     if (green_bits != 5)
         throw std::runtime_error("five-bit mask coverage attachment unsupported");
     p.color_target = std::move(color);
@@ -732,10 +865,15 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     if (straight || contents == TargetContents::Clear)
         glClear(GL_COLOR_BUFFER_BIT);
     glUseProgram(p.shared->program);
-    glBindVertexArray(p.vao);
+    if (p.legacy())
+        p.bind_attributes();
+    else
+    {
+        glBindVertexArray(p.vao);
+        glBindSampler(0, 0);
+        glBindSampler(1, 0);
+    }
     glActiveTexture(GL_TEXTURE0);
-    glBindSampler(0, 0);
-    glBindSampler(1, 0);
     glUniform2f(p.shared->output_size, static_cast<float>(target.width),
                 static_cast<float>(target.height));
     glUniform3f(p.shared->view, view.origin_x, view.origin_y, view.scale);
@@ -793,10 +931,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 {
                     const auto& draw = p.mask_commands[definition.first_command + i];
                     p.bind_texture(draw.texture, uv_texture);
-                    glDrawElements(
-                        GL_TRIANGLES, static_cast<GLsizei>(draw.index_count), GL_UNSIGNED_INT,
-                        reinterpret_cast<const void*>(
-                            static_cast<std::uintptr_t>(draw.first_index) * sizeof(std::uint32_t)));
+                    p.draw_elements(draw);
                 }
                 glBindFramebuffer(GL_FRAMEBUFFER, p.color_target->framebuffer);
                 glViewport(0, 0, target.width, target.height);
@@ -826,10 +961,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         {
             glUniform1i(p.shared->protection_pass, 1);
             glBlendFuncSeparate(GL_ONE_MINUS_DST_ALPHA, GL_DST_ALPHA, GL_ZERO, GL_ONE);
-            glDrawElements(
-                GL_TRIANGLES, static_cast<GLsizei>(command.index_count), GL_UNSIGNED_INT,
-                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(command.first_index) *
-                                              sizeof(std::uint32_t)));
+            p.draw_elements(command);
             glUniform1i(p.shared->protection_pass, 0);
         }
         if (command.blend == BlendMode::Multiply)
@@ -839,10 +971,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         else
             glBlendFuncSeparate(straight ? GL_SRC_ALPHA : GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
                                 GL_ONE_MINUS_SRC_ALPHA);
-        glDrawElements(
-            GL_TRIANGLES, static_cast<GLsizei>(command.index_count), GL_UNSIGNED_INT,
-            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(command.first_index) *
-                                          sizeof(std::uint32_t)));
+        p.draw_elements(command);
     }
     if (straight)
     {
@@ -857,6 +986,13 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         glBindTexture(GL_TEXTURE_2D, p.color_target->texture);
         glUniform1f(p.shared->blit_global_alpha, view.alpha);
         glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        if (p.legacy())
+        {
+            glBindBuffer(GL_ARRAY_BUFFER, p.shared->blit_vbo);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+            glDisableVertexAttribArray(1);
+            glDisableVertexAttribArray(2);
+        }
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     // Surface draw/blit failures at the call boundary, before a host accepts the
@@ -872,12 +1008,16 @@ ImageRgba8 Renderer::capture(Target target)
     image.height = target.height;
     image.pixels.resize(static_cast<std::size_t>(target.width) *
                         static_cast<std::size_t>(target.height) * 4);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, target.framebuffer);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindFramebuffer(impl_->legacy() ? GL_FRAMEBUFFER : GL_READ_FRAMEBUFFER, target.framebuffer);
+    if (has_pixel_buffers(impl_->shared->api))
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if (!impl_->es2())
+    {
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    }
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
-    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
     glReadPixels(0, 0, target.width, target.height, GL_RGBA, GL_UNSIGNED_BYTE, image.pixels.data());
     check_gl("capture");
     const auto stride = static_cast<std::size_t>(target.width) * 4;

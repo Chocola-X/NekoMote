@@ -25,7 +25,7 @@ License: **GNU AGPL-3.0** (see [LICENSE](LICENSE)).
 ## Core Features
 
 - **Independent Native Evaluation Core**: Complete implementation of parameterization, timelines, delta pose blending, mesh deformation, nested masking, soft-spring physics, gaze tracking, and touch reactions.
-- **Modern Dual Rendering Backends**: Native support for **OpenGL 3.3 Core** and **Vulkan 1.0**, configured before launch via CLI arguments or plugin settings, with PCI GPU selection (`--gpu pci:...`). **Hot-switching at runtime is not supported**; changing backends requires restarting the process or reloading the plugin.
+- **Graphics backends**: The player and standalone shells try OpenGL 3.3 Core, GLES 3.0, OpenGL 2.x and GLES 2.0 in that order by default. Select a specific context with `--backend opengl33|gles3|opengl2|gles2` or use `--backend vulkan` for Vulkan 1.0. Plasma uses the Qt host context. Standalone programs support PCI GPU selection (`--gpu pci:...`). **Hot-switching at runtime is not supported**; changing backends requires restarting the process or reloading the plugin.
 - **Mainstream Linux Desktop Shell Support**:
   - **KDE Plasma 6 / 5 Plugins**: Seamlessly embedded into the Plasma Shell scenegraph with native graphical configuration and multi-monitor management.
   - **Wayland layer-shell Standalone Shell**: For modern Wayland compositors (Sway, Hyprland, niri, river, etc.), supporting full-screen background anchoring and global gaze tracking.
@@ -328,7 +328,7 @@ The engine provides an open time-based scheduling mechanism that is not limited 
 - **Build Tools**: CMake ≥ 3.25, Ninja, C++20-compatible compiler (GCC ≥ 11 or Clang ≥ 14), Python 3 + Jinja2
 - **Core Dependencies**: libpng 1.6, zlib, Fontconfig (text rendering & font discovery), PulseAudio (libpulse ≥ 13.99)
 - **Windowing & Graphics Backends**:
-  - OpenGL 3.3 Core driver; Vulkan 1.0 requires Vulkan SDK (headers + `glslangValidator`) and ICD loader
+  - OpenGL 3.3 Core, GL 2.x with ARB/EXT framebuffer objects, or GLES 2.0+ (ES 2 needs fragment highp, RGBA8 and RGB5_A1). Vulkan 1.0 requires Vulkan SDK (headers + `glslangValidator`) and ICD loader
   - X11 shell requires `libX11`, `libXrandr`, `libXext` development headers
   - Wayland layer-shell requires `wayland-client ≥ 1.20`, `wayland-scanner`, `wayland-egl`, `wayland-cursor`, and `EGL ≥ 1.5`
   - Plasma plugins require Qt Quick (Plasma 6 needs Qt ≥ 6.4; Plasma 5 needs Qt ≥ 5.12)
@@ -433,7 +433,7 @@ The Plasma plugin drew and swapped at about 58.8 frames per second. The standalo
 src/model/            Strongly typed immutable model asset definitions, geometry & math primitives
 src/runtime/          Parameterization, scenegraph, timeline animation, mesh deformation, physics
 src/asset_io/         Compact format loading, asset validation, atlas decoding
-src/render_gl/        OpenGL 3.3 Core backend executor & GPU state management
+src/render_gl/        OpenGL / GLES backend executor & GPU state management
 src/render_vk/        Vulkan 1.0 backend executor & command buffer recording
 src/application/      Wallpaper Controller, session scheduling, configuration, audio & interaction
 src/ui/               Backend-agnostic UI layout, Hit-Testing, localization & rendering protocols

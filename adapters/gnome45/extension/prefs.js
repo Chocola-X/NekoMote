@@ -79,13 +79,15 @@ export default class NekoMotePreferences extends ExtensionPreferences {
 
         const graphics = new Adw.PreferencesGroup({title: _('Rendering')});
         page.add(graphics);
+        const backends = ['opengl', 'vulkan', 'opengl33', 'gles3', 'opengl2', 'gles2'];
         const backend = new Adw.ComboRow({
             title: _('Rendering backend'),
-            model: Gtk.StringList.new(['OpenGL', 'Vulkan']),
-            selected: settings.get_string('backend') === 'vulkan' ? 1 : 0,
+            model: Gtk.StringList.new(['OpenGL', 'Vulkan', 'OpenGL 3.3 Core',
+                'OpenGL ES 3.0', 'OpenGL 2.x', 'OpenGL ES 2.0']),
+            selected: backends.indexOf(settings.get_string('backend')),
         });
         backend.connect('notify::selected', () => {
-            settings.set_string('backend', backend.selected === 1 ? 'vulkan' : 'opengl');
+            settings.set_string('backend', backends[backend.selected]);
         });
         graphics.add(backend);
         addDescription(graphics,

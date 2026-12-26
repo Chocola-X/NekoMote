@@ -11,6 +11,9 @@ player 另使用窗口宽高。只有 `--save-config` 会写入启动配置，�
 时长。首次启动、自动适配、调整窗口尺寸和退出不会仅为保存默认值创建文件；用户操作
 改变这些偏好时才写入。`--no-save` 允许读取，但禁止保存面板偏好。
 
+独立进程的 `backend` 默认值 `opengl` 自动选择可用 GL 上下文。也可指定
+`opengl33`、`gles3`、`opengl2`、`gles2` 或 `vulkan`。详见 [版本选择](opengl.md)。
+
 ## 路径与实例隔离
 
 默认配置根目录为 `$XDG_CONFIG_HOME/nekomote/`；环境变量未设置或不是绝对路径时，

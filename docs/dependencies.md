@@ -21,7 +21,7 @@ Arch 为 `qt6-tools`。固定依赖模式和系统依赖模式均显式查找，
 | [FLAC](https://github.com/xiph/flac) | 1.4.3 | BSD-3-Clause（libFLAC，COPYING.Xiph） | 无损语音解码及离线编码 | asset_io / importer 私有 |
 | [Catch2](https://github.com/catchorg/Catch2) | v3.5.3 | BSL-1.0 | 测试框架 | unit / renderer / layer-shell tests |
 | [GLFW](https://github.com/glfw/glfw) | 3.4 | zlib/libpng | 窗口与 GL 上下文 | apps/preview、apps/player |
-| [glad](https://github.com/Dav1dde/glad) | v2.0.8 (`73db193f…`) | MIT / Khronos 注册表许可 | OpenGL 3.3 函数加载，使用自带注册表生成 | render_gl |
+| [glad](https://github.com/Dav1dde/glad) | v2.0.8 (`73db193f…`) | MIT / Khronos 注册表许可 | OpenGL 与 GLES 函数加载，含桌面 GL 2.x 的 ARB/EXT 帧缓冲扩展，使用自带注册表生成 | render_gl |
 
 参考采样另用 Node.js、playwright 1.56.1（Apache-2.0，package-lock 固定）和 Python/Pillow；它们不是正式运行时依赖。图形构建生成 glad 需要 Python 与 Jinja2，未引入全局绝对路径。
 

@@ -52,6 +52,16 @@ class PlayerLaunchTests(unittest.TestCase):
         self.run_player("--save-config")
         self.assertEqual(json.loads(default.read_text()), saved)
 
+    def test_gl_preferences_round_trip_without_a_display(self):
+        profile = self.root / "graphics.json"
+        for name in ("opengl", "opengl33", "opengl2", "gles3", "gles2"):
+            with self.subTest(backend=name):
+                self.run_player("--config", profile, "--assets", "assets", "--backend", name,
+                                "--save-config")
+                self.run_player("--config", profile, "--save-config")
+                self.assertEqual(json.loads(profile.read_text())["backend"], name)
+        self.run_player("--config", profile, "--backend", "auto", "--save-config", success=False)
+
     def test_profiles_are_independent_and_state_override_is_normalized(self):
         one, two = self.root / "one.json", self.root / "two.json"
         self.run_player("--config", one, "--assets", "one-assets", "--save-config")

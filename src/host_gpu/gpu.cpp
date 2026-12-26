@@ -263,10 +263,18 @@ void verify_opengl(std::string_view selector, Resolve resolve, void* egl_display
     if (!name)
         throw std::runtime_error("OpenGL context is not current");
     const std::string renderer(reinterpret_cast<const char*>(name));
+    const auto* version = reinterpret_cast<const char*>(get(0x1F02 /* GL_VERSION */));
     std::string actual;
     try
     {
-        const auto uuid_pci = nvidia_uuid_pci(resolve);
+        // UUIDs are matched against the NVIDIA driver inventory only. Mesa
+        // ES 3.0 can expose EXT_memory_object but reject the UUID query, and
+        // neither GL 2 nor ES 2 supports indexed extension enumeration.
+        const auto* vendor_name = reinterpret_cast<const char*>(get(0x1F00 /* GL_VENDOR */));
+        const bool query_uuid =
+            vendor_name && std::string_view(vendor_name).starts_with("NVIDIA") && version &&
+            version[0] != '2' && !std::string_view(version).starts_with("OpenGL ES 2.");
+        const auto uuid_pci = query_uuid ? nvidia_uuid_pci(resolve) : std::string{};
         const auto display_pci = egl_pci(egl_display);
         if (!uuid_pci.empty() && !display_pci.empty() && uuid_pci != display_pci)
             std::fprintf(stderr, "[host_gpu] context GPU=%s differs from EGL display GPU=%s\n",
@@ -287,8 +295,9 @@ void verify_opengl(std::string_view selector, Resolve resolve, void* egl_display
             throw;
         std::fprintf(stderr, "[host_gpu] optional identity query unavailable: %s\n", error.what());
     }
-    std::fprintf(stderr, "[host_gpu] backend=opengl renderer=%s device=%s\n", renderer.c_str(),
-                 actual.empty() ? "unverified" : actual.c_str());
+    std::fprintf(stderr, "[host_gpu] backend=opengl renderer=%s device=%s version=%s\n",
+                 renderer.c_str(), actual.empty() ? "unverified" : actual.c_str(),
+                 version ? version : "unknown");
     detail::verify_identity(selector, actual);
 }
 } // namespace nekomote::host_gpu

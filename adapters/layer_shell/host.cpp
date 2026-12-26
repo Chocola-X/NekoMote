@@ -2,6 +2,7 @@
 
 #include "nekomote/abi.h"
 
+#include <nekomote/host_gpu/gl_context.hpp>
 #include <nekomote/host_gpu/gpu.hpp>
 #include <nekomote/host_session/monitor.hpp>
 
@@ -1005,7 +1006,7 @@ void Host::Impl::process_output_lifecycle()
 void Host::Impl::reconnect_graphics()
 {
     resize();
-    if (options_.backend == Backend::opengl)
+    if (options_.backend != GraphicsBackend::Vulkan)
     {
         egl_window_ = wl_egl_window_create(surface_, pixel_width_, pixel_height_);
         if (!egl_window_)
@@ -1044,35 +1045,44 @@ void Host::Impl::initialize_egl()
     if (egl_display_ == EGL_NO_DISPLAY)
         throw std::runtime_error("cannot obtain Wayland EGL display");
     egl_check(eglInitialize(egl_display_, nullptr, nullptr), "initialize EGL");
-    egl_check(eglBindAPI(EGL_OPENGL_API), "select desktop OpenGL");
-    constexpr EGLint config_attributes[] = {EGL_SURFACE_TYPE,
-                                            EGL_WINDOW_BIT,
-                                            EGL_RENDERABLE_TYPE,
-                                            EGL_OPENGL_BIT,
-                                            EGL_RED_SIZE,
-                                            8,
-                                            EGL_GREEN_SIZE,
-                                            8,
-                                            EGL_BLUE_SIZE,
-                                            8,
-                                            EGL_ALPHA_SIZE,
-                                            8,
-                                            EGL_NONE};
-    EGLint count = 0;
-    egl_check(eglChooseConfig(egl_display_, config_attributes, &egl_config_, 1, &count),
-              "choose EGL config");
-    if (count != 1)
-        throw std::runtime_error("no desktop OpenGL EGL window configuration");
-    constexpr EGLint context_attributes[] = {EGL_CONTEXT_MAJOR_VERSION_KHR,
-                                             3,
-                                             EGL_CONTEXT_MINOR_VERSION_KHR,
-                                             3,
-                                             EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR,
-                                             EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR,
-                                             EGL_NONE};
-    egl_context_ = eglCreateContext(egl_display_, egl_config_, EGL_NO_CONTEXT, context_attributes);
-    if (egl_context_ == EGL_NO_CONTEXT)
-        throw std::runtime_error("cannot create desktop OpenGL 3.3 context");
+    options_.backend = host_gpu::create_gl_context(
+        options_.backend,
+        [&](host_gpu::GlRequest request)
+        {
+            if (!eglBindAPI(request.es ? EGL_OPENGL_ES_API : EGL_OPENGL_API))
+                return false;
+            const EGLint renderable = !request.es          ? EGL_OPENGL_BIT
+                                      : request.major == 3 ? EGL_OPENGL_ES3_BIT
+                                                           : EGL_OPENGL_ES2_BIT;
+            const EGLint config_attributes[] = {EGL_SURFACE_TYPE,
+                                                EGL_WINDOW_BIT,
+                                                EGL_RENDERABLE_TYPE,
+                                                renderable,
+                                                EGL_RED_SIZE,
+                                                8,
+                                                EGL_GREEN_SIZE,
+                                                8,
+                                                EGL_BLUE_SIZE,
+                                                8,
+                                                EGL_ALPHA_SIZE,
+                                                8,
+                                                EGL_NONE};
+            EGLint count = 0;
+            if (!eglChooseConfig(egl_display_, config_attributes, &egl_config_, 1, &count) ||
+                count != 1)
+                return false;
+            const EGLint attributes[] = {EGL_CONTEXT_MAJOR_VERSION_KHR,
+                                         request.major,
+                                         EGL_CONTEXT_MINOR_VERSION_KHR,
+                                         request.minor,
+                                         request.backend == GraphicsBackend::OpenGL33
+                                             ? EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR
+                                             : EGL_NONE,
+                                         EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR,
+                                         EGL_NONE};
+            egl_context_ = eglCreateContext(egl_display_, egl_config_, EGL_NO_CONTEXT, attributes);
+            return egl_context_ != EGL_NO_CONTEXT;
+        });
     resize();
     egl_window_ = wl_egl_window_create(surface_, pixel_width_, pixel_height_);
     if (!egl_window_)
@@ -1119,7 +1129,7 @@ void Host::Impl::initialize_graphics()
 {
     resize();
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == GraphicsBackend::Vulkan)
         initialize_vulkan();
     else
 #endif
@@ -1155,8 +1165,13 @@ void Host::Impl::initialize_graphics()
     if (options_.ui_open && (options_.role == SurfaceRole::layer || options_.desktop_input))
         check(nekomote_wallpaper_set_ui_open(wallpaper_, 1), "open shared controls");
     std::cerr << (options_.role == SurfaceRole::layer ? "layer-shell " : "GNOME ")
-              << (options_.backend == Backend::vulkan ? "Vulkan" : "OpenGL") << " background "
-              << pixel_width_ << 'x' << pixel_height_ << ", scale " << scale_ << ", local pointer "
+              << (options_.backend == GraphicsBackend::Vulkan ? "Vulkan"
+                  : options_.backend == GraphicsBackend::Gles2 ||
+                          options_.backend == GraphicsBackend::Gles3
+                      ? "OpenGL ES"
+                      : "OpenGL")
+              << " background " << pixel_width_ << 'x' << pixel_height_ << ", scale " << scale_
+              << ", local pointer "
               << (options_.desktop_input ? "forwarded by GNOME Shell"
                   : options_.input == InputMode::passthrough
                       ? "disabled (passthrough)"
@@ -1371,7 +1386,7 @@ void Host::Impl::capture()
         throw std::runtime_error("capture dimensions overflow");
     std::vector<uint8_t> pixels(row_bytes * static_cast<size_t>(pixel_height_));
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == GraphicsBackend::Vulkan)
     {
         const auto width = static_cast<size_t>(pixel_width_);
         const auto height = static_cast<size_t>(pixel_height_);
@@ -1401,9 +1416,17 @@ void Host::Impl::capture()
         if (!read_pixels || !pixel_store || !get_error)
             throw std::runtime_error("capture GL functions unavailable");
         pixel_store(GL_PACK_ALIGNMENT, 1);
-        read_pixels(0, 0, pixel_width_, pixel_height_, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        // ES guarantees RGBA/UNSIGNED_BYTE readback. Compact in place for PPM.
+        const auto count = pixels.size() / 3;
+        if (count > std::numeric_limits<size_t>::max() / 4)
+            throw std::runtime_error("capture RGBA dimensions overflow");
+        pixels.resize(count * 4);
+        read_pixels(0, 0, pixel_width_, pixel_height_, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
         if (get_error() != GL_NO_ERROR)
             throw std::runtime_error("diagnostic framebuffer readback failed");
+        for (size_t i = 0; i < count; ++i)
+            for (size_t channel = 0; channel < 3; ++channel)
+                pixels[i * 3 + channel] = pixels[i * 4 + channel];
         // Normalize GL's bottom-left rows to the same top-left output contract.
         for (int row = 0; row < pixel_height_ / 2; ++row)
             std::swap_ranges(pixels.data() + static_cast<size_t>(row) * row_bytes,
@@ -1435,7 +1458,7 @@ void Host::Impl::capture()
 void Host::Impl::render()
 {
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan && vk_host_c_wait_ready(&vk_host_) != 0)
+    if (options_.backend == GraphicsBackend::Vulkan && vk_host_c_wait_ready(&vk_host_) != 0)
         throw std::runtime_error("wait for Vulkan frame failed");
 #endif
     const auto now = Clock::now();
@@ -1468,7 +1491,7 @@ void Host::Impl::render()
     }
     idle_wait_ = false;
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == GraphicsBackend::Vulkan)
     {
         nekomote_vk_target target{};
         if (vk_host_c_begin_frame(&vk_host_, pixel_width_, pixel_height_, 1, &target) != 0)
@@ -1480,7 +1503,7 @@ void Host::Impl::render()
     if (options_.role == SurfaceRole::layer || options_.desktop_input)
         check(nekomote_wallpaper_render_ui(wallpaper_, static_cast<float>(dt)), "render controls");
     const bool capture_frame = !options_.capture.empty() && rendered_frames_ + 1 == options_.frames;
-    if (capture_frame && options_.backend == Backend::opengl)
+    if (capture_frame && options_.backend != GraphicsBackend::Vulkan)
         capture();
     frame_callback_ = wl_surface_frame(surface_);
     if (!frame_callback_)
@@ -1488,7 +1511,7 @@ void Host::Impl::render()
     listen_check(wl_callback_add_listener(frame_callback_, &frame_listener(), this));
     frame_ready_ = false;
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == GraphicsBackend::Vulkan)
     {
         const int result = vk_host_c_present(&vk_host_);
         if (result < 0)
@@ -1511,7 +1534,7 @@ void Host::Impl::render()
         egl_check(eglSwapBuffers(egl_display_, egl_surface_), "present wallpaper");
 #if defined(NEKOMOTE_HAS_VULKAN)
     // Capture only an accepted present, avoiding a stale file on WSI retry.
-    if (capture_frame && options_.backend == Backend::vulkan)
+    if (capture_frame && options_.backend == GraphicsBackend::Vulkan)
         capture();
 #endif
     retry_frame_ = false;
@@ -1600,7 +1623,7 @@ void Host::Impl::wait_events(int timeout)
 
 void Host::Impl::run()
 {
-    if (!options_.list_outputs && options_.backend == Backend::opengl)
+    if (!options_.list_outputs && options_.backend != GraphicsBackend::Vulkan)
         nekomote::host_gpu::prepare_opengl(options_.gpu, nekomote::host_gpu::GlPlatform::Egl);
     initialize_wayland();
     if (options_.list_outputs)
@@ -1637,7 +1660,7 @@ void Host::Impl::run()
 #if defined(NEKOMOTE_HAS_VULKAN)
             // Input and resize can replace GPU resources too, so synchronize
             // before any wallpaper mutation, not just command recording.
-            if (options_.backend == Backend::vulkan && vk_host_c_wait_ready(&vk_host_) != 0)
+            if (options_.backend == GraphicsBackend::Vulkan && vk_host_c_wait_ready(&vk_host_) != 0)
                 throw std::runtime_error("wait for Vulkan frame before input/resize failed");
 #endif
             refresh_availability();
