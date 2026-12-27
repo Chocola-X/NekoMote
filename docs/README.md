@@ -25,6 +25,7 @@
 | [gpu-selection.md](gpu-selection.md) | 运行时 PCI 显卡枚举 (`--list-gpus`) 与指定选卡 (`--gpu pci:...`) 指南 |
 | [native-player.md](native-player.md) | 独立普通窗口播放器（`nekomote_player`）使用与诊断说明 |
 | [asset-format.md](asset-format.md) | 模型与资产格式说明（schema 6 规范化模型、MessagePack + zlib 容器 `model.nkm`） |
+| [model-authoring.md](model-authoring.md) | 从正视图制作动态立绘，含可运行样例、部件绑定、服装拆层和交互验收 |
 | [ui-font-fallback.md](ui-font-fallback.md) | 共享 UI 控制面板、Fontconfig 字体发现与多语言回退机制 |
 | [known-defects.md](known-defects.md) | 已知限制、待闭合边缘缺陷与环境兼容记录 |
 
