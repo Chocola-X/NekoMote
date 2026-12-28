@@ -3,6 +3,8 @@
 当前只支持 **schema 6** 的 `model.nkm` 二进制压缩容器。运行时不读取旧的
 `model.nkm.json` 或原 E-mote JSON；旧资产须显式转换或从 FreeMote 解包输入重建。
 
+已有 Cubism 模型时，按 [Live2D 离线转换指南](live2d-import.md)生成同一版本的容器和预览会话。其图集为模型旁的 `sheet*.png`，动作清单为 `motions.json`。以下命令和输出表针对 **E-mote 解包输入**。
+
 ```bash
 build/release/bin/nekomote_import model.json model.resx.json --output assets/new-model
 # 外置 PNG 可重复传 --texture 'tex#000=relative-atlas.png'
@@ -22,7 +24,7 @@ build/release/bin/nekomote_import model.json model.resx.json --output assets/new
 容器头为 8 字节 `NKMMPK01`，随后是 uint64 小端编码的未压缩 MessagePack 长度，
 余下为 zlib 数据流。内部保留 schema 6 的字段和值语义；更换容器无需改变模型求值公式。
 PNG 保留编码色值与 straight alpha，不做 gamma/ICC 变换；解码直接写入最终 RGBA 缓冲。
-资产树中的 PNG 由导入与迁移工具统一编码：模型纹理与图标为逐行最优滤波 + zlib level 9
+E-mote 资产树中的 PNG 由导入与迁移工具统一编码。模型纹理与图标为逐行最优滤波 + zlib level 9
 的无损重编码，背景图剥离全部辅助元数据块（XMP/iCCP/gAMA 等），像素字节保持原样。
 两种编码都在发布前解码回读并逐字节比较；`nekomote_png_recompress recompress|strip`
 提供同样的两个子命令。优化只影响磁盘占用，解码后显存与稳态内存不变。

@@ -240,8 +240,6 @@ gnome-extensions prefs nekomote@nekopara.uk
 
 从角色设计稿制作新模型，请先读[从正视图制作动态立绘](docs/model-authoring.md)，了解拆层、绑定、交互和验收流程。
 
-已有 Cubism 3 及以上格式的模型和动作时，可试用[Live2D 离线转换工具](docs/live2d-import.md)，保留原始三角网格，提取可复用的变形目标和视线跟随。新导出需要支持三角网格图层的播放器。
-
 NekoMote 运行时只接受当前 **schema 6** 压缩二进制模型（`model.nkm`）与 **version 1** 交互会话（`session.nks.json`）。
 
 > [!NOTE]
@@ -254,7 +252,7 @@ NekoMote 运行时只接受当前 **schema 6** 压缩二进制模型（`model.nk
 
 你可以直接从配套的资产仓库 [NekoMoteAssets](https://github.com/Chocola-X/NekoMoteAssets) 下载已经导入并裁切优化好的现成资产包，解压后直接将其路径填入 `--assets` 或壁纸插件设置中即可。
 
-### 方式二：从原游戏解包素材离线导入
+### 方式二：从 E-mote 解包素材离线导入
 
 1. **导入单个模型**：
    ```bash
@@ -278,6 +276,18 @@ NekoMote 运行时只接受当前 **schema 6** 压缩二进制模型（`model.nk
    python3 tools/import_backgrounds.py --reference-root <原解包根目录> --dest assets
    ```
 
+### 方式三：转换 Live2D 模型和动作（实验性）
+
+已有 Cubism `.model3.json`、未加密的 `.moc3` 和配套纹理时，从源码仓库运行独立的 Python 转换脚本。CI 二进制包不含此脚本。先按[转换指南](docs/live2d-import.md)安装离线依赖并准备播放器，再将示例路径替换为你的模型和一个尚不存在的输出目录。
+
+```bash
+python3 tools/import_live2d.py source/hero.model3.json experiments/hero
+build/dev/bin/nekomote_player --model experiments/hero/model.nkm \
+    --session experiments/hero/session.nks.json --mute --no-save --fit
+```
+
+播放使用支持三角网格图层的新版 NekoMote，无需 SDK。指南还介绍了如何[按动作名预览](docs/live2d-import.md#查看清单和单独播放)、[加入资产库](docs/live2d-import.md#放入资产库)和[配置点击反应](docs/live2d-wallpaper.md)。
+
 ### 规范资产目录结构
 
 ```text
@@ -289,7 +299,8 @@ assets/
 │       └── <型号变体>/               # 二级目录：具体型号（如 date-a）
 │           ├── model.nkm             # schema 6 规范化模型（MessagePack + zlib 紧凑容器）
 │           ├── session.nks.json      # 反应会话规则
-│           ├── textures/             # 预裁切优化后的 PNG 图集
+│           ├── textures/             # E-mote 导入的 PNG 图集
+│           ├── sheet*.png            # Live2D 转换的图集，与 model.nkm 同级
 │           └── audio -> ../audio/main
 ├── backgrounds/
 │   ├── background.json               # 可选：背景多语言显示名字典

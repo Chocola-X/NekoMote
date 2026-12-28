@@ -1,89 +1,195 @@
 # Live2D 动作离线转换
 
-[转换工具](../tools/import_live2d.py)从一套 Cubism `.model3.json` 和动作文件生成 NekoMote schema 6 资产。适合已有完整动作的模型。每个图块保留源三角形和 UV。组内各段动作共享初始顶点和变形目标，各自通过时间线驱动权重、透明度和层序。播放器仍由 NekoMote 负责求值、合成遮罩和渲染，运行时无需 SDK 或 Python。
+用 [`tools/import_live2d.py`](../tools/import_live2d.py) 把一套 Cubism `.model3.json` 和 `.motion3.json` 动作转换成 NekoMote 模型、图集和预览会话。工具保留源三角网格，采样动作和物理，再提取可共享的变形目标。适合已有完整动作、希望在 NekoMote 中播放的模型。转换仍处于实验阶段，先选一套服装和一两个动作验收。
 
-这是实验性转换。工具只读取标准 Cubism 资产。它为预览写出没有角色专属规则的会话，既不扫描角色包的台词、对话记录和事件脚本，也不按动作名推断触摸反应。需要制作完整壁纸时，在独立的资产组装脚本中按[模型制作指南](model-authoring.md)配置触摸、反应、音频和背景。
-
-**播放器要求**。使用含三角网格图层的本版 NekoMote。模型仍使用 schema 6 容器，新增的图层类型和二进制字段需要新版加载器和求值器。旧播放器会拒绝新模型。原有猫娘、手绘模型和旧版曲面转换结果可以直接用新版播放器打开。要获得新结构，请从原始素材重新导出到空目录。
+- **转换**需要源码仓库和 Python 依赖。当前 CI 二进制包不含这套脚本。`nekomote_import` 处理解包的 E-mote 数据。
+- **播放**使用支持三角网格图层的本版 NekoMote，无需 Python 或 Cubism SDK。新资产仍是 schema 6，但早期播放器无法读取新增的图层和二进制字段。已有猫娘、手绘和旧版曲面模型可以直接播放。要获得新结构，请从源素材重新转换。
+- **制作壁纸**可先[加入资产库](#放入资产库)。需要点击触发动作时，再按[触摸反应示例](live2d-wallpaper.md)组装。工具只读取标准模型和动作，不扫描角色包的台词、语音或事件脚本。
 
 ## 准备环境
 
-仅处理来源可信且有权转换的本地模型。备好未加密的 MOC3、模型引用的纹理和物理文件，保留相对目录结构。工具调用第三方 Python 绑定 `live2d-py` 中的 Cubism SDK 和该二进制导出的 Core 接口。仓库不分发 SDK。使用和分发前分别核对绑定、SDK 和素材的许可。
+只处理可信且有权转换的本地文件。入口是 `.model3.json`。按其中 `FileReferences` 的相对路径保留 `Moc` 指向的未加密 `.moc3`、`Textures` 中的全部图集，以及声明了 `Physics` 时对应的物理文件。只有 `.moc3` 或只有编辑工程时，先补齐运行用导出文件。下面示例假定文件布局如下，实际目录和名称可以不同。
 
-验证环境为 Linux x86_64、Python 3.11。Debian 12 可用系统的 `python3-numpy`、`python3-pil`、`python3-msgpack` 和 `python3-opengl`，另装匹配平台的绑定。也可在仓库根目录隔离安装[验证过的版本](../tools/live2d_import/requirements.txt)。转换本身不创建显示窗口，绑定需要系统有 OpenGL 运行库。
-
-```bash
-python3 -m venv experiments/cubism-env
-source experiments/cubism-env/bin/activate
-python3 -m pip install -r tools/live2d_import/requirements.txt
+```text
+source/
+├── hero.model3.json
+├── hero.moc3
+├── hero.2048/texture_00.png
+├── hero.physics3.json
+└── actions/
+    ├── idle01.motion3.json
+    └── wave.motion3.json
 ```
 
-这些依赖仅供离线脚本使用，默认和系统依赖两套 CMake 构建均无需修改。预览和无窗口验证可分别构建 `nekomote_player` 和 `nekomote_session_probe`。
+以下命令从仓库根目录在同一个 Bash 中执行。验证环境为 Linux x86_64、Python 3.11。转换调用第三方绑定 `live2d-py` 内的 Cubism SDK 和该二进制导出的 Core 接口。转换不打开窗口，绑定需要系统 OpenGL 运行库。仓库不分发 SDK，使用和分发前分别核对绑定、SDK 和素材的许可。
+
+```bash
+mkdir -p experiments
+python3.11 -m venv experiments/cubism-env
+source experiments/cubism-env/bin/activate
+python3 -m pip install -r tools/live2d_import/requirements.txt
+python3 -c 'from live2d import _live2d; import numpy, PIL, msgpack'
+```
+
+[这些依赖](../tools/live2d_import/requirements.txt)只用于离线制作。已有新版播放器可跳过编译并替换下文的 `player` 路径。需要从源码构建播放器和无窗口会话探针时，先准备[构建依赖](dependencies.md)。
+
+```bash
+cmake --preset dev -DNEKOMOTE_BUILD_TOOLS=ON -DNEKOMOTE_BUILD_PREVIEW=ON -DNEKOMOTE_BUILD_PLAYER=ON
+cmake --build --preset dev --target nekomote_player nekomote_session_probe -j 2
+```
 
 ## 转换和预览
 
-在仓库根目录运行。输出必须是新目录，工具在同级临时目录转换，成功后一次发布，已有目标会被保留。
+替换 `model` 为入口文件路径。`work` 是本次工作目录，`out` 是工具将要创建的子目录。**不要预建 `out`，即使空目录也会被拒绝。** 转换先写同级临时目录，成功后一次发布。
 
 ```bash
-python3 tools/import_live2d.py source/hero.model3.json experiments/hero
-build/dev/bin/nekomote_player --model experiments/hero/model.nkm \
-    --session experiments/hero/session.nks.json --mute --no-save --fit
+model='source/hero.model3.json'
+work=$(mktemp -d experiments/live2d-XXXXXX)
+out="$work/preview"
+player=build/dev/bin/nekomote_player
+echo "$work"
+python3 tools/import_live2d.py "$model" "$out"
+"$player" --model "$out/model.nkm" --session "$out/session.nks.json" --mute --no-save --fit
 ```
 
-默认采用模型引用的动作列表。列表为空时递归扫描模型目录下的 `*.motion3.json`。没有动作时输出静态默认姿态。动作单独存放时，用 `--motions` 指定目录覆盖默认列表。以去掉 `.motion3.json` 的文件名选动作，重名冲突会报错。默认待机选首个以 idle 开头的动作，找不到则用列表第一项。
+先看待机能否完整循环，再在窗口内移动鼠标检查视线。此时没有配音和点击反应。关闭窗口后可继续检查其他动作。
 
-例如，单独指定动作目录，并选择默认循环动作。
+### 选择动作
+
+1. 默认按 `FileReferences.Motions` 中各组列出的文件导入。列表为空时，递归扫描入口文件所在目录的 `*.motion3.json`。两处都找不到时生成默认姿态 `rest`，仍可检查探测到的实时跟随。
+2. `--motions` **替换**默认列表，递归扫描指定目录，按路径排序。显式目录为空会报错。外置动作、多个角色共用一个父目录、只想试几段动作时，建议用这个选项指向专用目录。
+3. 动作名取文件名去掉 `.motion3.json` 的部分。不同文件即使分属不同子目录也不能重名。默认循环首个以 `idle` 开头的动作（忽略大小写），找不到则选第一项。`--idle` 必须与动作名完全一致，区分大小写。
+
+例如，改用指定目录和待机。下面的 `out` 将指向第二次转换的结果。
 
 ```bash
-python3 tools/import_live2d.py source/hero.model3.json experiments/hero-actions \
-    --motions source/actions --idle idle01
+actions='source/actions'
+out="$work/selected"
+python3 tools/import_live2d.py "$model" "$out" --motions "$actions" --idle idle01
 ```
 
-| 输出 | 用途 |
+### 查看清单和单独播放
+
+| 文件 | 用途 |
 | --- | --- |
-| `model.nkm`、`session.nks.json` | 默认动作单独存放。启动时只读默认模型 |
-| `sheet*.png` | 整套服装共用的重排图集 |
-| `motions.json` | 按动作名查找模型文件、预览会话、时间线和时长。另有每组开销与近似项 |
-| `bankNNN.nkm` | 其余动作按组存放。组内共享网格和变形数据 |
-| `takeNNN.nks.json` | 选择组内某段动作循环播放，配合同一条清单记录的模型文件使用 |
-
-默认待机独立成组。其他动作按是否包含录制口型区分。每组最多 16 个动作，累计源时长以 60 秒为界。单段超过一分钟时单独一组，保留物理状态的连续性。此分组只决定转换工具的预览布局。壁纸可以单独通过 `MotionBank.append` 组织所需的反应，使用返回的起点和长度为每个反应创建时间线。切勿手工拼接两个模型的权重，因为它们的变形基底不同。
-
-按原文件名播放 `wave`，使用清单中的文件组合，不依赖动作顺序或编号。
+| `model.nkm`、`session.nks.json` | 默认动作独立存放，时间线为 `play`。打开待机时不用加载其他动作 |
+| `sheet*.png` | 这套服装共用的重排图集，保留在模型文件旁 |
+| `motions.json` | 离线清单，记录动作名、对应文件、时长、跟随通道、各组开销和近似项 |
+| `bankNNN.nkm` | 其余动作分组存放，组内共享网格和变形数据 |
+| `takeNNN.nks.json` | 从某一组选择一段动作循环播放 |
 
 ```bash
-python3 - experiments/hero-actions wave <<'PYTHON'
+python3 - "$out" <<'PY'
+import json, sys
 from pathlib import Path
-import json, subprocess, sys
-root = Path(sys.argv[1])
-clip = json.loads((root / 'motions.json').read_text())['motions'][sys.argv[2]]
-subprocess.run(['build/dev/bin/nekomote_player', '--model', root / clip['file'],
-                '--session', root / clip['session'], '--mute', '--no-save', '--fit'], check=True)
-PYTHON
+report = json.loads((Path(sys.argv[1]) / 'motions.json').read_text(encoding='utf-8'))
+print('idle', report['idle'], 'tracking', report['tracking'])
+for name, clip in report['motions'].items():
+    print(name, clip['ticks'] / 60, 's', clip['file'], clip['session'], clip['timeline'])
+for note in report['approximations']:
+    print('warning', note)
+PY
 ```
+
+**按清单配对 `file` 与 `session`**。一个 `bank` 可以对应多个 `take`，编号未必相同。播放器不会读取 `motions.json` 来切换动作。`--reaction` 查找会话里的反应标签，裸预览会话的 `reactions` 为空。
+
+以下命令用原动作名 `wave` 选择预览，替换成清单中实际存在的名字即可。如需定步截图，取消示例中 `cmd +=` 一行的注释。
+
+```bash
+python3 - "$out" wave "$player" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+root, name, player = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+clip = json.loads((root / 'motions.json').read_text(encoding='utf-8'))['motions'][name]
+cmd = [player, '--model', root / clip['file'], '--session', root / clip['session'],
+       '--mute', '--no-save', '--fit', '--width', '1280', '--height', '720']
+# 要截取中点，取消下一行的注释。
+# cmd += ['--steps', str(clip['ticks'] // 2), '--capture', root.parent / 'mid.png']
+subprocess.run(cmd, check=True)
+PY
+```
+
+## 放入资产库
+
+一套服装放在一个型号目录。下面只复制默认动作和它需要的图集。保留 `out` 供逐段预览。发布前在独立目录验证，可避免覆盖已有资产。
+
+```bash
+dest="$work/assets/characters/hero/default"
+mkdir -p "$work/assets/characters/hero"
+mkdir "$dest" && cp "$out/model.nkm" "$out/session.nks.json" "$out"/sheet*.png "$dest/"
+"$player" --assets "$work/assets" --character hero/default --mute --no-save --fit \
+    --config "$work/launch.json" --state "$work/panel.json"
+```
+
+其他服装各自转换，放在 `hero/winter/` 等同级目录。不同服装的同名图集不要混放。壁纸插件选择包含 `characters/` 的 `assets/` 目录。静态背景放在 `assets/backgrounds/`，动态背景和语音目录见[资产格式](asset-format.md)。只有一个待机的型号也可以参与换装和背景切换。
+
+要把多段动作做成点击反应，按[触摸反应示例](live2d-wallpaper.md)从源动作组装带多条时间线的 `model.nkm` 和配套会话，再把组装结果作为一个型号。每套服装分别复核命中位置、语音时长和恢复姿态。
 
 ## 实时跟随与动作的关系
 
-[参数探测](../tools/live2d_import/tracking.py)在 SDK 中从默认姿态分别向每个标准参数的两个端点取样，记录各图块实际响应。动作本身的变形权重按时间插值。额外的父层对动画中的图块做小幅平移或转动，输入为零时回到原动作。裁剪源和被裁剪的图块各自保留原来的绑定。此方法近似默认姿态附近的响应，无法完整复现所有参数同时变化的多维插值。
+[参数探测](../tools/live2d_import/tracking.py)在 SDK 中从默认姿态逐一对支持的参数做双向测试。取样距离按默认值到对应端点的比例计算，例如眼球 X 为 84%，头部 X 为 14%。动作本身的变形权重按时间插值。额外的父层对动画中的图块做小幅平移或转动，输入为零时回到原动作。裁剪源和被裁剪的图块各自保留原来的绑定。此方法近似默认姿态附近的响应，无法完整复现所有参数同时变化的多维插值。
 
 | Cubism 参数 | NekoMote 行为 |
 | --- | --- |
-| `ParamEyeBallX/Y` | 眼球随指针移动。将 SDK 向上的 Y 轴换成屏幕向下的 Y 轴，用可见响应网格的高度中位数估算眼线 |
+| `ParamEyeBallX/Y` | 眼球随指针移动。将 SDK 向上的 Y 轴换成屏幕向下的 Y 轴，用有响应的可见眼球网格中心 Y 坐标的中位数估算眼线 |
 | `ParamAngleX/Y/Z`、`ParamBodyAngleX/Y/Z` | 头部和身体叠加有限的朝向变化。保留原动作转身和脚部支撑 |
 | `ParamHairFront/Side/SideL/SideR/Back` | 在已有物理采样上，用一个原生弹簧近似拖拽的横向惯性。没有直接导入原粒子链 |
 | `ParamMouthOpenY` | 没有录制口型时，给响应图块添加 `face_talk`。检测到 LipSync 或变化的开口轨道时优先保留录制口型，避免二次张嘴 |
 
 未探测到响应的网格不会额外移动。自定义参数名、仅改变不透明度的参数、绕中心纯形变均可能没有可提取的偏移。没有视线相关响应时预览会话的 `interaction.eye` 为 null。原动作中的眨眼、表情和回摆仍可播放。独立表情库和任意参数混合尚未导入。
 
-验收时先在相同步数比较无输入姿态，再给会话探针发送左右、上下 move 事件，检查 `eyetrack` 输出及最终网格。用实际播放器拖动后松手，检查发梢回摆。检查转头时眼球是否留在眼白遮罩里，闭眼和嘴角有没有露底。裸预览会话没有音频，验证音量驱动需要另配含音频的反应。
+`motions.json` 的 `tracking` 记录源模型探测结果。即使其中列出 `face_talk`，带录制口型的动作组仍会关闭额外的嘴部绑定。只检测到头部或身体跟随时，`interaction.eye` 也可能为 0，不能据此判断眼球一定会动。
 
-## 转换边界和验收
+## 验收与排错
 
-- 每个动作从独立初态开始，通过 SDK 播放动作和物理，去掉动作整体淡入淡出，以 30 Hz 采样。原动作中的 LipSync 可以随动作保留。声音文件、独立表情库、Pose 组、源应用事件和对话规则不转入会话。暂不支持 PartOpacity 轨道、离屏效果和嵌套遮罩源。
-- 每块 ArtMesh 按 UV 三角形裁取纹理，在透明边缘扩展相邻颜色。保留源网格的顶点对应关系和三角形索引，重排图集后按图块局部坐标换算 UV。
-- 普通遮罩使用原生 stencil，乘法使用 bm19。加色高光近似为白色覆盖，反向遮罩省略，具体图层会写入清单。对照时尤其检查发丝亮度、耳侧遮挡、半闭眼、嘴角和交叉手臂。
-- 单个图块含边距需能放入 4096 × 4096 图集页。单个动作最长 600 秒，单块采样数据最多 256 个样本且不超过 16 MiB。SDK、图集、权重、编码缓冲等另占内存。模型容器解压上限为 512 MiB。
-- 逐动作验收可固定相同的窗口、背景、缩放和原点，SDK 的第 n 个 30 Hz 样本对应播放器 `--steps 2n --capture frame.png`。分别检查起始、峰值、中点、结束前和循环交界。对比前关闭自动呼吸、眨眼和随机输入。只比较中点无法覆盖整段动作。
+### 用会话探针检查视线
+
+以下命令向默认会话发送两次指针移动，检查每段结束时的输出。无需窗口。把 `point` 改为 `[0,-150]` 和 `[0,150]` 可检查上下方向。
+
+```bash
+cat > "$work/gaze.json" <<'JSON'
+{"steps":80,"origin":[0,0],"events":[
+  {"step":0,"kind":"move","point":[-150,0]},
+  {"step":40,"kind":"move","point":[150,0]}
+]}
+JSON
+build/dev/bin/nekomote_session_probe "$out/model.nkm" "$out/session.nks.json" \
+    "$work/gaze.json" "$work/gaze-result.json"
+python3 - "$work/gaze-result.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f:
+    result = json.load(f)
+for i in (39, 80):
+    s = result['samples'][i]
+    gaze = s['differences'].get('eyetrack', {})
+    print(i, {k: gaze.get(k) for k in ('face_eye_LR', 'face_eye_UD', 'head_LR')})
+PY
+```
+
+左右移动时，观察 `face_eye_LR` 是否变号。探针输出表明会话产生了输入，最终还要确认对应网格确实移动。用播放器检查转头、闭眼时眼球是否留在眼白遮罩内，拖动后松手检查发梢回摆。若原动作正常但没有跟随，按顺序检查清单中的通道、会话眼线、探针输出和实际画面。
+
+### 与源动作对照
+
+1. 对照端从同一套原始模型重新加载每个动作，关闭随机输入、自动呼吸、附加眨眼和循环，整体淡入和淡出设为零。按 [SDK 采样器](../tools/live2d_import/cubism.py) 的顺序，每次先推进动作和物理各 1/30 秒，再记录姿态。第 0 个样本已经推进了一次，不能拿加载后的静止画面直接比较。
+2. NekoMote 的动作时钟是每秒 60 tick，清单的 `ticks` 除以 60 得到秒数。动作内从 0 开始计数的样本 `n` 对应 `--steps` 的整数值 `2 * n`，例如第 15 号样本传 `--steps 30`。渲染帧率无需设为 30。选择同一视口、背景、缩放和原点，先在无指针输入下对照。
+3. 至少检查起始、峰值、中点、结束前和循环交界。循环边界可能已回到起点，额外检查 `ticks - 2`。重点看发丝高光、耳侧遮挡、半闭眼、嘴角和交叉手臂。记录出现差异的动作名、步数及 `approximations`。近似项为空也不能代替画面对照。
+
+### 如何处理警告和失败
+
+普通遮罩使用原生 stencil，乘法使用 bm19。ArtMesh 按 UV 三角形裁取纹理，在透明边缘扩展相邻颜色，保留源顶点对应关系和三角形索引。以下几类信息需要分别处理。
+
+| 现象或信息 | 处理 |
+| --- | --- |
+| 找不到 `_live2d`、Core 符号或动态库 | 在运行脚本的同一个 Python 环境执行上面的导入检查，核对绑定版本、平台及 OpenGL 运行库 |
+| `expected an unencrypted MOC3`、一致性检查失败 | 核对入口和 `Moc` 路径，取得完整、受支持的未加密导出文件 |
+| `duplicate motion name`、`unknown motion` | 缩小 `--motions` 目录，核对去掉双后缀后的名称和大小写 |
+| `unbound parameter` | 动作引用模型没有的参数。确认动作与服装匹配，逐段检查缺失的表现 |
+| `not baked`、`additive highlight approximated`、`inverted mask omitted` | 独立表情库和 Pose 组未导入，加色高光用白色覆盖近似，反向遮罩被省略。按清单列出的图层复核，必要时调整源素材 |
+| `unsupported curve`、离屏效果或嵌套遮罩源 | 只接受 Parameter 曲线和 Model 的 EyeBlink、LipSync。PartOpacity 等不支持的语义会中止转换，需要修改源导出或另选动作 |
+| `exceeds atlas page size` | 图集页为 4096 × 4096，四边各留 2 像素。单个裁出图块宽高都不能超过 4092，需在源端拆分或降低图集分辨率 |
+| `shape rank exceeds 64` | 将待机和少数动作放在专用目录，用 `--motions` 分批导出到不同目录。单段仍超限时需简化源动作或拆分模型。各批次权重不可直接拼接 |
+
+动作要求 `Version=3`、曲线非空且数量与声明一致、时长大于 0 且不超过 600 秒。一个几何采样块最多 256 个样本且不超过 16 MiB。SDK、图集、权重和编码缓冲另占内存。模型容器的解压上限为 512 MiB。
 
 ## 从动作提取变形目标
 
@@ -93,11 +199,13 @@ PYTHON
 2. [变形分析](../tools/live2d_import/geometry.py)在每块内按最大顶点坐标误差保留必要的时间采样。长边不足 90 像素时阈值为 0.32 模型像素，其他为 0.68。每块的首尾都保留，动作交界两侧有独立姿态。
 3. 用第一份有效姿态作为基准。每个新姿态减去基准，投影到此图块已有的正交方向上。当最差坐标残差超过上述时间阈值的一半，取相应的整份残差，重新正交化、归一化并加入基底。以前的姿态在新方向上的系数为零。静态图块只保留初始网格。
 4. 每个方向单独取量化步长，步长乘入顶点增量，按时间存储有符号 16 位权重。按各坐标的绝对位移之和检查舍入影响，超过 0.1 模型像素时拒绝导出。每个图块最多 64 个方向。超限时工具报出图块和样本位置，可缩小动作集合或拆分源模型。
-5. [原生求值](../src/runtime/geometry_scene.cpp)从图层绑定的参数取得时间，查找相邻权重键，线性插值后计算每个顶点的位置。每个顶点等于初始位置加各方向位移与权重的乘积之和。跟随、父层变换、遮罩和混合仍通过场景图执行。只有网格拓扑变化才需要重建索引。位移和权重由场景只读共享，求值过程不创建中间姿态数组。
+5. [原生求值](../src/runtime/geometry_scene.cpp)从图层绑定的参数取得时间，查找相邻权重键，线性插值后计算每个顶点的位置。每个顶点等于初始位置加各方向位移与权重的乘积之和。跟随、父层变换、遮罩和混合仍通过场景图执行。位移和权重由场景只读共享，求值过程不创建中间姿态数组。
 
 时间简化、基底拟合和量化是三个独立误差来源。上述阈值以模型像素为单位，不能直接当作屏幕误差。动作只覆盖输入素材给出的参数轨迹。对角度、眨眼、口型等同时变化时的任意组合，无法由有限采样恢复完整的源参数关系。
 
 ## 数据结构与开销
+
+默认待机独立成组。其他动作按是否录有口型分开，每组最多 16 段，累计源时长以 60 秒为界。单段超过一分钟时单独成组，连续推进物理。分组影响预览模型大小和加载范围。正式壁纸若将多个反应组装进同一模型，加载时也会读入这些反应的数据。先按实际交互需求筛选动作，再核对换装耗时和内存。
 
 原生 `type=100` 表示三角网格叶子图层，用常规图层帧选择纹理、深度与透明度，`morph` 记录网格。播放时不识别 Cubism 的参数名称或文件路径。顶点数为 V，方向数为 R，权重键数为 K。
 
@@ -112,4 +220,4 @@ PYTHON
 
 静态图块 R 和 K 同为零，三个二进制字段为空。每个新动作主要增加权重和时间数据。若引入新的变形方向，也会增加整组权重的列数。按图块估算常驻数据时，三个流共占 `8VR + 4K + 2KR` 字节，另计初始网格、场景图和纹理。加载器校验索引、形状、有限数值、时间顺序及元素数量，编译时汇总顶点和索引容量。
 
-`motions.json` 的 `banks` 按模型文件统计。`frames` 为普通图层帧数，`shapes` 为各网格方向数之和，`mesh_keys` 为权重键数，`weights` 为权重标量数，`bytes` 为模型文件大小。不要按引用同一文件的动作个数重复计费。实测数据和适用范围见[性能记录](optimization-lessons.md#三角网格与共享变形目标2026-12-28)。
+`motions.json` 的 `banks` 按模型文件统计。`frames` 为普通图层帧数，`shapes` 为各网格方向数之和，`mesh_keys` 为权重键数，`weights` 为权重标量数，`bytes` 为模型文件大小。不要按引用同一文件的动作个数重复计费。图集、会话和音频另计。白井黑子七套整合模型从旧曲面方案改用共享变形目标后，模型文件总量由 136.39 MB 降至 52.72 MB。夏季校服的 77 段独立预览另计，共 12 个模型文件。这些是特定素材的磁盘占用数据，不能直接推算运行时内存或帧耗时。对照条件见[性能记录](optimization-lessons.md#三角网格与共享变形目标2026-12-28)。
