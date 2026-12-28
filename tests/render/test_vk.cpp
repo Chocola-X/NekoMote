@@ -388,6 +388,44 @@ TEST_CASE("Vulkan transparent order protection multiply and whole-model fade mat
     REQUIRE(pixel(images.second, 32, 32)[3] <= 64);
 }
 
+TEST_CASE("Vulkan overlapping masks preserve independent unions across channel exhaustion",
+          "[gpu][vulkan]")
+{
+    Fixture f;
+    const auto vertices = quad(0, 0, 64, 64, .5f, .5f, .5f, .5f, 1);
+
+    f.upload(TextureId{1}, ImageRgba8{1, 1, {255, 0, 0, 255}});
+    f.upload(TextureId{2}, ImageRgba8{1, 1, {0, 0, 0, 0}});
+    f.upload(TextureId{3}, ImageRgba8{1, 1, {0, 0, 0, 128}});
+    f.upload(TextureId{4}, ImageRgba8{1, 1, {255, 255, 255, 255}});
+    const std::array<DrawCommand, 5> sources{{{TextureId{1}, 0, 6},
+                                              {TextureId{2}, 0, 6},
+                                              {TextureId{3}, 0, 6},
+                                              {TextureId{3}, 0, 6},
+                                              {TextureId{2}, 0, 6}}};
+    const std::array<MaskDefinition, 4> masks{{{0, 1}, {1, 1}, {2, 2}, {4, 1}}};
+    // Full red, invisible white, then white at 24/31 coverage. Revisit the
+    // empty mask before forcing another overlapping mask into fresh storage.
+    const std::array<DrawCommand, 5> commands{
+        {{TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{1}},
+         {TextureId{4}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{2}},
+         {TextureId{4}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{3}},
+         {TextureId{4}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{2}},
+         {TextureId{4}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{4}}}};
+    const RenderFrame frame{vertices, std::span(kIndices).first(6),
+                            commands, ColorComposition::ProtectedStraight,
+                            sources,  masks};
+    f.draw(frame, {}, 71, 69);
+    const auto images = f.capture();
+    require_same_picture(images);
+    const auto color = pixel(images.second, 32, 32);
+    REQUIRE(color[0] == 255);
+    REQUIRE(color[1] >= 197);
+    REQUIRE(color[1] <= 198);
+    REQUIRE(color[2] == color[1]);
+    REQUIRE(color[3] == 255);
+}
+
 TEST_CASE("Vulkan five-bit mask union reuses descriptors beyond original exhaustion point",
           "[gpu][vulkan]")
 {

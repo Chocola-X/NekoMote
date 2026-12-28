@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "mask_batch.hpp"
 #include "spirv_shaders.hpp"
 #include "vk_util.hpp"
 
@@ -241,11 +242,7 @@ struct Bounds
     }
 };
 
-struct Clip
-{
-    int x{0}, y{0}, width{0}, height{0};
-};
-
+using render::Clip;
 struct MaskBounds
 {
     Bounds source, content;
@@ -955,55 +952,56 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc),
                            &pc);
     };
-    // The scratch attachment survives ordinary draws, but another mask overwrites it.
-    // Keep this cache local: every render must observe fresh geometry and view bounds.
-    MaskId scratch_mask{};
-    Clip scratch_clip{};
-    for (const auto& command : p.commands)
+    render::MaskBatch batch;
+    const auto clip_for = [&](MaskId id)
     {
+        const auto& bounds = p.mask_bounds[id.value - 1];
+        return intersect(clip(bounds.source, target, view), clip(bounds.content, target, view));
+    };
+    const std::span<const DrawCommand> commands{p.commands};
+    for (std::size_t pos = 0; pos < commands.size(); ++pos)
+    {
+        const auto& command = commands[pos];
         if (!command.index_count)
             continue;
         if (command.mask.valid())
         {
-            if (scratch_mask != command.mask)
+            const auto* slot = batch.find(command.mask);
+            if (!slot)
             {
+                batch.build(commands.subspan(pos), target.width, target.height, p.mask_target.width,
+                            p.mask_target.height, clip_for);
+                slot = &batch.slots().front();
                 vkCmdEndRenderPass(cmd);
                 record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 p.mask_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 begin(p.shared->mask_pass, p.mask_framebuffer, p.mask_target.width,
                       p.mask_target.height, true, {});
-                const auto& bounds = p.mask_bounds[command.mask.value - 1];
-                scratch_clip = intersect(intersect(clip(bounds.source, target, view),
-                                                   clip(bounds.content, target, view)),
-                                         full);
-                // Internal framebuffer rows follow GL's lower-left arithmetic.
-                const auto scaled = [](int value, int size, int original)
-                { return static_cast<int>(static_cast<std::int64_t>(value) * size / original); };
-                set_scissor({scaled(scratch_clip.x, p.mask_target.width, target.width),
-                             scaled(scratch_clip.y, p.mask_target.height, target.height),
-                             scaled(scratch_clip.width, p.mask_target.width, target.width),
-                             scaled(scratch_clip.height, p.mask_target.height, target.height)});
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                   p.shared->pipelines[kMaskWrite]);
-                pc.mask_write = 1;
                 pc.use_mask = 0;
-                const auto& definition = p.masks[command.mask.value - 1];
-                for (std::uint32_t i = 0; i < definition.command_count; ++i)
+                for (const auto& entry : batch.slots())
                 {
-                    const auto& draw = p.mask_commands[definition.first_command + i];
-                    if (!draw.index_count)
-                        continue;
-                    const auto* texture = p.find_texture(draw.texture);
-                    if (!texture)
-                        throw std::runtime_error("prepared mask texture is unavailable");
-                    pc.atlas_texels = texture->texel_transform;
-                    push();
-                    // Dummy mask prevents sampling an attachment currently being written.
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                            p.shared->pipeline_layout, 0, 1, &texture->unmasked, 0,
-                                            nullptr);
-                    vkCmdDrawIndexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
+                    set_scissor(entry.write);
+                    pc.mask_write = entry.channel;
+                    const auto& definition = p.masks[entry.id.value - 1];
+                    for (std::uint32_t i = 0; i < definition.command_count; ++i)
+                    {
+                        const auto& draw = p.mask_commands[definition.first_command + i];
+                        if (!draw.index_count)
+                            continue;
+                        const auto* texture = p.find_texture(draw.texture);
+                        if (!texture)
+                            throw std::runtime_error("prepared mask texture is unavailable");
+                        pc.atlas_texels = texture->texel_transform;
+                        push();
+                        // Dummy mask prevents sampling an attachment currently being written.
+                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                p.shared->pipeline_layout, 0, 1, &texture->unmasked,
+                                                0, nullptr);
+                        vkCmdDrawIndexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
+                    }
                 }
                 vkCmdEndRenderPass(cmd);
                 record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
@@ -1011,11 +1009,10 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 p.mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 begin(p.shared->color_pass, p.color_framebuffer, target.width, target.height, false,
                       {});
-                scratch_mask = command.mask;
             }
-            set_scissor(scratch_clip);
+            set_scissor(slot->content);
             pc.mask_write = 0;
-            pc.use_mask = 1;
+            pc.use_mask = slot->channel;
         }
         else
         {

@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "mask_batch.hpp"
 #include "shader_source.hpp"
 
 namespace nekomote::render_gl
@@ -91,12 +92,16 @@ void main() {
     vec4 sampled=SAMPLE(atlas,texels);
 #endif
     if (mask_write != 0) {
-        frag=vec4(0.0,sampled.a,0.0,0.0);
+        frag=vec4(mask_write==2 ? sampled.a : 0.0, mask_write==1 ? sampled.a : 0.0,
+                  mask_write==3 ? sampled.a : 0.0, 0.0);
         return;
     }
     vec4 color=sampled*vertex_color;
     color.a*=global_alpha;
-    if (use_mask != 0) color.a*=SAMPLE(alpha_mask,gl_FragCoord.xy/mask_output_size).g;
+    if (use_mask != 0) {
+        vec3 m=SAMPLE(alpha_mask,gl_FragCoord.xy/mask_output_size).rgb;
+        color.a*=use_mask==1 ? m.g : (use_mask==2 ? m.r : m.b);
+    }
     if (protection_pass != 0 && color.a < 0.0000001) discard;
     frag=vec4(premultiply != 0 ? color.rgb*color.a : color.rgb,color.a);
 })";
@@ -255,10 +260,7 @@ struct Bounds
         bottom = std::max(bottom, y);
     }
 };
-struct Clip
-{
-    int x{0}, y{0}, width{0}, height{0};
-};
+using render::Clip;
 struct MaskBounds
 {
     Bounds source, content;
@@ -814,18 +816,24 @@ void Renderer::resize_output(int width, int height)
                 throw std::runtime_error("OpenGL ES 2.0 requires RGBA8 color storage");
         }
     }
-    // Reference readback, rather than its upload type, establishes five-bit
-    // stored coverage. Alpha is carried in green; the attachment alpha is unused.
+    // Each independent union needs the reference five-bit storage precision.
     auto mask = intermediate(floor_power_two(width), floor_power_two(height),
                              GL_UNSIGNED_SHORT_5_5_5_1, p.shared->api);
-    GLint green_bits = 0;
-    if (p.legacy())
-        glGetIntegerv(GL_GREEN_BITS, &green_bits);
-    else
-        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                              GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green_bits);
-    if (green_bits != 5)
-        throw std::runtime_error("five-bit mask coverage attachment unsupported");
+    constexpr std::array<GLenum, 3> legacy_bits{GL_RED_BITS, GL_GREEN_BITS, GL_BLUE_BITS};
+    constexpr std::array<GLenum, 3> attachment_bits{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,
+                                                    GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
+                                                    GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE};
+    for (std::size_t i = 0; i < legacy_bits.size(); ++i)
+    {
+        GLint bits = 0;
+        if (p.legacy())
+            glGetIntegerv(legacy_bits[i], &bits);
+        else
+            glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                  attachment_bits[i], &bits);
+        if (bits != 5)
+            throw std::runtime_error("five-bit RGB mask coverage attachment unsupported");
+    }
     p.color_target = std::move(color);
     p.mask_target = std::move(mask);
 }
@@ -891,16 +899,26 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     glEnable(GL_BLEND);
     glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    // The scratch attachment survives ordinary draws, but another mask overwrites it.
-    // Keep this cache local: every render must observe fresh geometry and view bounds.
-    MaskId scratch_mask{};
-    Clip scratch_clip{};
-    for (const auto& command : p.commands)
+    render::MaskBatch batch;
+    const auto clip_for = [&](MaskId id)
     {
+        const auto& bounds = p.mask_bounds[id.value - 1];
+        return intersect(clip(bounds.source, target, view), clip(bounds.content, target, view));
+    };
+    const std::span<const DrawCommand> commands{p.commands};
+    for (std::size_t pos = 0; pos < commands.size(); ++pos)
+    {
+        const auto& command = commands[pos];
+        if (!command.index_count)
+            continue;
         if (command.mask.valid())
         {
-            if (scratch_mask != command.mask)
+            const auto* slot = batch.find(command.mask);
+            if (!slot)
             {
+                batch.build(commands.subspan(pos), target.width, target.height,
+                            p.mask_target->width, p.mask_target->height, clip_for);
+                slot = &batch.slots().front();
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, 0); // avoid read/write feedback on the scratch mask
                 glActiveTexture(GL_TEXTURE0);
@@ -909,29 +927,21 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 glDisable(GL_SCISSOR_TEST);
                 glClearColor(0, 0, 0, 0);
                 glClear(GL_COLOR_BUFFER_BIT);
-                // The masked group owns its clip, shared by pupil and highlights.
-                // V7 #25/#29 retain that clip across child draws. Clipping each small
-                // child truncates filtered coverage; unclipped sources also diverge.
-                const auto& bounds = p.mask_bounds[command.mask.value - 1];
-                scratch_clip = intersect(intersect(clip(bounds.source, target, view),
-                                                   clip(bounds.content, target, view)),
-                                         {0, 0, target.width, target.height});
-                const auto scaled = [](int value, int size, int original)
-                { return static_cast<int>(static_cast<std::int64_t>(value) * size / original); };
                 glEnable(GL_SCISSOR_TEST);
-                glScissor(scaled(scratch_clip.x, p.mask_target->width, target.width),
-                          scaled(scratch_clip.y, p.mask_target->height, target.height),
-                          scaled(scratch_clip.width, p.mask_target->width, target.width),
-                          scaled(scratch_clip.height, p.mask_target->height, target.height));
-                glUniform1i(p.shared->mask_write, 1);
                 glUniform1i(p.shared->use_mask, 0);
                 glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
-                const auto& definition = p.masks[command.mask.value - 1];
-                for (std::uint32_t i = 0; i < definition.command_count; ++i)
+                for (const auto& entry : batch.slots())
                 {
-                    const auto& draw = p.mask_commands[definition.first_command + i];
-                    p.bind_texture(draw.texture, uv_texture);
-                    p.draw_elements(draw);
+                    const auto& clip_rect = entry.write;
+                    glScissor(clip_rect.x, clip_rect.y, clip_rect.width, clip_rect.height);
+                    glUniform1i(p.shared->mask_write, entry.channel);
+                    const auto& definition = p.masks[entry.id.value - 1];
+                    for (std::uint32_t i = 0; i < definition.command_count; ++i)
+                    {
+                        const auto& draw = p.mask_commands[definition.first_command + i];
+                        p.bind_texture(draw.texture, uv_texture);
+                        p.draw_elements(draw);
+                    }
                 }
                 glBindFramebuffer(GL_FRAMEBUFFER, p.color_target->framebuffer);
                 glViewport(0, 0, target.width, target.height);
@@ -939,11 +949,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 glBindTexture(GL_TEXTURE_2D, p.mask_target->texture);
                 glActiveTexture(GL_TEXTURE0);
                 glUniform1i(p.shared->mask_write, 0);
-                scratch_mask = command.mask;
             }
             glEnable(GL_SCISSOR_TEST);
-            glScissor(scratch_clip.x, scratch_clip.y, scratch_clip.width, scratch_clip.height);
-            glUniform1i(p.shared->use_mask, 1);
+            const auto& r = slot->content;
+            glScissor(r.x, r.y, r.width, r.height);
+            glUniform1i(p.shared->use_mask, slot->channel);
         }
         else
         {

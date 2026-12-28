@@ -27,13 +27,18 @@ layout(location = 0) out vec4 output_color;
 void main() {
     vec4 sampled = textureLod(atlas, texture_uv * pc.atlas_texels.xy + pc.atlas_texels.zw, 0.0);
     if (pc.mask_write != 0) {
-        output_color = vec4(0.0, sampled.a, 0.0, 0.0);
+        output_color = vec4(pc.mask_write == 2 ? sampled.a : 0.0,
+                            pc.mask_write == 1 ? sampled.a : 0.0,
+                            pc.mask_write == 3 ? sampled.a : 0.0, 0.0);
         return;
     }
     vec4 col = sampled * vertex_color;
     col.a *= pc.global_alpha;
     if (pc.use_mask != 0)
-        col.a *= texture(alpha_mask, gl_FragCoord.xy / pc.mask_output_size).g;
+    {
+        vec3 m = texture(alpha_mask, gl_FragCoord.xy / pc.mask_output_size).rgb;
+        col.a *= pc.use_mask == 1 ? m.g : (pc.use_mask == 2 ? m.r : m.b);
+    }
     if (pc.protection_pass != 0 && col.a < 0.0000001) discard;
     output_color = vec4(pc.premultiply != 0 ? col.rgb * col.a : col.rgb, col.a);
 }

@@ -34,7 +34,7 @@ cmake --build --preset release -j4
 
 后端消费公共 `RenderFrame` / `ui::Painter`，图形句柄只存在 render_vk 与 player 宿主边界。UI 图标采用后端本地 token，字体 CPU 度量与布局不依赖 Vulkan。字形/图标更新发生在显式内容变更边界；正常帧复用顶点缓冲、descriptor 和遮罩图像。
 
-遮罩保留 GL 的五位量化语义；按设备能力选择五位绿色通道的 16-bit 格式，当前 NVIDIA 使用 A1R5G5B5。缺少所需格式/颜色混合/采样能力时明确拒绝，不能静默换成不同精度。保护颜色、Multiply、遮罩和共享 group clip 按 GL 顺序执行。透明图元及 UI 保序，字体图集 padding 明确清零。
+遮罩保留 GL 的五位量化语义；按设备能力选择 RGB 各五位的 16-bit 格式，当前 NVIDIA 使用 A1R5G5B5。缺少所需格式/颜色混合/采样能力时明确拒绝，不能静默换成不同精度。保护颜色、Multiply、遮罩和共享 group clip 按 GL 顺序执行。透明图元及 UI 保序，字体图集 padding 明确清零。
 
 ## 验收与范围
 
