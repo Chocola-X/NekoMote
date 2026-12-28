@@ -157,6 +157,7 @@ class GeometryInstance
     std::span<const GeometryPrimitive> primitives() const noexcept;
     // node must come from this instance's current primitives(). Samples an icon
     // in atlas pixel coordinates; useful for geometry evidence and inspection.
+    // Triangle sprites return NaN outside their UV triangles.
     Vec2 sample_atlas_point(NodeId node, Vec2 atlas_pixel) const noexcept;
     // ID must come from scene.locators(). Inactive resource branches are explicit.
     // Valid after either evaluation scope; never substitutes zero for unverified inheritance.

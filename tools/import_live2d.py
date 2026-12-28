@@ -51,6 +51,27 @@ def select_idle(motions, idle):
     return idle
 
 
+def motion_groups(motions, idle, recorded_lips):
+    """Keep default playback independent of library size. Bound preview groups
+    to one minute of source motion, without splitting a long take's physics."""
+    yield [(idle, motions[idle])], recorded_lips(motions[idle])
+    grouped = {False: [], True: []}
+    for label, path in motions.items():
+        if label != idle:
+            grouped[recorded_lips(path)].append((label, path))
+    for lips, items in grouped.items():
+        group, duration = [], 0
+        for label, path in items:
+            seconds = read(path)['Meta']['Duration']
+            if group and (duration + seconds > 60 or len(group) >= 16):
+                yield group, lips
+                group, duration = [], 0
+            group.append((label, path))
+            duration += seconds
+        if group:
+            yield group, lips
+
+
 def convert(args, output, scratch):
     from live2d_import import cubism, geometry, author, tracking
 
@@ -75,17 +96,26 @@ def convert(args, output, scratch):
     report = dict(model=name, idle=idle, tracking=sorted(rig.channels), sample_hz=30,
                   parameters=len(core.parameters), drawables=core.count, motions={})
     warnings = {key + ': not baked' for key in ('Pose', 'Expressions') if refs.get(key)}
-    for index, (label, path) in enumerate(motions.items()):
-        print(f'[{index+1}/{len(motions)}] {label}', flush=True)
-        samples = cubism.sample(core, args.model, path, scratch, warnings)
-        take = author.compile_take(core, tiles, samples, warnings)
-        filename = f'take{index:03d}.nkm'
-        author.save(output / filename, core.canvas, sheets, take, rig=rig,
-                    recorded_lips=author.recorded_lips(path))
-        report['motions'][label] = dict(file=filename, ticks=(len(samples[0])-1)*2)
-        del take, samples
-    os.link(output / report['motions'][idle]['file'], output / 'model.nkm')
-    write(output / 'session.nks.json', author.session(name, rig.eye))
+    report['banks'] = {}
+    groups = motion_groups(motions, idle, author.recorded_lips)
+    for index, (group, lips) in enumerate(groups):
+        bank = author.MotionBank(core, tiles, warnings)
+        filename = 'model.nkm' if index == 0 else f'bank{index:03d}.nkm'
+        clips = []
+        for label, path in group:
+            number = len(report['motions'])
+            print(f'[{number+1}/{len(motions)}] {label}', flush=True)
+            start, length = bank.append(cubism.blocks(core, args.model, path, scratch, warnings))
+            clip = 'play' if label == idle else f'take{number:03d}'
+            session = 'session.nks.json' if label == idle else clip + '.nks.json'
+            clips.append(author.timeline(clip, 'phase', length, start))
+            write(output / session, author.session(name, rig.eye, clip))
+            report['motions'][label] = dict(file=filename, session=session, timeline=clip,
+                                            ticks=length*2)
+        report['banks'][filename] = author.save(output / filename, core.canvas, sheets,
+                                                bank.finish(), rig=rig, recorded_lips=lips,
+                                                timelines=clips)
+        del bank
     report['approximations'] = sorted(warnings)
     write(output / 'motions.json', report)
     for warning in sorted(warnings):

@@ -175,6 +175,8 @@ void validate_asset(const model::ModelAsset& a)
         require(depth < 256, "layer nesting");
         ++layers;
         const auto path = part.group + "/" + part.name + "/" + l.label;
+        if (const auto* error = model::morph_error(l))
+            throw AssetValidationError("invalid asset: " + path + "/" + error);
         require(l.mesh_division >= 0 && l.mesh_division <= 1024, path + "/mesh_division");
         const auto& bindings = l.parameter.empty() ? part.parameter : l.parameter;
         if (l.parameterize.has_value())

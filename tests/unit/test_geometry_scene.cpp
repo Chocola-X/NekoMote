@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -4061,6 +4062,70 @@ TEST_CASE("Geometry capacity covers changing atlas aspect ratios without frame a
     runtime::GeometryInstance varying_instance(*varying.scene);
     REQUIRE(varying_instance.set_parameter(varying.scene->find_variable("curve"), 0.5f));
     REQUIRE(varying_instance.evaluate());
-    REQUIRE(varying_instance.build_frame().error == runtime::GeometryError::UnsupportedTessellation);
+    REQUIRE(varying_instance.build_frame().error ==
+            runtime::GeometryError::UnsupportedTessellation);
     REQUIRE(varying_instance.frame().vertices.empty());
+}
+
+TEST_CASE("Indexed shape weights interpolate, seek and invalidate topology on branch switches",
+          "[runtime][scene]")
+{
+    auto input = rig();
+    auto& left = input.parts[1].layers[0];
+    auto& right = input.parts[2].layers[0];
+    MorphMesh mesh;
+    mesh.positions = {0, 0, 8, 0, 0, 4};
+    mesh.uv = {0, 0, 1, 0, 0, 1};
+    mesh.indices = {0, 1, 2};
+    mesh.deltas = {1, 0, 0, 1, 1, 0, 0, 2, 1, 0, 0, 3};
+    mesh.times = {2, 6};
+    mesh.rank = 2;
+    mesh.weights = {-3, 1, 5, 3};
+    left.type = right.type = kMorphLayer;
+    left.mesh_division = right.mesh_division = 0;
+    left.parameterize = field(0);
+    left.parameter = {{"phase", 0, 8, 8, 0, true}};
+    left.morph = std::make_shared<const MorphMesh>(mesh);
+    mesh.indices = {2, 1, 0};
+    right.morph = std::make_shared<const MorphMesh>(mesh);
+    auto compiled = runtime::compile_geometry_scene(input);
+    REQUIRE(compiled.scene);
+    input = {};
+    runtime::GeometryInstance instance(*compiled.scene);
+    const auto phase = compiled.scene->find_variable("phase");
+    const auto pick = compiled.scene->find_variable("pick");
+    REQUIRE(instance.set_parameter(phase, 4));
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.build_frame());
+    const auto frame = instance.frame();
+    REQUIRE(frame.vertices.size() == 3);
+    REQUIRE(frame.indices.size() == 3);
+    near({frame.vertices[1].x, frame.vertices[1].y}, {21, 27});
+    near({frame.vertices[2].u, frame.vertices[2].v}, {0, 0.125f});
+    const auto id = instance.primitives()[0].node;
+    near(instance.sample_atlas_point(id, {4, 2}), {17, 30});
+    REQUIRE(std::isnan(instance.sample_atlas_point(id, {8, 4}).x));
+    REQUIRE(instance.set_parameter(phase, 8));
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.build_frame());
+    REQUIRE(instance.frame().vertices[0].x == 17.0f);
+    REQUIRE(instance.frame().index_revision == frame.index_revision);
+    REQUIRE(instance.set_parameter(phase, 0));
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.build_frame());
+    REQUIRE(instance.frame().vertices[0].x == 9.0f);
+    REQUIRE(instance.set_parameter(pick, 1));
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.build_frame());
+    REQUIRE(instance.frame().index_revision != frame.index_revision);
+    REQUIRE(instance.frame().indices[0] == 2);
+    measured_allocations = 0;
+    measure_allocations = true;
+    bool ok = true;
+    for (int i = 0; i < 100; ++i)
+        ok = ok && instance.set_parameter(pick, static_cast<float>(i % 2)) && instance.evaluate() &&
+             instance.build_frame();
+    measure_allocations = false;
+    REQUIRE(ok);
+    REQUIRE(measured_allocations == 0);
 }

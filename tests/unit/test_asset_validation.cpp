@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <sstream>
 
 #include "asset_json.hpp"
@@ -260,6 +261,21 @@ TEST_CASE("Dense mesh keys stream across buffers and retain a checked mixed suff
         REQUIRE(prefix.size() == 101);
         std::istream suffix(&input);
         REQUIRE(Json::from_msgpack(suffix) == Json::array());
+    }
+    SECTION("sprite coverage keys without patch data stop at an explicit null")
+    {
+        for (std::size_t i = 0; i < 100; ++i)
+            frames[i]["content"]["value"]["mesh"] = {{"state", i == 99 ? 1 : 0}};
+        model["bp_nonnull"] = 0;
+        const auto bytes = Ordered::to_msgpack(frames);
+        std::stringbuf source(
+            std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        nekomote::asset_io::MeshFrameInput input(source);
+        std::vector<nekomote::model::LayerFrame> prefix;
+        input.read_prefix(prefix);
+        REQUIRE(prefix.size() == 99);
+        REQUIRE(prefix.back().content.data.mesh.state == nekomote::model::FieldState::Missing);
+        REQUIRE(prefix.back().content.data.opa.data == 201.0f);
     }
     SECTION("explicit null and an extra transform use the ordinary decoder")
     {
@@ -779,4 +795,67 @@ TEST_CASE("Malformed physical source data fails with the original field path", "
     REQUIRE_FALSE(imported.ok);
     REQUIRE_FALSE(imported.report.errors.empty());
     REQUIRE(imported.report.errors[0].find(expected) != std::string::npos);
+}
+
+TEST_CASE("Triangle assets validate topology and binary shape tracks", "[asset]")
+{
+    Workspace workspace;
+    const fs::path root{NEKOMOTE_FIXTURES_DIR};
+    auto imported = nekomote::asset_io::import_emote(
+        {root / "minimal.json", root / "minimal.resx.json", root, {}});
+    REQUIRE(imported.ok);
+    auto& layer = imported.asset.parts[0].layers[0];
+    layer.type = nekomote::model::kMorphLayer;
+    layer.mesh_transform = layer.mesh_division = layer.mesh_combine = 0;
+    for (auto& frame : layer.frame_list)
+        frame.content.data.mesh = {};
+    imported.asset.bp_nonnull = imported.asset.cc_nonnull = 0;
+    auto mesh = std::make_shared<nekomote::model::MorphMesh>();
+    mesh->rank = 1;
+    mesh->positions = {0, 0, 4, 0, 4, 2};
+    mesh->uv = {0, 0, 1, 0, 1, 1};
+    mesh->indices = {0, 1, 2};
+    mesh->deltas = {1, 0, 1, 0, 1, 0};
+    mesh->times = {0, 2};
+    mesh->weights = {-1, 2};
+    layer.morph = mesh;
+    const auto bundle = workspace.path / "bundle";
+    REQUIRE(nekomote::asset_io::write_bundle(imported, root, bundle).empty());
+    const auto path = bundle / "model.nkm";
+    auto result = nekomote::asset_io::load_asset(path);
+    INFO((result.errors.empty() ? "" : result.errors[0]));
+    REQUIRE(result.ok);
+    const auto& loaded = result.asset.parts[0].layers[0].morph;
+    REQUIRE(loaded);
+    REQUIRE(loaded->weights == mesh->weights);
+    REQUIRE(loaded->deltas == mesh->deltas);
+    auto document = read(path);
+    auto& record = document["model"]["parts"][0]["layers"][0]["morph"];
+    REQUIRE(record["weights"].get_binary()[0] == 255);
+    REQUIRE(record["weights"].get_binary()[2] == 2);
+    SECTION("bad index")
+    {
+        record["indices"][2] = 3;
+    }
+    SECTION("non-finite delta")
+    {
+        record["deltas"].get_binary()[3] = 0x7f;
+        record["deltas"].get_binary()[2] = 0xc0;
+    }
+    SECTION("partial weight")
+    {
+        record["weights"].get_binary().pop_back();
+    }
+    SECTION("duplicate times")
+    {
+        record["times"].get_binary()[4] = 0;
+    }
+    SECTION("excessive rank")
+    {
+        record["rank"] = 65;
+    }
+    write(path, document);
+    result = nekomote::asset_io::load_asset(path);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE_FALSE(result.errors.empty());
 }

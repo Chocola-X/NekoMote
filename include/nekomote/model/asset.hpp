@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -94,6 +96,20 @@ struct ParamBinding
     bool enabled{true};
 };
 
+// A parameterized, indexed triangle sprite. Positions and deltas are in local
+// model pixels, UVs in normalized top-left icon space. Each vertex owns rank
+// consecutive XY deltas. Times use the layer's parameter domain like layer keys.
+// Weights are signed integers in key-major order; scale is folded into deltas.
+inline constexpr int kMorphLayer = 100;
+inline constexpr std::size_t kMaxMorphRank = 64;
+struct MorphMesh
+{
+    std::vector<float> positions, uv, deltas;
+    std::vector<std::uint32_t> indices, times;
+    std::vector<std::int16_t> weights;
+    std::uint32_t rank{0};
+};
+
 struct Layer
 {
     std::string label;
@@ -108,7 +124,11 @@ struct Layer
     std::vector<ParamBinding> parameter;
     std::vector<LayerFrame> frame_list;
     std::vector<Layer> children;
+    std::shared_ptr<const MorphMesh> morph;
 };
+
+// Null on success. Checked by both file loading and direct scene compilation.
+const char* morph_error(const Layer& layer) noexcept;
 
 struct PriorityFrame
 {

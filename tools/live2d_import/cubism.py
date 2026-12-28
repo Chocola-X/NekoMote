@@ -86,7 +86,7 @@ class Core:
                 if n else np.empty((0, width), dtype=dtype) for i, n in enumerate(counts)]
 
 
-def sample(core, model_path, motion, scratch, warnings):
+def blocks(core, model_path, motion, scratch, warnings):
     """One fresh physics state per take. Sample at 30 Hz for a 60 Hz NekoMote clock."""
     actor = live2d.Model()
     actor.LoadModelJson(str(model_path), False)
@@ -116,21 +116,27 @@ def sample(core, model_path, motion, scratch, warnings):
         if actor.LoadExtraMotion('take', str(path)) != 0:
             raise ValueError(f'{motion}: SDK rejected motion')
         actor.StartMotion('take', 0)
-    if frames * (core.offsets[-1] + core.count) * 8 > 512 * 1024**2:
-        raise ValueError(f'{motion}: geometry samples exceed 512 MiB, split this motion')
-    xy = np.empty((frames, core.offsets[-1], 2), dtype='f')
-    opacity = np.empty((frames, core.count), dtype='f')
-    order = np.empty((frames, core.count), dtype='i')
-    for frame in range(frames):
-        if motion:
-            actor.UpdateMotion(1 / 30)
-            actor.UpdatePhysics(1 / 30)
-        core.values[:] = [actor.GetParamValueByIndex(i) for i in range(len(core.parameters))]
-        core.update()
-        np.concatenate(core.xy, out=xy[frame])
-        xy[frame] *= core.scale
-        opacity[frame] = core.opacity
-        order[frame] = core.order
-    if not np.isfinite(xy).all() or not np.isfinite(opacity).all():
-        raise ValueError(f'{motion}: nonfinite Cubism samples')
-    return xy, opacity, order
+    # Retain a bounded window, even for long clips. The same SDK actor and
+    # physics state advance continuously across block boundaries.
+    stride = int(core.offsets[-1] + core.count) * 8
+    capacity = min(256, (16 << 20) // max(1, stride))
+    if capacity < 2:
+        raise ValueError(f'{motion}: model exceeds geometry workspace')
+    for start in range(0, frames, capacity):
+        count = min(capacity, frames - start)
+        xy = np.empty((count, core.offsets[-1], 2), dtype='f')
+        opacity = np.empty((count, core.count), dtype='f')
+        order = np.empty((count, core.count), dtype='i')
+        for frame in range(count):
+            if motion:
+                actor.UpdateMotion(1 / 30)
+                actor.UpdatePhysics(1 / 30)
+            core.values[:] = [actor.GetParamValueByIndex(i) for i in range(len(core.parameters))]
+            core.update()
+            np.concatenate(core.xy, out=xy[frame])
+            xy[frame] *= core.scale
+            opacity[frame] = core.opacity
+            order[frame] = core.order
+        if not np.isfinite(xy).all() or not np.isfinite(opacity).all():
+            raise ValueError(f'{motion}: nonfinite Cubism samples')
+        yield xy, opacity, order

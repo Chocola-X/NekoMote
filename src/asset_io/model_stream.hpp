@@ -31,6 +31,7 @@ class ModelStream final : public nlohmann::json_sax<Json>
         Part,
         Layers,
         Layer,
+        Morph,
         Frames,
         Frame
     };
@@ -89,6 +90,8 @@ class ModelStream final : public nlohmann::json_sax<Json>
                         kind = Kind::Part;
                     else if (parent.kind == Kind::Layers)
                         kind = Kind::Layer;
+                    else if (parent.kind == Kind::Layer && parent.key == "morph")
+                        kind = Kind::Morph;
                     else if (parent.kind == Kind::Frames)
                         kind = Kind::Frame;
                 }
@@ -202,9 +205,14 @@ class ModelStream final : public nlohmann::json_sax<Json>
     {
         return scalar(std::move(value));
     }
-    bool binary(Json::binary_t&) override
+    bool binary(Json::binary_t& bytes) override
     {
-        throw std::runtime_error("binary values are not supported in model records");
+        if (stack_.empty() || stack_.back().kind != Kind::Morph || bytes.has_subtype())
+            throw std::runtime_error("unexpected binary asset record");
+        const auto& key = stack_.back().key;
+        if (key != "weights" && key != "deltas" && key != "times")
+            throw std::runtime_error("unexpected binary morph field: " + key);
+        return scalar(Json::binary(std::move(bytes)));
     }
     bool start_object(std::size_t) override
     {

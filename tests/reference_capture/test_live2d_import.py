@@ -37,6 +37,18 @@ class DiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'duplicate motion'):
                 import_live2d.discover(model, external)
 
+    def test_preview_groups_keep_idle_separate_and_respect_lip_tracks(self):
+        with tempfile.TemporaryDirectory() as root:
+            motions = {}
+            for name in ['idle', 'wave', 'smile', 'turn', 'speak']:
+                path = Path(root) / f'{name}.motion3.json'
+                path.write_text(json.dumps({'Meta': {'Duration': 30}}))
+                motions[name] = path
+            groups = import_live2d.motion_groups(motions, 'idle', lambda p: p == motions['speak'])
+            self.assertEqual([([name for name, _ in bank], lips) for bank, lips in groups],
+                             [(['idle'], False), (['wave', 'smile'], False), (['turn'], False),
+                              (['speak'], True)])
+
     def test_idle_selection_without_application_rules(self):
         motions = {'wave': None, 'Idle2': None}
         self.assertEqual(import_live2d.select_idle(motions, None), 'Idle2')
@@ -95,8 +107,8 @@ class GeometryTests(unittest.TestCase):
             3: {'head_LR': {1: (2, 0, 0)}},
             4: {'face_eye_LR': {-1: (-3, 0, 0)}, 'face_talk': {1: (0, 2, 0)}}})
         for recorded in (False, True):
-            source = author.layer(3, 'white', [], division=8)
-            pupil = author.layer(4, 'pupil', [], division=8)
+            source = dict(author.layer(3, 'white', []), morph={})
+            pupil = dict(author.layer(4, 'pupil', []), morph={})
             stencil = author.layer(5, 'clip', [])
             stencil.update(type=12, children=[pupil], stencil_composite_mask_layers=['white'])
             take = author.part('base', [source, stencil], 2)
@@ -113,15 +125,79 @@ class GeometryTests(unittest.TestCase):
             coords = [f['content']['value']['coord']['value'] for f in offset['frame_list']]
             self.assertEqual(coords, [[-3, 0, 0], [0, 0, 0], [0, 0, 0]])
 
-    def test_affine_and_peak(self):
-        from live2d_import.geometry import fit, simplify
-        corners = np.array([[0, 0], [1, 0], [0, 1], [1, 1]])
-        world = corners * [30, -15] + [5, 20]
-        controls = fit(corners) @ world
-        np.testing.assert_allclose(controls[[0, 3, 12, 15]], world, atol=1e-4)
-        np.testing.assert_allclose(controls[5], [15, 15], atol=1e-4)
-        points = np.array([[0], [1], [2], [1], [0]], dtype='f')
-        self.assertEqual(simplify(points, 0.01).tolist(), [0, 2, 4])
+    def test_shape_basis_reuses_directions_and_preserves_sparse_detail(self):
+        from live2d_import.geometry import ShapeBasis
+        shape = ShapeBasis((200, 140))
+        uv = np.array([[0, 0], [0, 1], [1, 0]], dtype='f')
+        axes = np.array([[[0, 0], [0, 0], [0, 50]], [[10, 0], [10, 0], [10, 0]]], dtype='f')
+        a = uv + np.linspace(0, 1, 25, dtype='f')[:, None, None] * axes[0]
+        b = a[::-1] + axes[1]
+        b[12] += axes[0]
+        shape.append(0, a)
+        shape.append(25, b)
+        shape.append(50, a)
+        data = shape.encode(uv, np.arange(3))
+        self.assertEqual(data['rank'], 2)
+        times = np.frombuffer(data['times'], '<u4')
+        self.assertLess(len(times), 15)
+        self.assertTrue(set((0, 24, 25, 37, 49, 50, 74)).issubset(times))
+        deltas = np.frombuffer(data['deltas'], '<f4').reshape(3, 2, 2)
+        values = np.frombuffer(data['weights'], '<i2').reshape(-1, 2)
+        weights = np.stack([np.interp(np.arange(75), times, v) for v in values.T])
+        restored = uv + np.einsum('kt,vkc->tvc', weights, deltas)
+        np.testing.assert_allclose(restored, np.concatenate((a, b, a)), atol=.1)
+
+    def test_static_mesh_has_no_animation_payload(self):
+        from live2d_import.geometry import ShapeBasis
+        shape = ShapeBasis((64, 64))
+        points = np.zeros((100, 3, 2), dtype='f')
+        shape.append(0, points)
+        record = shape.encode(points[0], np.arange(3))
+        self.assertEqual(record['rank'], 0)
+        for key in ['times', 'weights', 'deltas']:
+            self.assertEqual(record[key], b'')
+
+    def test_bank_isolates_hidden_takes_and_preserves_depth_and_mask_sources(self):
+        from live2d_import import author, geometry
+        from PIL import Image
+        uv = np.array([[0, 0], [1, 0], [0, 1]], dtype='f')
+        core = SimpleNamespace(count=2, offsets=[0, 3, 6], names=['a', 'b'],
+                               faces=[np.array([[0, 1, 2]])]*2,
+                               flags=[4, 4], masks=[np.array([]), np.array([0])])
+        tiles = {i: geometry.Tile(Image.new('RGBA', (20, 20)), uv, 'sheet') for i in range(2)}
+        bank = author.MotionBank(core, tiles, set())
+        points = np.zeros((4, 6, 2), dtype='f')
+        points[1, 1, 0] = 12
+        alpha = np.array([[0, 1]]*4)
+        depth = np.array([[0, 1], [0, 1], [0, 3], [0, 3]])
+        self.assertEqual(bank.append([(points, alpha, depth)]), (0, 3))
+        self.assertEqual(bank.append([(points, 1-alpha, depth)]), (4, 3))
+        self.assertEqual(bank.append([(points, alpha, depth)]), (8, 3))
+        source, stencil = bank.finish()['layers']
+        self.assertIn(1, np.frombuffer(source['morph']['times'], '<u4'))
+        frames = stencil['children'][0]['frame_list']
+        def state(frame):
+            c = frame['content']['value']
+            return frame['time'], c['opa']['value'], c['coord']['value'][2]
+        states = [state(f) for f in frames]
+        for expected in [(1, 255, 1), (2, 255, 3), (4, 0, 3), (7, 0, 3), (8, 255, 1)]:
+            self.assertIn(expected, states)
+        track = author.timeline('clip', 'phase', 3, 8)['tracks'][0]
+        self.assertEqual([k['value']['value'] for k in track['keys'][:2]], [8, 11])
+
+    def test_tracking_shares_only_adjacent_outer_transforms(self):
+        from live2d_import import author, tracking
+        sprites = [dict(author.layer(i, f'mesh{i}', []), morph={}) for i in range(4)]
+        rig = tracking.Tracking(offsets={
+            i: {'head_LR': {1: (i, 0, 0)}, 'body_LR': {1: (x, 0, 0)}}
+            for i, x in enumerate([1, 1.015, 1.03, 1])})
+        take = author.part('base', list(sprites), 2)
+        author.bind_tracking(take, rig, False)
+        # Adjacent rounding must not accumulate, and the last sibling must
+        # not move ahead of the distinct transform just before it.
+        self.assertEqual([len(root['children']) for root in take['layers']], [2, 1, 1])
+        leaves = [inner['children'][0] for root in take['layers'] for inner in root['children']]
+        self.assertEqual(leaves, sprites)
 
     def test_mesh_mask_and_motion_container(self):
         from live2d_import import author, geometry
@@ -140,12 +216,20 @@ class GeometryTests(unittest.TestCase):
             sheets = geometry.atlas(tiles, folder)
             xy = np.vstack([uv, uv])
             samples = np.stack([xy, xy+2]), np.ones((2, 2)), np.array([[0, 1], [0, 1]])
-            take = author.compile_take(core, tiles, samples, set())
+            bank = author.MotionBank(core, tiles, set())
+            bank.append([samples])
+            take = bank.finish()
             path = folder / 'model.nkm'
-            author.save(path, [16, 16], sheets, take)
+            stats = author.save(path, [16, 16], sheets, take)
+            self.assertEqual(stats['mesh_keys'], 4)
+            self.assertEqual(stats['bytes'], path.stat().st_size)
             result = read_model(path)
             self.assertEqual(result['schema'], 6)
             mask = result['model']['parts'][0]['layers'][1]
             self.assertEqual(mask['stencil_composite_mask_layers'], ['mesh0'])
             self.assertEqual(mask['children'][0]['label'], 'mesh1')
+            mesh = mask['children'][0]['morph']
+            self.assertEqual(mesh['indices'], [0, 1, 2])
+            self.assertEqual(mesh['rank'], 1)
+            self.assertEqual(len(mesh['weights']), 4)
             self.assertEqual(result['model']['timelines'][0]['loop_end'], 2)

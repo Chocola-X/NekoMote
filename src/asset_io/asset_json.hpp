@@ -3,7 +3,9 @@
 #include <nekomote/model/asset.hpp>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <tuple>
@@ -208,6 +210,41 @@ inline void from_json(const Json& j, ParamBinding& v)
     v.enabled = checked_value<decltype(v.enabled)>(j.at("enabled"));
 }
 
+// Compact numeric streams are MessagePack bin values with fixed little-endian
+// components. Never reinterpret the alignment or lifetime of input storage.
+template <typename T>
+void copy_morph_bytes(void* dst, const void* src, std::size_t bytes)
+{
+    static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+    if (bytes == 0)
+        return;
+    std::memcpy(dst, src, bytes);
+    const std::uint16_t one = 1;
+    if (*reinterpret_cast<const unsigned char*>(&one) == 0)
+    {
+        auto* p = static_cast<unsigned char*>(dst);
+        for (std::size_t i = 0; i < bytes; i += sizeof(T))
+            std::reverse(p + i, p + i + sizeof(T));
+    }
+}
+template <typename T>
+Json morph_bytes(const std::vector<T>& values)
+{
+    std::vector<std::uint8_t> bytes(values.size() * sizeof(T));
+    copy_morph_bytes<T>(bytes.data(), values.data(), bytes.size());
+    return Json::binary(std::move(bytes));
+}
+template <typename T>
+void read_morph_bytes(const Json& record, const char* key, std::vector<T>& values)
+{
+    const auto& j = record.at(key);
+    if (!j.is_binary() || j.get_binary().size() % sizeof(T))
+        throw std::runtime_error(std::string("invalid morph stream: ") + key);
+    const auto& bytes = j.get_binary();
+    values.resize(bytes.size() / sizeof(T));
+    copy_morph_bytes<T>(values.data(), bytes.data(), bytes.size());
+}
+
 inline void to_json(Json& j, const Layer& v)
 {
     j = Json{{"label", v.label},
@@ -232,6 +269,17 @@ inline void to_json(Json& j, const Layer& v)
              {"parameter", v.parameter},
              {"frame_list", v.frame_list},
              {"children", v.children}};
+    if (v.morph)
+    {
+        const auto& m = *v.morph;
+        j["morph"] = Json{{"positions", m.positions},
+                          {"uv", m.uv},
+                          {"indices", m.indices},
+                          {"rank", m.rank},
+                          {"deltas", morph_bytes(m.deltas)},
+                          {"times", morph_bytes(m.times)},
+                          {"weights", morph_bytes(m.weights)}};
+    }
 }
 inline void from_json(const Json& j, Layer& v)
 {
@@ -261,6 +309,19 @@ inline void from_json(const Json& j, Layer& v)
     v.parameter = checked_value<decltype(v.parameter)>(j.at("parameter"));
     v.frame_list = checked_value<decltype(v.frame_list)>(j.at("frame_list"));
     v.children = checked_value<decltype(v.children)>(j.at("children"));
+    if (j.contains("morph"))
+    {
+        const auto& record = j.at("morph");
+        auto m = std::make_shared<MorphMesh>();
+        m->rank = checked_value<decltype(m->rank)>(record.at("rank"));
+        m->positions = checked_value<decltype(m->positions)>(record.at("positions"));
+        m->uv = checked_value<decltype(m->uv)>(record.at("uv"));
+        m->indices = checked_value<decltype(m->indices)>(record.at("indices"));
+        read_morph_bytes(record, "deltas", m->deltas);
+        read_morph_bytes(record, "times", m->times);
+        read_morph_bytes(record, "weights", m->weights);
+        v.morph = std::move(m);
+    }
 }
 
 inline void to_json(Json& j, const PriorityFrame& v)

@@ -2,7 +2,7 @@
 
 The player uses the native, bounded, record-streaming decoder. This small tool
 codec intentionally builds a document for offline comparisons only. No Python
-MessagePack dependency is needed; binary/ext values are outside the model schema.
+MessagePack dependency is needed; triangle morph streams use binary values.
 """
 import pathlib
 import struct
@@ -35,6 +35,8 @@ def pack(value):
         raise ValueError('model integer exceeds 64 bits')
     if isinstance(value, float):
         return b'\xcb' + struct.pack('>d', value)
+    if isinstance(value, bytes):
+        return b'\xc6' + struct.pack('>I', len(value)) + value
     if isinstance(value, str):
         body = value.encode('utf-8')
         if len(body) < 32:
@@ -85,6 +87,8 @@ def unpack(payload):
                    0xd0: '>b', 0xd1: '>h', 0xd2: '>i', 0xd3: '>q'}
         if code in formats:
             return number(formats[code])
+        if code in (0xc4, 0xc5, 0xc6):
+            return take(number({0xc4: '>B', 0xc5: '>H', 0xc6: '>I'}[code]))
         if 0xa0 <= code <= 0xbf or code in (0xd9, 0xda, 0xdb):
             size = code - 0xa0 if code <= 0xbf else number({0xd9: '>B', 0xda: '>H', 0xdb: '>I'}[code])
             return take(size).decode('utf-8')

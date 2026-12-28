@@ -1,25 +1,8 @@
-"""Isolate ArtMesh triangles before rectangular sampling and fit bicubic patches."""
+"""Triangle texture extraction and error-bounded morph target fitting."""
 from dataclasses import dataclass
 
 import numpy as np
 from PIL import Image, ImageDraw
-
-
-def basis(t):
-    s = 1 - t
-    return np.array([s**3, 3*t*s*s, 3*t*t*s, t**3]).T
-
-
-def fit(unit):
-    """Precompute a vertex-to-control map. Stabilize regions outside the UV hull
-    towards the best affine map, so narrow or rotated pieces don't explode."""
-    u, v = unit.T
-    matrix = (basis(v)[:, :, None] * basis(u)[:, None, :]).reshape(-1, 16)
-    grid = np.array([[x/3, y/3, 1] for y in range(4) for x in range(4)])
-    affine = grid @ np.linalg.pinv(np.c_[unit, np.ones(len(unit))])
-    penalty = 0.00035 * len(u) / 40
-    return np.linalg.solve(matrix.T @ matrix + penalty * np.eye(16),
-                           matrix.T + penalty * affine).astype('f')
 
 
 def simplify(points, tolerance):
@@ -65,7 +48,7 @@ def bleed(image, additive):
 @dataclass
 class Tile:
     image: Image.Image
-    projection: np.ndarray
+    uv: np.ndarray
     sheet: str = ''
 
 
@@ -85,13 +68,15 @@ def make_tiles(core, paths):
             lo = np.floor(uv.min(0)).astype(int) - 1
             hi = np.ceil(uv.max(0)).astype(int) + 1
             tile = source.crop((*lo, *hi))
+            if np.max(core.faces[i]) >= len(uv):
+                raise ValueError(f'{core.names[i]}: triangle index outside UV array')
             coverage = Image.new('L', tile.size)
             draw = ImageDraw.Draw(coverage)
             for polygon in (uv - lo)[core.faces[i]]:
                 draw.polygon(list(map(tuple, polygon)), fill=255)
             tile.putalpha(Image.composite(tile.getchannel('A'), Image.new('L', tile.size), coverage))
             if tile.getchannel('A').getbbox():
-                tiles[int(i)] = Tile(bleed(tile, core.flags[i] & 1), fit((uv - lo) / tile.size))
+                tiles[int(i)] = Tile(bleed(tile, core.flags[i] & 1), (uv - lo) / tile.size)
     if not tiles:
         raise ValueError('no visible texture triangles')
     return tiles
@@ -130,3 +115,81 @@ def atlas(tiles, output):
         right, bottom = max(right, x-2), max(bottom, y+h+2)
     flush(right, bottom)
     return textures, icons
+
+
+# Bound temporal interpolation and projection separately in model pixels,
+# per coordinate. A linear blend of vertex errors also bounds points inside
+# a triangle. Neither step involves the output resolution or a target FPS.
+_MAX_RANK = 64
+
+
+class ShapeBasis:
+    """Incremental orthogonal blend shapes shared by all clips of one drawable."""
+
+    def __init__(self, size):
+        self.tolerance = .32 if max(size) < 90 else .68
+        self.origin = None
+        self.basis = None
+        self.keys = []
+
+    def append(self, start, points):
+        # Discard linearly predictable poses *before* projecting. Every block
+        # keeps its endpoints, including both sides of a motion boundary.
+        rows = points.reshape(len(points), -1)
+        keep = simplify(rows, self.tolerance)
+        if self.origin is None:
+            self.origin = rows[0].copy()
+            self.basis = np.empty((0, rows.shape[1]), dtype='f')
+        residual = rows[keep] - self.origin
+        weights = residual @ self.basis.T
+        residual -= weights @ self.basis
+        columns = []
+        while True:
+            # Pivot on the worst coordinate, including small isolated features
+            # that could disappear under a mean-square error criterion.
+            peak = np.argmax(np.abs(residual))
+            if abs(residual.flat[peak]) <= self.tolerance / 2:
+                break
+            if len(self.basis) == _MAX_RANK:
+                raise ValueError('shape rank exceeds 64; split the motion set')
+            axis = residual[peak // rows.shape[1]].copy()
+            axis -= (axis @ self.basis.T) @ self.basis
+            norm = np.linalg.norm(axis)
+            if not np.isfinite(norm) or norm < 1e-6:
+                raise ValueError('ill-conditioned shape basis')
+            axis /= norm
+            column = residual @ axis
+            residual -= column[:, None] * axis
+            columns.append(column)
+            self.basis = np.vstack((self.basis, axis))
+        if columns:
+            weights = np.column_stack([weights, *columns])
+        self.keys.append((start + keep, weights))
+
+    def encode(self, uv, indices):
+        rank = len(self.basis)
+        times, weights, deltas = b"", b"", b""
+        if rank:
+            # New directions are orthogonal to the old span. Earlier keys
+            # implicitly have zero weight for them, without refitting history.
+            ticks = np.concatenate([k for k, _ in self.keys])
+            times = ticks.astype("<u4").tobytes()
+            values = np.zeros((len(ticks), rank), dtype='f')
+            first = 0
+            for keys, block in self.keys:
+                values[first:first+len(keys), :block.shape[1]] = block
+                first += len(keys)
+            scales = np.max(abs(values), axis=0) / 32767
+            # Spend unused precision on a coarser binary grid. The sum of
+            # absolute weighted displacements bounds error at every vertex.
+            step = .15 / np.max(np.sum(abs(self.basis), axis=0))
+            scales = np.maximum(scales, step)
+            packed = np.rint(values / scales).clip(-32767, 32767)
+            scaled = self.basis * scales[:, None]
+            if np.max(np.sum(np.abs(scaled), axis=0)) * .5 > .1:
+                raise ValueError('weight rounding error exceeds 0.1 model pixel')
+            deltas = scaled.reshape(rank, -1, 2).transpose(1, 0, 2).astype("<f4").tobytes()
+            weights = packed.astype("<i2").tobytes()
+        return dict(positions=self.origin.tolist(), uv=uv.ravel().tolist(),
+                    indices=indices.ravel().tolist(), rank=rank,
+                    times=times, weights=weights, deltas=deltas)

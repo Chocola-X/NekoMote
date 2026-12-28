@@ -11,7 +11,7 @@ namespace nekomote::asset_io
 {
 namespace
 {
-// Recognize a complete schema-6 mesh key in the order emitted by the offline
+// Recognize a complete schema-6 sprite key in the order emitted by the offline
 // sampler. All map sizes, keys and field states are part of the match. Other
 // encodings, including a different map order, stay with the checked SAX reader.
 class Cursor
@@ -50,10 +50,10 @@ class Cursor
         auto& c = frame.content.data;
         return tag(3) && value("content") && tag(0x8f) && missing("angle") && value("bm") &&
                blend(c.bm) && missing("color") && value("coord") && coordinates(c.coord) &&
-               missing("flip") && value("icon") && text(c.icon) && missing("mask") &&
-               value("mesh") && mesh(c.mesh) && missing("motion") && value("opa") &&
-               opacity(c.opa) && missing("ox") && missing("oy") && value("src") && text(c.src) &&
-               missing("zx") && missing("zy");
+               missing("flip") && value("icon") && text(c.icon) && missing("mask") && key("mesh") &&
+               mesh_field(c.mesh) && missing("motion") && value("opa") && opacity(c.opa) &&
+               missing("ox") && missing("oy") && value("src") && text(c.src) && missing("zx") &&
+               missing("zy");
     }
 
   private:
@@ -151,8 +151,14 @@ class Cursor
         bytes_.remove_prefix(length);
         return true;
     }
-    bool mesh(model::Field<model::MeshData>& field)
+    bool mesh_field(model::Field<model::MeshData>& field)
     {
+        // Indexed sprites key only depth/opacity here. A null or malformed
+        // field must still go through the full checked record decoder.
+        if (tag(0x81))
+            return key("state") && tag(0);
+        if (!tag(0x82) || !key("state") || !tag(2) || !key("value"))
+            return false;
         auto& bp = field.data.bp;
         std::uint32_t count;
         if (!tag(0x82) || !value("bp") || !array(count) || count != bp.data.size())

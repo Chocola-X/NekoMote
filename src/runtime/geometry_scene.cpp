@@ -84,6 +84,7 @@ struct Node
     ResourceId guard;
     Binding binding;
     std::vector<Key> keys;
+    std::shared_ptr<const model::MorphMesh> morph;
     int type{0}, division{0}, priority{0}, maximum_division{0}, child_sync{0};
     float maximum_density{0};
     bool combine{false}, unsupported{false}, has_sprites{false}, mask_source{false};
@@ -270,7 +271,10 @@ struct Compiler
         require(layer.type != 12 || layer.stencil_type == 5, n.label, "unverified stencil type");
         n.parent = parent;
         n.guard = guard;
-        n.type = layer.type;
+        if (const auto* error = model::morph_error(layer))
+            throw std::runtime_error(n.label + ": " + error);
+        n.morph = layer.morph;
+        n.type = n.morph ? 0 : layer.type;
         n.exported_locator = layer.type == 1 && layer.export_self == 1;
         n.neutral_locator_origin =
             n.exported_locator && layer.children.empty() &&
@@ -334,7 +338,9 @@ struct Compiler
             previous = f.time;
             auto p = pose(f, n.label);
             const auto& r = data.resources[p.resource.value];
-            if (r.kind == ResourceKind::Sprite && layer.type == 0)
+            require(!n.morph || !p.active || r.kind == ResourceKind::Sprite, n.label,
+                    "triangle layers require a sprite");
+            if (r.kind == ResourceKind::Sprite && n.type == 0)
             {
                 n.has_sprites = true;
             }
@@ -381,6 +387,43 @@ RigidTransform compose(const RigidTransform& parent, const RigidTransform& local
             product(parent.b, local.c, parent.d, local.d),
             parent.apply(local.translation.x, local.translation.y)};
 }
+// One lookup per visible sprite. Blend coefficients before applying the shape
+// basis so neither a dense pose nor per-vertex searches are needed.
+struct MorphPose
+{
+    const model::MorphMesh& mesh;
+    std::array<float, model::kMaxMorphRank> weights;
+
+    MorphPose(const model::MorphMesh& m, float time) noexcept : mesh(m)
+    {
+        if (!m.rank)
+            return;
+        const auto upper = std::upper_bound(m.times.begin(), m.times.end(), time);
+        const auto next = static_cast<std::size_t>(upper - m.times.begin());
+        const auto a = next == 0 ? 0 : next - 1;
+        const auto b = next == m.times.size() ? a : next;
+        const float t = a == b ? 0.f
+                               : (time - static_cast<float>(m.times[a])) /
+                                     static_cast<float>(m.times[b] - m.times[a]);
+        for (std::size_t k = 0; k < m.rank; ++k)
+        {
+            const float left = m.weights[a * m.rank + k];
+            weights[k] = left + (m.weights[b * m.rank + k] - left) * t;
+        }
+    }
+    Vec2 point(std::size_t vertex) const noexcept
+    {
+        const auto offset = 2 * vertex;
+        Vec2 value{mesh.positions[offset], mesh.positions[offset + 1]};
+        for (std::size_t k = 0; k < mesh.rank; ++k)
+        {
+            const auto i = offset * mesh.rank + 2 * k;
+            value.x += mesh.deltas[i] * weights[k];
+            value.y += mesh.deltas[i + 1] * weights[k];
+        }
+        return value;
+    }
+};
 struct State
 {
     Pose pose;
@@ -395,7 +438,7 @@ struct State
     float depth{0}, opacity{0};
     bool mesh_path{false}, inherited_mesh_path{false};
     bool branch_selected{false};
-    float density{0};
+    float density{0}, morph_time{0};
 };
 Pose interpolate(const Key& a, const Key& b, double time) noexcept
 {
@@ -689,6 +732,14 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset)
             }
             if (!n.has_sprites || n.type != 0)
                 continue;
+            if (n.morph)
+            {
+                data->vertex_capacity += n.morph->positions.size() / 2;
+                data->index_capacity += n.morph->indices.size();
+                require(data->vertex_capacity <= 1000000 && data->index_capacity <= 6000000,
+                        n.label, "triangle capacity exceeded");
+                continue;
+            }
             if (n.division == 0 && n.priority == 2)
                 for (const auto& key : n.keys)
                 {
@@ -766,6 +817,7 @@ struct GeometryInstance::Impl
         std::pair<int, int> dimensions;
         const model::IconRect* rect;
         TextureId texture;
+        const model::MorphMesh* morph;
     };
     // Index topology and atlas UVs survive pose-only changes. Rects belong to scene.
     std::vector<FrameGrid> frame_grids;
@@ -952,11 +1004,13 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
                     static_cast<double>(n.binding.division) /
                     (static_cast<double>(n.binding.end) - static_cast<double>(n.binding.begin)));
         }
+        state.morph_time = time;
         auto& cursor = instance.key_cursors[i];
         if ((cursor != 0 && time < n.keys[cursor - 1].time) ||
             (cursor != n.keys.size() && time >= n.keys[cursor].time))
             cursor = static_cast<std::size_t>(
-                std::upper_bound(n.keys.begin(), n.keys.end(), time, [](double t, const Key& k)
+                std::upper_bound(n.keys.begin(), n.keys.end(), time,
+                                 [](double t, const Key& k)
                                  { return t < static_cast<double>(k.time); }) -
                 n.keys.begin());
         const auto key = n.keys.begin() + static_cast<std::ptrdiff_t>(cursor);
@@ -1198,6 +1252,36 @@ Vec2 GeometryInstance::sample_atlas_point(NodeId node, Vec2 atlas_pixel) const n
     const auto& state = impl_->states[node.value];
     const auto& r = impl_->scene.resources[state.pose.resource.value];
     assert(state.pose.active && r.kind == ResourceKind::Sprite);
+    if (const auto& mesh = impl_->scene.nodes[node.value].morph)
+    {
+        const MorphPose pose(*mesh, state.morph_time);
+        const auto uv = [&](std::size_t i) { return Vec2{mesh->uv[2 * i], mesh->uv[2 * i + 1]}; };
+        const auto point = [&](std::size_t i)
+        {
+            const auto xy = pose.point(i);
+            return impl_->transform(node, xy.x, xy.y);
+        };
+        const Vec2 sample{(atlas_pixel.x - r.rect.left) / r.rect.width,
+                          (atlas_pixel.y - r.rect.top) / r.rect.height};
+        const auto cross = [](Vec2 a, Vec2 b) { return a.x * b.y - a.y * b.x; };
+        for (std::size_t i = 0; i < mesh->indices.size(); i += 3)
+        {
+            const auto a = mesh->indices[i], b = mesh->indices[i + 1], c = mesh->indices[i + 2];
+            const auto u = uv(b) - uv(a), v = uv(c) - uv(a), d = sample - uv(a);
+            const auto det = cross(u, v);
+            if (det == 0)
+                continue;
+            const auto x = cross(d, v) / det, y = cross(u, d) / det;
+            if (x >= 0 && y >= 0 && x + y <= 1)
+            {
+                const auto pa = point(a), pb = point(b), pc = point(c);
+                return {pa.x + (pb.x - pa.x) * x + (pc.x - pa.x) * y,
+                        pa.y + (pb.y - pa.y) * x + (pc.y - pa.y) * y};
+            }
+        }
+        constexpr float missing = std::numeric_limits<float>::quiet_NaN();
+        return {missing, missing};
+    }
     return impl_->transform(node,
                             static_cast<double>(atlas_pixel.x) - static_cast<double>(r.rect.left) -
                                 static_cast<double>(r.rect.origin_x),
@@ -1293,10 +1377,13 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         const auto dimensions = instance.states[p.node.value].mesh_path
                                     ? grid(p.mesh_division, *p.rect)
                                     : std::pair<int, int>{1, 1};
-        vertex_count += static_cast<std::size_t>(dimensions.first + 1) *
-                        static_cast<std::size_t>(dimensions.second + 1);
+        const auto* mesh = instance.scene.nodes[p.node.value].morph.get();
+        vertex_count += mesh ? mesh->positions.size() / 2
+                             : static_cast<std::size_t>(dimensions.first + 1) *
+                                   static_cast<std::size_t>(dimensions.second + 1);
         if (!rebuild_indices)
-            rebuild_indices = instance.frame_grids[i].dimensions != dimensions;
+            rebuild_indices = instance.frame_grids[i].dimensions != dimensions ||
+                              instance.frame_grids[i].morph != mesh;
     }
     if (rebuild_indices)
     {
@@ -1318,19 +1405,61 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         const bool reuse_uv = !rebuild_indices &&
                               instance.frame_grids[primitive_index].rect == p.rect &&
                               instance.frame_grids[primitive_index].texture == p.texture;
-        const Impl::FrameGrid frame_grid{{nx, ny}, p.rect, p.texture};
+        const auto* mesh = instance.scene.nodes[p.node.value].morph.get();
+        const Impl::FrameGrid frame_grid{{nx, ny}, p.rect, p.texture, mesh};
         if (rebuild_indices)
             instance.frame_grids.push_back(frame_grid);
         else
             instance.frame_grids[primitive_index] = frame_grid;
         ++primitive_index;
         const auto first = first_index;
-        const auto index_count = static_cast<std::uint32_t>(nx * ny * 6);
+        const auto index_count = mesh ? static_cast<std::uint32_t>(mesh->indices.size())
+                                      : static_cast<std::uint32_t>(nx * ny * 6);
         first_index += index_count;
         const auto& texture = instance.scene.textures[p.texture.value - 1];
         const float inv_tex_w = 1.0f / static_cast<float>(texture.width);
         const float inv_tex_h = 1.0f / static_cast<float>(texture.height);
         const auto& world = instance.states[p.node.value].world;
+        const auto mask = instance.scene.nodes[p.node.value].mask;
+        if (mask.valid() && p.opacity > 0)
+            instance.used_masks[mask.value - 1] = true;
+        const DrawCommand command{p.texture,
+                                  first,
+                                  index_count,
+                                  instance.states[p.node.value].pose.blend,
+                                  r.attr == 1 && instance.states[p.node.value].pose.blend ==
+                                                     BlendMode::Over
+                                      ? ColorProtection::PreserveTranslucent
+                                      : ColorProtection::None,
+                                  mask};
+        p.draw = command;
+        instance.node_commands[p.node.value] = command;
+        if (p.opacity > 0)
+            instance.commands.push_back(command);
+        if (mesh)
+        {
+            const MorphPose pose(*mesh, instance.states[p.node.value].morph_time);
+            const auto count = mesh->positions.size() / 2;
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                auto& vertex = instance.vertices[base + i];
+                const auto local = pose.point(i);
+                const auto point = instance.deform(p.node, world.apply(local.x, local.y));
+                vertex.x = point.x;
+                vertex.y = point.y;
+                vertex.color = {1, 1, 1, p.opacity};
+                if (!reuse_uv)
+                {
+                    vertex.u = (r.left + mesh->uv[2 * i] * r.width) * inv_tex_w;
+                    vertex.v = (r.top + mesh->uv[2 * i + 1] * r.height) * inv_tex_h;
+                }
+            }
+            if (rebuild_indices)
+                for (auto index : mesh->indices)
+                    instance.indices.push_back(base + index);
+            base += static_cast<std::uint32_t>(count);
+            continue;
+        }
         const double left = -static_cast<double>(r.origin_x);
         const double top = -static_cast<double>(r.origin_y);
         // Author tessellation saves the four rigid world corners first, then
@@ -1402,22 +1531,6 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                         instance.indices.push_back(index);
                 }
         base += static_cast<std::uint32_t>((nx + 1) * (ny + 1));
-        const auto mask = instance.scene.nodes[p.node.value].mask;
-        if (mask.valid() && p.opacity > 0)
-            instance.used_masks[mask.value - 1] = true;
-        const DrawCommand command{p.texture,
-                                  first,
-                                  index_count,
-                                  instance.states[p.node.value].pose.blend,
-                                  r.attr == 1 && instance.states[p.node.value].pose.blend ==
-                                                     BlendMode::Over
-                                      ? ColorProtection::PreserveTranslucent
-                                      : ColorProtection::None,
-                                  mask};
-        p.draw = command;
-        instance.node_commands[p.node.value] = command;
-        if (p.opacity > 0)
-            instance.commands.push_back(command);
     }
     for (std::size_t i = 0; i < instance.scene.masks.size(); ++i)
     {

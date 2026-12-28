@@ -5,8 +5,11 @@ import msgpack
 import numpy as np
 
 from model_container import write_payload
-from .geometry import simplify
+from .geometry import ShapeBasis
 from .tracking import GAZE, Tracking
+
+
+_MORPH_LAYER = 100  # model::kMorphLayer
 
 
 def field(value=None):
@@ -19,14 +22,14 @@ def key(time, **values):
     return dict(time=int(time), type=3, content=field(content))
 
 
-def layer(index, label, frames, variable='', end=0, division=0):
+def layer(index, label, frames, variable='', end=0):
     bindings = []
     if variable:
         bindings.append(dict(id=variable, range_begin=0, range_end=end, enabled=True,
                              division=end, discretization=0))
     return dict(label=label, original_index=index, type=0, coordinate=0, export_self=0,
                 ground_correction=0, inherit_mask=0x20007fc, join_target=1, mesh_combine=0,
-                mesh_division=division, mesh_sync_child_mask=0, mesh_transform=int(division > 0),
+                mesh_division=0, mesh_sync_child_mask=0, mesh_transform=0,
                 motion_independent_layer_inherit=0, obj_tri_priority=2, transform_order=[0, 3, 2, 1],
                 parameter=bindings, parameterize=field(0 if variable else None),
                 frame_list=frames, shape=field(), stencil_type=0,
@@ -39,56 +42,107 @@ def part(name, layers, length):
                 layer_index_map={v['label']: i for i, v in enumerate(layers)})
 
 
-def compile_take(core, tiles, samples, warnings):
-    xy, opacity, order = samples
-    length = len(xy) - 1
-    used = {i for i in tiles if opacity[:, i].max() > 0}
-    if not used:
-        raise ValueError('no visible textured meshes in this take')
-    sources = {int(j) for i in used for j in core.masks[i].flat if not core.flags[i] & 8}
-    if not sources.issubset(tiles):
-        raise ValueError(f'missing mask geometry: {sources.difference(tiles)}')
-    layers = []
-    for i in sorted(used | sources):
-        tile = tiles[i]
-        w, h = tile.image.size
-        points = xy[:, core.offsets[i]:core.offsets[i+1]]
-        controls = tile.projection @ points
-        if not np.isfinite(controls).all():
-            raise ValueError(f'{core.names[i]}: invalid patch')
-        # Preserve draw order changes and approximately one alpha level at small scales.
-        channels = np.column_stack([controls.reshape(len(xy), 32), opacity[:, i]*120,
-                                    order[:, i]*3]).astype('f')
-        keep = simplify(channels, 0.36 if max(w, h) < 90 else 0.86)
-        frames = []
-        for t in keep:
-            patch = (controls[t] / tile.image.size).ravel().tolist()
-            frames.append(key(t, src=tile.sheet, icon=f'mesh{i}', coord=[0, 0, int(order[t, i])],
-                              opa=round(float(opacity[t, i])*255), bm=19 if core.flags[i] & 2 else 0,
-                              mesh=dict(bp=field(patch), cc=field())))
-        division = max(8, min(32, (w+h)//22 + 6))
-        node = layer(i, f'mesh{i}', frames, 'phase', length, division)
-        if core.flags[i] & 1:
-            warnings.add(f'{core.names[i]}: additive highlight approximated with white coverage')
-        if len(core.masks[i]):
-            if core.flags[i] & 8:
-                warnings.add(f'{core.names[i]}: inverted mask omitted')
-            elif i in sources:
-                raise ValueError(f'{core.names[i]}: nested mask source unsupported')
-            else:
-                mask = layer(core.count+i, f'clip{i}', [key(0, opa=255)])
-                mask.update(type=12, stencil_type=5, children=[node],
-                            stencil_composite_mask_layers=[f'mesh{j}' for j in core.masks[i].flat])
-                node = mask
-        layers.append(node)
-    return part('base', layers, length)
+class MotionBank:
+    """One parameter domain for many takes. Clips reference disjoint ranges.
+
+    append() consumes a stream of fixed-rate blocks, retaining shape coefficients
+    and coverage/order changes. Its result is the clip start and duration in
+    sample units. Only the caller knows which actions will be triggered together.
+    """
+
+    def __init__(self, core, tiles, warnings):
+        self.core, self.tiles, self.warnings = core, tiles, warnings
+        self.shapes = {}
+        self.states = {}
+        self.end = 0
+
+    def append(self, blocks):
+        start = self.end
+        for xy, opacity, order in blocks:
+            if not len(xy) or self.end + len(xy) > 1 << 24:
+                raise ValueError('invalid motion bank length')
+            alpha = np.rint(opacity.astype(float)*255).astype(int)
+            used = {i for i in self.tiles if alpha[:, i].max() > 0}
+            sources = {int(j) for i in used if not self.core.flags[i] & 8
+                       for j in self.core.masks[i].flat}
+            if not sources.issubset(self.tiles):
+                raise ValueError(f'missing mask geometry: {sources.difference(self.tiles)}')
+            for i in used | sources:
+                tile = self.tiles[i]
+                if i not in self.shapes:
+                    self.shapes[i] = ShapeBasis(tile.image.size)
+                points = xy[:, self.core.offsets[i]:self.core.offsets[i+1]]
+                try:
+                    self.shapes[i].append(self.end, points)
+                except ValueError as exc:
+                    raise ValueError(f'{self.core.names[i]} at {self.end}: {exc}') from exc
+                # Animate coverage and depth independently of shape. Retain
+                # both sides of every change so short occlusions survive.
+                a, z = alpha[:, i], order[:, i]
+                changes = np.flatnonzero((a[1:] != a[:-1]) | (z[1:] != z[:-1]))
+                times = np.unique(np.r_[0, changes, changes+1, len(a)-1])
+                states = self.states.setdefault(i, [])
+                for t in times:
+                    states.append((int(self.end+t), int(a[t]), int(z[t])))
+            for i in self.states.keys() - used - sources:
+                states = self.states[i]
+                if states[-1][1]:
+                    states.append((self.end, 0, states[-1][2]))
+                if len(xy) > 1 or states[-1][0] < self.end:
+                    states.append((self.end + len(xy) - 1, 0, states[-1][2]))
+            self.end += len(xy)
+        if self.end - start < 2:
+            raise ValueError('motion must contain at least two samples')
+        return start, self.end - start - 1
+
+    def finish(self, name='base', variable='phase'):
+        if not self.shapes:
+            raise ValueError('no visible textured meshes in this motion bank')
+        layers = []
+        core = self.core
+        sources = {int(j) for i in self.shapes if not core.flags[i] & 8
+                   for j in core.masks[i].flat}
+        length = self.end - 1
+        for i, shape in sorted(self.shapes.items()):
+            tile = self.tiles[i]
+            # Repeated holds across blocks and clips only need their two ends.
+            # Collinear alpha ramps can be interpolated exactly by the player.
+            states = []
+            for sample in self.states[i]:
+                t, a, z = sample
+                if len(states) >= 2:
+                    x, y, u = states[-2]
+                    b, c, v = states[-1]
+                    if u == v == z and (c-y)*(t-b) == (a-c)*(b-x):
+                        states.pop()
+                states.append(sample)
+            if len(states) > 1 and states[-1][1:] == states[-2][1:]:
+                states.pop()
+            frames = [key(t, src=tile.sheet, icon=f'mesh{i}', coord=[0, 0, z], opa=a,
+                          bm=19 if core.flags[i] & 2 else 0) for t, a, z in states]
+            node = layer(i, f'mesh{i}', frames, variable, length)
+            node.update(type=_MORPH_LAYER, morph=shape.encode(tile.uv, core.faces[i]))
+            if core.flags[i] & 1:
+                self.warnings.add(f'{core.names[i]}: additive highlight approximated with white coverage')
+            if len(core.masks[i]):
+                if core.flags[i] & 8:
+                    self.warnings.add(f'{core.names[i]}: inverted mask omitted')
+                elif i in sources:
+                    raise ValueError(f'{core.names[i]}: nested mask source unsupported')
+                else:
+                    mask = layer(core.count+i, f'clip{i}', [key(0, opa=255)])
+                    mask.update(type=12, stencil_type=5, children=[node],
+                                stencil_composite_mask_layers=[f'mesh{j}' for j in core.masks[i].flat])
+                    node = mask
+            layers.append(node)
+        return part(name, layers, length)
 
 
-def timeline(label, phase, length):
+def timeline(label, phase, length, start=0):
     # Reset the cursor on every loop. Runtime transition duration is next - time - 1.
     ticks = length * 2
     keys = [dict(time=t, type=2, value=field(value), easing=field(0.0))
-            for t, value in [(0, 0), (1, length)]]
+            for t, value in [(0, start), (1, start + length)]]
     keys.append(dict(time=ticks+2, type=0, value=field(), easing=field()))
     return dict(label=label, diff=1, last_time=ticks+2, loop_begin=0, loop_end=ticks,
                 tracks=[dict(label=phase, keys=keys)])
@@ -114,18 +168,51 @@ def recorded_lips(path):
     return False
 
 
+def same_transform(first, second):
+    """Compare to the shared parent, so rounding error cannot accumulate down a run."""
+    if first.keys() != second.keys():
+        return False
+    for sign, (x, y, angle) in first.items():
+        u, v, rotation = second[sign]
+        # Model pixels and degrees at both ends of the tracking range.
+        if max(abs(x-u), abs(y-v)) > .02 or abs(angle-rotation) > .0002:
+            return False
+    return True
+
+
 def bind_tracking(take, rig, recorded_lips):
     """Wrap each drawable inside its own mask scope. Leave mask source labels intact."""
     serial = 0
-    for index, root in enumerate(take['layers']):
+    layers = []
+    previous = []
+    for root in take['layers']:
         sprite = root['children'][0] if root['type'] == 12 else root
-        if not sprite['mesh_transform']:
+        if 'morph' not in sprite:
+            layers.append(root)
+            previous = []
             continue
-        node = sprite
-        for channel, response in rig.offsets.get(sprite['original_index'], {}).items():
+        # Adjacent meshes often have the same body/head parent in the source.
+        # Reuse only a common outer chain, never changing order or mask scope.
+        bucket = layers
+        if root['type'] == 12:
+            layers.append(root)
+            root['children'] = []
+            bucket = root['children']
+            previous = []
+        chain = []
+        offsets = rig.offsets.get(sprite['original_index'], {})
+        for channel, response in reversed(offsets.items()):
             mouth = channel == 'face_talk'
             if mouth and recorded_lips:
                 continue
+            depth = len(chain)
+            if depth < len(previous):
+                name, ref, parent = previous[depth]
+                if name == channel and same_transform(ref, response):
+                    chain.append(previous[depth])
+                    bucket = parent['children']
+                    continue
+                previous = []
             keys = []
             for sign in ([0, 1] if mouth else [-1, 0, 1]):
                 x, y, angle = response.get(sign, (0, 0, 0))
@@ -135,12 +222,13 @@ def bind_tracking(take, rig, recorded_lips):
             wrapper = layer(serial, f'offset{serial}', keys, channel, 5 if mouth else 60)
             if not mouth:
                 wrapper['parameter'][0].update(range_begin=-30, range_end=30)
-            wrapper.update(type=2, children=[node])
-            node = wrapper
-        if root['type'] == 12:
-            root['children'] = [node]
-        else:
-            take['layers'][index] = node
+            wrapper['type'] = 2
+            bucket.append(wrapper)
+            bucket = wrapper['children']
+            chain.append((channel, response, wrapper))
+        bucket.append(sprite)
+        previous = chain if root['type'] != 12 else []
+    take['layers'] = layers
     take['layer_index_map'] = {n['label']: i for i, n in enumerate(take['layers'])}
 
 
@@ -152,11 +240,11 @@ def hair_spring():
 
 
 def save(path, canvas, sheets, base, *, rig=None, recorded_lips=False,
-         extra_parts=(), extra_clips=(), extra_variables=None):
+         extra_parts=(), timelines=None, extra_variables=None):
     rig = rig or Tracking()
     length = base['last_time'] - 1
     variables = {'phase': length, **(extra_variables or {})}
-    clips = [timeline('play', 'phase', length), *extra_clips]
+    clips = timelines if timelines is not None else [timeline('play', 'phase', length)]
     parts = [base, *extra_parts]
     springs = []
     if rig.eye is not None:
@@ -188,10 +276,7 @@ def save(path, canvas, sheets, base, *, rig=None, recorded_lips=False,
     model = dict(author_scale=field(1), base_group='takes', base_motion='base', parts=parts,
                  parts_order=[], textures=sheets[0], icons=sheets[1], total_layers=len(nodes),
                  total_frames=sum(len(n['frame_list']) for n in nodes),
-                 bp_nonnull=sum(f['content'].get('value', {}).get('mesh', {}).get('value', {})
-                                .get('bp', {}).get('state') == 2
-                                for n in nodes for f in n['frame_list']),
-                 cc_nonnull=0, spec='ems', version=3.03, mirror=False, mirrored_parameters=[],
+                 bp_nonnull=0, cc_nonnull=0, spec='ems', version=3.03, mirror=False, mirrored_parameters=[],
                  screen_width=canvas[0], screen_height=canvas[1], screen_origin_x=0, screen_origin_y=0,
                  instant_variables=[], chain_controls=[], spring_controls=springs, timelines=clips,
                  paired_clamps=[], variables=[dict(label=v, frames=[[-30, 'min'], [0, 'rest'], [30, 'max']]
@@ -201,10 +286,15 @@ def save(path, canvas, sheets, base, *, rig=None, recorded_lips=False,
                  variable_controls=controls)
     data = msgpack.packb(dict(schema=6, model=model), use_single_float=True)
     write_payload(path, data, compression=2)
+    meshes = [n['morph'] for n in nodes if 'morph' in n]
+    return dict(layers=model['total_layers'], frames=model['total_frames'],
+                shapes=sum(m['rank'] for m in meshes),
+                mesh_keys=sum(len(m['times'])//4 for m in meshes),
+                weights=sum(len(m['weights'])//2 for m in meshes), bytes=path.stat().st_size)
 
 
-def session(name, eye):
+def session(name, eye, clip='play'):
     regions = dict(head=None, eye=None, face=None, bust=None, pant=None)
     return dict(schema='nekomote.session', version=1,
                 session=dict(model=name, interaction=dict(eye=eye, regions=regions),
-                             idle_timeline='play', talk_max=5, reactions=[]))
+                             idle_timeline=clip, talk_max=5, reactions=[]))

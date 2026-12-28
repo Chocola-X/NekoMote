@@ -29,6 +29,17 @@ PNG 保留编码色值与 straight alpha，不做 gamma/ICC 变换；解码直�
 
 模型 PNG 在加载边界按非零 RGBA 包围盒裁切，并保留一像素过滤边距；alpha=0 的 RGB 也参与包围盒，避免改变 straight-alpha 线性过滤。原始 texture/icon 尺寸、原点、几何和帧 UV 不变，`TextureRegion` 记录原图尺寸及裁切偏移；GL/Vulkan 后端在像素坐标中采样裁切纹理。普通非交错 PNG 从同一打开的文件按行扫描后再解码，仅保留裁切区域和一行工作缓冲；Adam7 合并完整行后裁切。全零纹理存为 1×1。PNG 文件及裁切坐标约定保持不变；模型容器需要显式转换。具体收益与验收见 [纹理裁切优化](texture-cropping-2026-10-12.md)。
 
+## 三角网格叶子图层
+
+`type=100` 使用 `morph` 保存局部顶点、归一化 UV、索引和变形目标。原有图层
+继续沿用各自的字段。仅此图层的 `morph.deltas`、`morph.times` 和 `morph.weights`
+使用 MessagePack bin，小端编码，分别保存 float32、uint32 和 int16。不要经普通 JSON
+中转这些流。参见[图层布局与验证](live2d-import.md#数据结构与开销)。
+
+三角网格仅用作精灵叶子，不能同时启用曲面、网格组合或拥有子层。静态和动态网格
+共享绘制协议。含该类型的文件需要支持此扩展的播放器。升级播放器后已有曲面模型
+可以直接使用，不必重建。
+
 ## 镜像与参数
 
 `mirror` 和 `mirrored_parameters` 都必须存在。后者保存需反向求值的**完整参数名**，不能重复、为空或引用未声明参数；mirror=false 时须为空。
