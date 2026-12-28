@@ -243,6 +243,103 @@ TEST_CASE("Reusable motion branches switch without sharing instance state", "[ru
     REQUIRE(first.set_parameter(pick, std::numeric_limits<float>::quiet_NaN()).error ==
             runtime::GeometryError::NonfiniteParameter);
 }
+TEST_CASE("Unselected descendants cannot expose a prior pose or locator", "[runtime][scene]")
+{
+    auto input = rig();
+    auto& branch = input.parts[1].layers[0];
+    branch.children.push_back(layer("anchor", 1, FrameContent{}));
+    auto compiled = runtime::compile_geometry_scene(input);
+    REQUIRE(compiled.scene);
+    const auto& scene = *compiled.scene;
+    REQUIRE(scene.locators().size() == 1);
+    const auto id = scene.locators().front().node;
+    runtime::GeometryInstance instance(scene);
+    const auto pick = scene.find_variable("pick");
+    for (float choice : {0.f, 1.f, 0.f})
+    {
+        REQUIRE(instance.set_parameter(pick, choice));
+        for (auto scope :
+             {runtime::GeometryEvaluation::Locators, runtime::GeometryEvaluation::Frame})
+        {
+            REQUIRE(instance.evaluate(scope));
+            const auto locator = instance.sample_locator(id);
+            REQUIRE(locator.status);
+            const auto observed = instance.observe_node(id);
+            REQUIRE(observed);
+            REQUIRE(observed->parent.valid());
+            if (choice == 0)
+            {
+                REQUIRE(locator.state == runtime::LocatorState::Active);
+                REQUIRE(observed->active);
+                near(locator.position, {12, 23});
+            }
+            else
+            {
+                REQUIRE(locator.state == runtime::LocatorState::Inactive);
+                REQUIRE_FALSE(observed->active);
+                REQUIRE_FALSE(observed->transform_parent.valid());
+                REQUIRE(observed->world[4] == 0.f);
+                REQUIRE(observed->world[5] == 0.f);
+            }
+        }
+        REQUIRE(instance.build_frame());
+        REQUIRE(instance.frame().commands.size() == 1);
+    }
+}
+
+TEST_CASE("Rigid helpers combine interpolated controls without sharing instance scratch",
+          "[runtime][scene]")
+{
+    auto input = rig();
+    input.parts.resize(1);
+    FrameContent domain;
+    domain.src = field(std::string{"blank"});
+    domain.icon = field(std::string{"16:16:8:8"});
+    auto root = layer("domain", 0, domain);
+    root.parameterize = field(0);
+    root.parameter = {{"bend", 0, 1, 1, 0, true}};
+    root.frame_list.front().type = 3;
+    auto helper = layer("helper", 0, domain);
+    helper.mesh_combine = 1;
+    helper.children.push_back(layer("sprite", 0, sprite()));
+    root.children.push_back(helper);
+    MeshData mesh;
+    const auto neutral = runtime::identity_patch();
+    std::array<float, 32> raw{};
+    for (std::size_t i = 0; i < neutral.size(); ++i)
+    {
+        raw[2 * i] = neutral[i].x + .5f;
+        raw[2 * i + 1] = neutral[i].y;
+    }
+    mesh.bp = field(raw);
+    domain.mesh = field(mesh);
+    root.frame_list.push_back({1, 2, field(domain)});
+    input.parts[0].layers = {root};
+    const auto compiled = runtime::compile_geometry_scene(input);
+    REQUIRE(compiled.scene);
+    runtime::GeometryInstance first(*compiled.scene), second(*compiled.scene);
+    const auto bend = compiled.scene->find_variable("bend");
+    REQUIRE(first.set_parameter(bend, .5f));
+    REQUIRE(first.evaluate());
+    REQUIRE(second.set_parameter(bend, .75f));
+    REQUIRE(second.evaluate());
+    const auto helper_id = NodeId{2};
+    const auto a = first.observe_node(helper_id);
+    const auto b = second.observe_node(helper_id);
+    REQUIRE(a);
+    REQUIRE(b);
+    REQUIRE(a->mesh);
+    REQUIRE(b->mesh);
+    REQUIRE(a->unit_patch[0].x == .25f);
+    REQUIRE(b->unit_patch[0].x == .375f);
+    REQUIRE(first.set_parameter(bend, 0.f));
+    REQUIRE(first.evaluate());
+    const auto rigid = first.observe_node(helper_id);
+    REQUIRE(rigid);
+    REQUIRE_FALSE(rigid->mesh);
+    REQUIRE(rigid->unit_patch == neutral);
+}
+
 TEST_CASE("Same-domain helpers combine before the parent's rotation", "[runtime][scene]")
 {
     auto input = rig();

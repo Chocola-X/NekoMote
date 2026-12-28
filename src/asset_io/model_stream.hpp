@@ -5,7 +5,6 @@
 #include <istream>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -39,7 +38,6 @@ class ModelStream final : public nlohmann::json_sax<Json>
     {
         Kind kind{Kind::Other};
         std::string key;
-        std::unordered_set<std::string> keys;
         std::vector<model::Layer> layers;
         std::vector<model::LayerFrame> frames;
     };
@@ -61,16 +59,6 @@ class ModelStream final : public nlohmann::json_sax<Json>
     bool event(Json::parse_event_t event, Json& value)
     {
         using Event = Json::parse_event_t;
-        if (event == Event::key)
-        {
-            auto& context = stack_.back();
-            context.key = value.get<std::string>();
-            // A streamed record cannot be replaced after it has been consumed.
-            // Reject ambiguous duplicate keys instead of silently changing data.
-            if (!context.keys.insert(context.key).second)
-                throw std::runtime_error("duplicate asset key: " + context.key);
-            return true;
-        }
         if (event == Event::object_start || event == Event::array_start)
         {
             const bool object = event == Event::object_start;
@@ -142,7 +130,6 @@ class ModelStream final : public nlohmann::json_sax<Json>
     }
 
     std::vector<Json> values_;
-    std::vector<std::string> pending_keys_;
     Json document_;
 
     void append(Json value)
@@ -150,7 +137,7 @@ class ModelStream final : public nlohmann::json_sax<Json>
         if (values_.empty())
             document_ = std::move(value);
         else if (values_.back().is_object())
-            values_.back()[pending_keys_.back()] = std::move(value);
+            values_.back()[std::move(stack_.back().key)] = std::move(value);
         else
             values_.back().push_back(std::move(value));
     }
@@ -167,14 +154,12 @@ class ModelStream final : public nlohmann::json_sax<Json>
         Json value = object ? Json::object() : Json::array();
         event(object ? Json::parse_event_t::object_start : Json::parse_event_t::array_start, value);
         values_.push_back(std::move(value));
-        pending_keys_.emplace_back();
         return true;
     }
     bool end(bool object)
     {
         auto value = std::move(values_.back());
         values_.pop_back();
-        pending_keys_.pop_back();
         if (event(object ? Json::parse_event_t::object_end : Json::parse_event_t::array_end, value))
             append(std::move(value));
         return true;
@@ -232,12 +217,15 @@ class ModelStream final : public nlohmann::json_sax<Json>
     }
     bool key(std::string& value) override
     {
-        Json token = value;
-        event(Json::parse_event_t::key, token);
+        // Only array elements (parts, layers, frames) leave the DOM early.
+        // Their array remains in the parent map, so it also detects duplicate
+        // streamed keys before read_prefix can consume any of the second list.
+        if (values_.back().contains(value))
+            throw std::runtime_error("duplicate asset key: " + value);
         if (binary_ && value == "frame_list" && stack_.back().kind == Kind::Layer &&
             stack_.size() <= kMaxDepth - kMeshDepth)
             binary_->read_prefix(stack_.back().frames);
-        pending_keys_.back() = std::move(value);
+        stack_.back().key = std::move(value);
         return true;
     }
     bool parse_error(std::size_t, const std::string&, const Json::exception& error) override

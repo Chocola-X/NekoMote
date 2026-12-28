@@ -339,6 +339,42 @@ TEST_CASE("Offline JSON migration preserves every model field and refuses overwr
     REQUIRE_FALSE(fs::exists(workspace.path / "bad.nkm"));
 }
 
+TEST_CASE("The model reader rejects duplicate streamed arrays even after consuming their records",
+          "[asset]")
+{
+    Workspace w;
+    const fs::path root{NEKOMOTE_FIXTURES_DIR};
+    const auto imported = nekomote::asset_io::import_emote(
+        {root / "minimal.json", root / "minimal.resx.json", root, {}});
+    REQUIRE(imported.ok);
+    const auto bundle = w.path / "bundle";
+    REQUIRE(nekomote::asset_io::write_bundle(imported, root, bundle).empty());
+    const auto document = read(bundle / "model.nkm");
+    const auto source = w.path / "duplicate.json";
+    const auto destination = w.path / "duplicate.nkm";
+    const auto check = [&](const std::string& key, const Json& list)
+    {
+        INFO(key);
+        auto text = document.dump();
+        const auto field = Json(key).dump() + ":";
+        const auto record = field + list.dump();
+        const auto begin = text.find(record);
+        REQUIRE(begin != std::string::npos);
+        // Append an empty list after the real one. Consuming only the first
+        // list would otherwise leave valid counts and a playable model.
+        text.insert(begin + record.size(), "," + field + "[]");
+        std::ofstream(source) << text;
+        const auto error = nekomote::asset_io::convert_model_json(source, destination);
+        REQUIRE(error.find(std::string("duplicate asset key: ") + key) != std::string::npos);
+        REQUIRE_FALSE(fs::exists(destination));
+    };
+    const auto& parts = document.at("model").at("parts");
+    const auto& layers = parts.at(0).at("layers");
+    check("parts", parts);
+    check("layers", layers);
+    check("frame_list", layers.at(0).at("frame_list"));
+}
+
 TEST_CASE("Invalid mesh, numeric types and resource references fail with a field path", "[import]")
 {
     Workspace w;

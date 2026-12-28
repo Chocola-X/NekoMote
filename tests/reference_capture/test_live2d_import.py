@@ -59,6 +59,16 @@ class DiscoveryTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, 'optional Live2D import dependencies unavailable')
 class GeometryTests(unittest.TestCase):
+    def test_simplification_uses_local_offsets_and_strict_threshold(self):
+        from live2d_import.geometry import simplify
+
+        points = np.array([[0, 0], [1, 1], [2, 2], [3, 1], [4, 0], [5, 1], [6, 2]], dtype='f')
+        original = points.copy()
+        np.testing.assert_array_equal(simplify(points, .1), [0, 2, 4, 6])
+        np.testing.assert_array_equal(simplify(points[1:4], 1), [0, 2])
+        np.testing.assert_array_equal(simplify(points[:1], .1), [0])
+        np.testing.assert_array_equal(points, original)
+
     def test_tracking_axes_and_restore(self):
         from live2d_import import tracking
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -55,10 +56,12 @@ struct Pose
 {
     Vec2 translation;
     float angle_degrees{0}, depth{0}, opacity{1}; // source degrees; depth; straight opacity
-    Patch patch{identity_patch()};
+    // Null denotes a rigid pose. Controls belong to the immutable scene or
+    // to the instance's fixed interpolation/combination storage.
+    const Patch* mesh{nullptr};
     ResourceId resource;
     BlendMode blend{BlendMode::Over};
-    bool mesh{false}, active{false}, unsupported{false};
+    bool active{false}, unsupported{false};
 };
 struct Key
 {
@@ -78,6 +81,8 @@ struct Node
     std::string label, source_label;
     std::uint32_t scope{0};
     NodeId parent;
+    std::uint32_t subtree_end{0};
+    std::uint32_t patch_slot{0};
     MaskId mask;
     int stencil_type{0};
     std::vector<std::string> mask_sources;
@@ -112,6 +117,10 @@ struct CompiledData
     std::vector<TextureBinding> textures;
     std::vector<Resource> resources{1};
     std::vector<Node> nodes{1};
+    // Key pointers must survive recursive expansion, including later insertions.
+    std::deque<Patch> patches;
+    Patch neutral{identity_patch()};
+    std::uint32_t patch_slots{0};
     std::vector<Clamp> clamps;
     std::vector<CompiledMask> masks;
     std::vector<GeometryLocator> locators;
@@ -225,10 +234,15 @@ struct Compiler
             require(!c.mesh.data.cc.has_value(), path, "cc deformation is unverified");
             if (c.mesh.data.bp.has_value())
             {
-                p.mesh = true;
+                auto& patch = data.patches.emplace_back();
+                p.mesh = &patch;
                 const auto& raw = c.mesh.data.bp.data;
-                for (std::size_t i = 0; i < p.patch.size(); ++i)
-                    p.patch[i] = {raw[i * 2], raw[i * 2 + 1]};
+                for (std::size_t i = 0; i < patch.size(); ++i)
+                {
+                    patch[i] = {raw[i * 2], raw[i * 2 + 1]};
+                    require(std::isfinite(patch[i].x) && std::isfinite(patch[i].y), path,
+                            "nonfinite patch");
+                }
             }
         }
         p.unsupported = frame.type == 1 || c.zx.has_value() || c.zy.has_value() ||
@@ -241,8 +255,6 @@ struct Compiler
                     std::isfinite(p.depth) && std::isfinite(p.angle_degrees) &&
                     std::isfinite(p.opacity),
                 path, "nonfinite pose");
-        for (const auto point : p.patch)
-            require(std::isfinite(point.x) && std::isfinite(point.y), path, "nonfinite patch");
         return p;
     }
     void motion(const model::Part& part, NodeId parent, ResourceId guard, const std::string& path,
@@ -348,6 +360,10 @@ struct Compiler
                 motions.insert(p.resource);
             n.keys.push_back({f.time, f.type, std::move(p)});
         }
+        // A rigid helper may inherit a combined surface even without mesh keys.
+        if (n.combine || std::any_of(n.keys.begin(), n.keys.end(),
+                                     [](const Key& key) { return key.pose.mesh != nullptr; }))
+            n.patch_slot = data.patch_slots++;
         const NodeId id{static_cast<std::uint32_t>(data.nodes.size())};
         data.nodes.push_back(std::move(n));
         const auto path = data.nodes[id.value].label;
@@ -360,6 +376,8 @@ struct Compiler
         }
         for (const auto& child : layer.children)
             node(child, part, id, {}, path, depth + 1, scope);
+        // Both referenced motions and direct children occupy this contiguous preorder range.
+        data.nodes[id.value].subtree_end = static_cast<std::uint32_t>(data.nodes.size());
     }
 };
 struct RigidTransform
@@ -437,10 +455,15 @@ struct State
     std::array<float, 4> domain_inverse{};
     float depth{0}, opacity{0};
     bool mesh_path{false}, inherited_mesh_path{false};
-    bool branch_selected{false};
     float density{0}, morph_time{0};
 };
-Pose interpolate(const Key& a, const Key& b, double time) noexcept
+struct PatchState
+{
+    Patch interpolated, combined;
+    detail::PreparedPatch world;
+};
+Pose interpolate(const Key& a, const Key& b, double time, const Patch& neutral,
+                 std::vector<PatchState>& patches, std::uint32_t slot) noexcept
 {
     Pose p = a.pose;
     if (a.type != 3 || !b.pose.active || b.time <= a.time)
@@ -460,10 +483,15 @@ Pose interpolate(const Key& a, const Key& b, double time) noexcept
     p.angle_degrees = blend(a.pose.angle_degrees, b.pose.angle_degrees);
     p.depth = blend(a.pose.depth, b.pose.depth);
     p.opacity = blend(a.pose.opacity, b.pose.opacity);
-    for (std::size_t i = 0; i < p.patch.size(); ++i)
-        p.patch[i] = {blend(a.pose.patch[i].x, b.pose.patch[i].x),
-                      blend(a.pose.patch[i].y, b.pose.patch[i].y)};
-    p.mesh = p.mesh || (t > 0 && b.pose.mesh);
+    if (a.pose.mesh || (t > 0 && b.pose.mesh))
+    {
+        const auto& from = a.pose.mesh ? *a.pose.mesh : neutral;
+        const auto& to = b.pose.mesh ? *b.pose.mesh : neutral;
+        auto& patch = patches[slot].interpolated;
+        for (std::size_t i = 0; i < patch.size(); ++i)
+            patch[i] = {blend(from[i].x, to[i].x), blend(from[i].y, to[i].y)};
+        p.mesh = &patch;
+    }
     p.unsupported = p.unsupported || (t > 0 && b.pose.unsupported);
     return p;
 }
@@ -802,13 +830,16 @@ struct GeometryInstance::Impl
     std::vector<float> input;
     std::vector<double> parameters;
     std::vector<State> states;
+    // Skipped subtrees retain private scratch data. Only selected nodes have a current
+    // state, including neutral locators with an empty display key.
+    std::vector<std::uint8_t> selected;
     // Upper-bound indices into immutable node keys. Reuse only while both
     // boundaries contain the current authored time; reverse/jump uses binary search.
     std::vector<std::size_t> key_cursors;
     // Only mesh nodes read/write these controls. Keep the larger prepared data
     // out of the state traversed and cleared for every node on every evaluation.
     // Sized once; pointers in State stay valid for this instance's lifetime.
-    std::vector<detail::PreparedPatch> world_patches;
+    std::vector<PatchState> patches;
     std::vector<GeometryPrimitive> primitives;
     std::vector<RenderVertex> vertices;
     std::vector<std::uint32_t> indices;
@@ -833,9 +864,10 @@ struct GeometryInstance::Impl
     float scale{1};
     Impl(const GeometryScene& scene_owner, const CompiledData& data)
         : owner(scene_owner), scene(data), input(data.variables.size() + 1),
-          parameters(input.size()), states(data.nodes.size()), key_cursors(data.nodes.size()),
-          world_patches(data.nodes.size()), node_commands(data.nodes.size()),
-          used_masks(data.masks.size()), needed_mask_sources(data.nodes.size())
+          parameters(input.size()), states(data.nodes.size()), selected(data.nodes.size()),
+          key_cursors(data.nodes.size()), patches(data.patch_slots),
+          node_commands(data.nodes.size()), used_masks(data.masks.size()),
+          needed_mask_sources(data.nodes.size())
     {
         primitives.reserve(data.nodes.size());
         vertices.reserve(data.vertex_capacity);
@@ -945,8 +977,7 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
     instance.primitives.clear();
     instance.commands.clear();
     instance.mask_commands.clear();
-    std::fill(instance.masks.begin(), instance.masks.end(), MaskDefinition{});
-    std::fill(instance.node_commands.begin(), instance.node_commands.end(), DrawCommand{});
+    std::fill(instance.selected.begin(), instance.selected.end(), 0);
     std::fill(instance.used_masks.begin(), instance.used_masks.end(), false);
     instance.evaluated = false;
     instance.frame_ready = false;
@@ -978,13 +1009,15 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
     {
         const NodeId id{static_cast<std::uint32_t>(i)};
         const auto& n = scene.nodes[i];
+        const auto& parent = instance.states[n.parent.value];
+        if (n.guard.valid() && n.guard != parent.pose.resource)
+        {
+            i = n.subtree_end - 1;
+            continue;
+        }
+        instance.selected[i] = 1;
         auto& state = instance.states[i];
         state = {};
-        const auto& parent = instance.states[n.parent.value];
-        if (n.parent.valid() &&
-            (!parent.pose.active || (n.guard.valid() && n.guard != parent.pose.resource)))
-            continue;
-        state.branch_selected = true;
         float time = 0;
         if (n.binding.variable.valid() && n.binding.enabled)
         {
@@ -1014,12 +1047,18 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
                                  { return t < static_cast<double>(k.time); }) -
                 n.keys.begin());
         const auto key = n.keys.begin() + static_cast<std::ptrdiff_t>(cursor);
-        if (key == n.keys.begin())
-            continue;
-        const auto& left = *(key - 1);
-        state.pose = key == n.keys.end() ? left.pose : interpolate(left, *key, time);
+        if (key != n.keys.begin())
+        {
+            const auto& left = *(key - 1);
+            state.pose = key == n.keys.end() ? left.pose
+                                             : interpolate(left, *key, time, scene.neutral,
+                                                           instance.patches, n.patch_slot);
+        }
         if (!state.pose.active)
+        {
+            i = n.subtree_end - 1;
             continue;
+        }
         // Compilation propagates has_sprites to every ancestor. An active
         // child's active ancestors were therefore checked earlier in this pass;
         // an inactive parent already excludes its descendants above. Retain the
@@ -1056,12 +1095,15 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
                 // its nearest parent, rather than reusing the parent aggregate.
                 // Different Float32 addition order changes physical anchors.
                 // See docs/validation/p6-transform-precision.json.
-                state.transform.patch = state.pose.patch;
+                auto& patch = instance.patches[n.patch_slot].combined;
+                patch = state.pose.mesh ? *state.pose.mesh : scene.neutral;
                 for (NodeId ancestor = n.parent; ancestor != parent.transform_parent;
                      ancestor = scene.nodes[ancestor.value].parent)
-                    add_patch_displacement(state.transform.patch,
-                                           instance.states[ancestor.value].pose.patch);
-                state.transform.mesh = state.transform.mesh || state.pose.mesh;
+                {
+                    const auto* helper = instance.states[ancestor.value].pose.mesh;
+                    add_patch_displacement(patch, helper ? *helper : scene.neutral);
+                }
+                state.transform.mesh = &patch;
                 state.transform_parent = parent.transform_parent;
                 combined = true;
             }
@@ -1166,17 +1208,17 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
             // its corner translation retains the transient double value.
             const double saved_a = static_cast<float>(a), saved_b = static_cast<float>(b);
             const double saved_c = static_cast<float>(c), saved_d = static_cast<float>(d);
-            auto& world_patch = instance.world_patches[id.value];
+            auto& world_patch = instance.patches[n.patch_slot].world;
             state.world_patch = &world_patch;
             // Preserve the Float32 control save before exact promotion to double;
             // every vertex then reuses it without float-to-double conversion.
             for (std::size_t j = 0; j < world_patch.size(); ++j)
                 world_patch[j] = {
-                    static_cast<float>(saved_a * static_cast<double>(state.transform.patch[j].x) +
-                                       saved_c * static_cast<double>(state.transform.patch[j].y) +
+                    static_cast<float>(saved_a * static_cast<double>((*state.transform.mesh)[j].x) +
+                                       saved_c * static_cast<double>((*state.transform.mesh)[j].y) +
                                        offset_x),
-                    static_cast<float>(saved_b * static_cast<double>(state.transform.patch[j].x) +
-                                       saved_d * static_cast<double>(state.transform.patch[j].y) +
+                    static_cast<float>(saved_b * static_cast<double>((*state.transform.mesh)[j].x) +
+                                       saved_d * static_cast<double>((*state.transform.mesh)[j].y) +
                                        offset_y)};
         }
         if (state.excluded_curve.valid())
@@ -1297,7 +1339,7 @@ LocatorSample GeometryInstance::sample_locator(NodeId node) const noexcept
     if (!instance.evaluated)
         return {{GeometryError::UnsupportedTransform, node, {}}};
     const auto& state = instance.states[node.value];
-    if (!state.branch_selected)
+    if (!instance.selected[node.value])
         return {};
     // A zero-origin exported marker remains a locator when its own display
     // frame is empty. Resource-branch selection is a separate condition.
@@ -1329,18 +1371,19 @@ std::optional<GeometryNodeObservation> GeometryInstance::observe_node(NodeId id)
     if (instance.evaluation == GeometryEvaluation::Locators &&
         !instance.scene.locator_dependencies[id.value])
         return std::nullopt;
-    const auto& s = instance.states[id.value];
+    const State empty{};
+    const auto& s = instance.selected[id.value] ? instance.states[id.value] : empty;
     GeometryNodeObservation result;
     result.parent = instance.scene.nodes[id.value].parent;
     result.transform_parent = s.transform_parent;
     result.curve_parent = s.curve_parent;
     result.active = s.pose.active;
-    result.mesh = s.transform.mesh;
+    result.mesh = s.transform.mesh != nullptr;
     result.world = {
         s.world.a, s.world.b, s.world.c, s.world.d, s.world.translation.x, s.world.translation.y};
     result.domain_corner = s.domain_corner;
     result.domain_inverse = s.domain_inverse;
-    result.unit_patch = s.transform.patch;
+    result.unit_patch = s.transform.mesh ? *s.transform.mesh : instance.scene.neutral;
     if (s.world_patch)
         for (std::size_t i = 0; i < s.world_patch->size(); ++i)
             result.world_patch[i] = {static_cast<float>((*s.world_patch)[i].x),
@@ -1361,7 +1404,7 @@ GeometryStatus GeometryInstance::build_frame() noexcept
     instance.mask_commands.clear();
     std::fill(instance.masks.begin(), instance.masks.end(), MaskDefinition{});
     std::fill(instance.node_commands.begin(), instance.node_commands.end(), DrawCommand{});
-    std::fill(instance.used_masks.begin(), instance.used_masks.end(), false);
+    // evaluate() already recorded exactly the visible mask users for these primitives.
     if (!instance.evaluated || instance.evaluation != GeometryEvaluation::Frame)
         return {GeometryError::UnsupportedTransform, {}, {}};
     for (const auto& p : instance.primitives)
@@ -1421,8 +1464,6 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         const float inv_tex_h = 1.0f / static_cast<float>(texture.height);
         const auto& world = instance.states[p.node.value].world;
         const auto mask = instance.scene.nodes[p.node.value].mask;
-        if (mask.valid() && p.opacity > 0)
-            instance.used_masks[mask.value - 1] = true;
         const DrawCommand command{p.texture,
                                   first,
                                   index_count,

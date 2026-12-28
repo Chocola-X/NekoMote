@@ -10,15 +10,20 @@ def simplify(points, tolerance):
     count = len(points)
     keep = np.zeros(count, bool)
     keep[[0, -1]] = True
+    # Every subinterval starts at offset one. Reuse a view of the same ramp
+    # without changing the Float32 subtraction/division order or pivot ties.
+    offsets = np.arange(1, count, dtype='f')[:, None]
     stack = [(0, count - 1)]
     while stack:
         a, b = stack.pop()
         if b - a <= 1:
             continue
-        step = (points[b] - points[a]) / (b - a)
-        delta = points[a+1:b] - points[a] - np.arange(1, b-a, dtype='f')[:, None] * step
-        j = np.argmax(abs(delta))
-        if abs(delta.flat[j]) > tolerance:
+        start = points[a]
+        step = (points[b] - start) / (b - a)
+        delta = points[a+1:b] - start - offsets[:b-a-1] * step
+        np.abs(delta, out=delta)
+        j = delta.argmax()
+        if delta.flat[j] > tolerance:
             t = a + 1 + j // points.shape[1]
             keep[t] = True
             stack.extend([(a, t), (t, b)])
