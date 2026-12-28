@@ -62,7 +62,7 @@ NULL 路径选择入口默认文件；不存在的文件只生成内存默认值
 输入 gaze/touch 均为呈现方向的中心 framebuffer 像素，Y 向下。宿主转换逻辑窗口/DPI 并减去半个画幅，不再翻转 X；session 负责作者触摸区的缩放、放置与镜像逆变换。诊断及本轮验证见 C6 输入交接（已归档）。
 
 - CPU session由一个求值线程顺序调用，不能并发advance/prepare/输入；immutable program可供各自独立的session借用。
-- 解码语音完成后移动发布为 `shared_ptr<const model::AudioBank>`，内部宿主与音频 Device 共享同一份 PCM/RMS；不得保留可变别名。Device 工作线程退出并 join 后才释放其 bank，宿主可保留 bank 以重建设备；引用计数操作不进入音频命令/快照帧路径。此为内部 C++ 所有权约束，不向 C ABI 暴露 shared_ptr，验证见 [语音共享](audio-bank-sharing-2026-10-17.md)。
+- 候选通过 `audio_clips()` 发布只读的 `shared_ptr<const model::AudioBank>`（无声时为空），内部宿主与音频 Device 共享同一份 PCM/RMS；不得保留可变别名。Device 工作线程退出并 join 后才释放其 bank，宿主可保留 bank 以重建设备；引用计数操作不进入音频命令/快照帧路径。此为内部 C++ 所有权约束，不向 C ABI 暴露 shared_ptr，验证见 [语音共享](audio-bank-sharing-2026-10-17.md)。
 - model/session_asset 可在 program 编译成功后销毁；program 必须比借用它的 session 活得更久。GPU renderer 与 CPU session 分别拥有资源；renderer 创建、调用和销毁都要求宿主提供同一有效上下文及图形线程。
 - 同一壁纸实例的当前/候选/渐变旧模型和背景 renderer 显式共享 GL program 或 VK
   pipeline、layout、renderpass、sampler 等固定资源；图集、几何、descriptor pool/set、

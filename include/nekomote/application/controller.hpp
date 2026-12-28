@@ -52,12 +52,16 @@ struct CandidateTexture
     TextureRegion region;
 };
 
+struct LoadedAudio;
+
 struct CandidateCpu
 {
     std::unique_ptr<const SessionProgram> program;
     std::unique_ptr<SessionInstance> instance;
     std::vector<CandidateTexture> textures;
-    std::vector<model::AudioClip> audio_clips;
+    // Share immutable samples with the device. An empty handle denotes no audio.
+    std::shared_ptr<const model::AudioBank> audio_clips() const noexcept;
+    std::shared_ptr<const LoadedAudio> audio;
     std::string name;
     fs::path model_dir;
     float cutoff_y{0};
@@ -206,8 +210,8 @@ class WallpaperController
     void clear_error() noexcept;
 
   private:
-    static CandidateCpu load_candidate_cpu(const CharacterEntry& entry,
-                                           const ControllerConfig& cfg);
+    static CandidateCpu load_candidate_cpu(const CharacterEntry& entry, const ControllerConfig& cfg,
+                                           std::shared_ptr<const LoadedAudio> previous_audio);
     void apply_controller_config(const ControllerConfig& cfg);
     void synchronize_pause();
     void update_gaze();
@@ -244,6 +248,8 @@ class WallpaperController
     float fade_alpha_{1};
     int fade_target_character_{-1};
     std::future<CandidateCpu> candidate_future_;
+    // Only the current host/device owns its audio past candidate installation.
+    std::weak_ptr<const LoadedAudio> current_audio_;
     double fade_elapsed_seconds_{0};
 
     bool need_bg_switch_{false};

@@ -451,15 +451,16 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
     last_render_height_ = 0;
 }
 
-void WallpaperInstance::create_audio_device(application::CandidateCpu& candidate)
+void WallpaperInstance::create_audio_device(const application::CandidateCpu& candidate)
 {
-    if (controller_cfg_.audio != application::AudioMode::Device)
-        return;
-    if (candidate.audio_clips.empty())
-        return;
-    audio_clips_ = std::make_shared<const model::AudioBank>(std::move(candidate.audio_clips));
-    auto device = std::make_unique<audio::Device>(audio_clips_);
-    device->set_volume(panel_.muted ? 0.0f : panel_.volume);
+    auto clips = candidate.audio_clips();
+    std::unique_ptr<audio::Device> device;
+    if (controller_cfg_.audio == application::AudioMode::Device && clips)
+    {
+        device = std::make_unique<audio::Device>(clips);
+        device->set_volume(panel_.muted ? 0.0f : panel_.volume);
+    }
+    audio_clips_ = std::move(clips);
     audio_device_ = std::move(device);
 }
 

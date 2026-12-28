@@ -1315,12 +1315,67 @@ TEST_CASE("Controller resolves shared FLAC links once within the character direc
         REQUIRE_FALSE(candidate.error.empty());
         return;
     }
-    REQUIRE(candidate.audio_clips.size() == 1);
-    REQUIRE(candidate.audio_clips[0].samples == std::vector<float>{-1, .5f});
-    // Once PCM has loaded, filesystem links no longer participate in playback.
+    const auto bank = candidate.audio_clips();
+    REQUIRE(bank);
+    REQUIRE(bank->size() == 1);
+    REQUIRE(bank->front().samples == std::vector<float>{-1, .5f});
+    controller.install_initial(std::move(candidate));
+
+    auto other = fixture.entry;
+    other.directory = role / "second";
+    fs::create_directories(other.directory);
+    other.session_path = other.directory / "session.nks.json";
+    fs::copy_file(fixture.entry.session_path, other.session_path);
+    fs::create_directory_symlink("../audio/common", other.directory / "audio");
+    auto same = controller.load_candidate(other, config);
+    REQUIRE(same.ok);
+    REQUIRE(same.audio_clips() == bank);
+    auto silent = config;
+    silent.audio = AudioMode::Disabled;
+    auto muted = controller.load_candidate(other, silent);
+    REQUIRE(muted.ok);
+    REQUIRE_FALSE(muted.audio_clips());
+
+    // Different ordering changes the meaning of the numeric audio IDs.
+    fs::copy_file(shared / "voice.flac", shared / "second.flac");
+    auto& reactions = document["session"]["reactions"];
+    auto extra = reactions[0];
+    extra["label"] = "other";
+    extra["audio_path"] = "audio/second.flac";
+    reactions.push_back(extra);
+    std::ofstream(other.session_path) << document;
+    auto extended = controller.load_candidate(other, config);
+    REQUIRE(extended.ok);
+    const auto pair = extended.audio_clips();
+    REQUIRE(pair);
+    REQUIRE(pair->size() == 2);
+    controller.install_candidate_sync(std::move(extended));
+    reactions[0].swap(reactions[1]);
+    std::ofstream(other.session_path) << document;
+    auto reordered = controller.load_candidate(other, config);
+    REQUIRE(reordered.ok);
+    REQUIRE(reordered.audio_clips() != pair);
+    // Rejected candidates must not replace the installed bank.
+    reactions[0].swap(reactions[1]);
+    std::ofstream(other.session_path) << document;
+    auto retry = controller.load_candidate(other, config);
+    REQUIRE(retry.ok);
+    REQUIRE(retry.audio_clips() == pair);
+
+    // A replacement under the same name must undergo FLAC validation again.
+    fs::rename(shared / "voice.flac", shared / "saved.flac");
+    fs::copy_file(shared / "saved.flac", shared / "voice.flac");
+    auto changed = controller.load_candidate(other, config);
+    REQUIRE(changed.ok);
+    REQUIRE(changed.audio_clips());
+    REQUIRE(changed.audio_clips() != pair);
+    std::ofstream(shared / "voice.flac", std::ios::trunc) << "invalid";
+    auto rejected = controller.load_candidate(other, config);
+    REQUIRE_FALSE(rejected.ok);
+    REQUIRE(rejected.error.find("voice.flac") != std::string::npos);
     fs::remove_all(outfit / "audio");
-    REQUIRE(candidate.instance->advance(1.0 / 60));
-    REQUIRE(candidate.audio_clips[0].samples == std::vector<float>{-1, .5f});
+    REQUIRE(controller.current_instance()->advance(1.0 / 60));
+    REQUIRE(bank->front().samples == std::vector<float>{-1, .5f});
 }
 
 TEST_CASE("Initial model output and background setup perform no preference writes",

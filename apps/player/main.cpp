@@ -486,9 +486,8 @@ GpuCandidate prepare_candidate_gpu(application::CandidateCpu& candidate, const G
         result.gpu.background_renderer->prepare(candidate.instance->background_frame());
         result.gpu.background_renderer->resize_output(width, height);
     }
-    result.gpu.audio_clips =
-        std::make_shared<const model::AudioBank>(std::move(candidate.audio_clips));
-    if (audio_mode == application::AudioMode::Device && !result.gpu.audio_clips->empty())
+    result.gpu.audio_clips = candidate.audio_clips();
+    if (audio_mode == application::AudioMode::Device && result.gpu.audio_clips)
         result.gpu.device = create_audio_device(result.gpu.audio_clips);
     return result;
 }
@@ -912,8 +911,8 @@ int run(int argc, char** argv)
                          vk_ctx_ptr
 #endif
     );
-    gpu.audio_clips = std::make_shared<const model::AudioBank>(std::move(candidate.audio_clips));
-    if (controller_cfg.audio == application::AudioMode::Device && !gpu.audio_clips->empty())
+    gpu.audio_clips = candidate.audio_clips();
+    if (controller_cfg.audio == application::AudioMode::Device && gpu.audio_clips)
         gpu.device = create_audio_device(gpu.audio_clips);
     controller.install_initial(std::move(candidate));
     std::unique_ptr<player::TouchOverlay> touch_overlay;

@@ -121,7 +121,7 @@ class WallpaperInstance
 
   private:
     void finish_candidate_gpu(const application::CandidateCpu& candidate);
-    void create_audio_device(application::CandidateCpu& candidate);
+    void create_audio_device(const application::CandidateCpu& candidate);
     void apply_background(const std::filesystem::path& path, double fade_duration, int bg_index);
     void draw_ui(float dt);
     ui::Painter* painter();

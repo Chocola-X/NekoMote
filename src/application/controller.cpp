@@ -4,6 +4,8 @@
 #include <nekomote/asset_io/image.hpp>
 #include <nekomote/asset_io/session_asset.hpp>
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -12,6 +14,37 @@
 
 namespace nekomote::application
 {
+struct LoadedAudio
+{
+    struct Source
+    {
+        fs::path path;
+        dev_t device;
+        ino_t inode;
+        off_t size;
+        timespec modified, changed;
+
+        bool operator==(const Source& other) const noexcept
+        {
+            return path == other.path && device == other.device && inode == other.inode &&
+                   size == other.size && modified.tv_sec == other.modified.tv_sec &&
+                   modified.tv_nsec == other.modified.tv_nsec &&
+                   changed.tv_sec == other.changed.tv_sec &&
+                   changed.tv_nsec == other.changed.tv_nsec;
+        }
+    };
+
+    std::vector<Source> sources;
+    model::AudioBank clips;
+};
+
+std::shared_ptr<const model::AudioBank> CandidateCpu::audio_clips() const noexcept
+{
+    if (!audio)
+        return {};
+    return {audio, &audio->clips};
+}
+
 namespace
 {
 
@@ -37,6 +70,16 @@ fs::path resolve_audio_path(const fs::path& session_dir, const fs::path& role_di
             source.string() +
             ": audio target escapes character directory or is not a regular file");
     return resolved;
+}
+
+LoadedAudio::Source identify_audio(const fs::path& path)
+{
+    struct stat info
+    {
+    };
+    if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+        throw std::runtime_error(path.string() + ": cannot identify audio file");
+    return {path, info.st_dev, info.st_ino, info.st_size, info.st_mtim, info.st_ctim};
 }
 
 int minutes_at(std::chrono::system_clock::time_point now)
@@ -215,8 +258,9 @@ void WallpaperController::discard_previous_audio() noexcept
         }
 }
 
-CandidateCpu WallpaperController::load_candidate_cpu(const CharacterEntry& entry,
-                                                     const ControllerConfig& cfg)
+CandidateCpu
+WallpaperController::load_candidate_cpu(const CharacterEntry& entry, const ControllerConfig& cfg,
+                                        std::shared_ptr<const LoadedAudio> previous_audio)
 {
     CandidateCpu result;
     try
@@ -261,12 +305,29 @@ CandidateCpu WallpaperController::load_candidate_cpu(const CharacterEntry& entry
         {
             const auto session_dir = entry.session_path.parent_path();
             const auto role_dir = fs::canonical(session_dir).parent_path();
+            // IDs are positional. Resolve and validate every entry for this outfit
+            // before comparing the ordered list with the installed bank.
+            auto bank = std::make_shared<LoadedAudio>();
+            bank->sources.reserve(program.audio_paths().size());
             for (const auto& path : program.audio_paths())
+                bank->sources.push_back(
+                    identify_audio(resolve_audio_path(session_dir, role_dir, path)));
+            if (previous_audio && previous_audio->sources == bank->sources)
+                result.audio = std::move(previous_audio);
+            else
             {
-                auto clip = asset_io::load_flac(resolve_audio_path(session_dir, role_dir, path));
-                if (!clip.ok)
-                    throw std::runtime_error(clip.error);
-                result.audio_clips.push_back(std::move(clip.clip));
+                bank->clips.reserve(bank->sources.size());
+                for (const auto& source : bank->sources)
+                {
+                    auto clip = asset_io::load_flac(source.path);
+                    if (!clip.ok)
+                        throw std::runtime_error(clip.error);
+                    if (source != identify_audio(source.path))
+                        throw std::runtime_error(source.path.string() +
+                                                 ": audio changed while loading");
+                    bank->clips.push_back(std::move(clip.clip));
+                }
+                result.audio = std::move(bank);
             }
         }
         const auto& scene = program.playback().scene();
@@ -292,7 +353,7 @@ CandidateCpu WallpaperController::load_candidate_cpu(const CharacterEntry& entry
 CandidateCpu WallpaperController::load_candidate(const CharacterEntry& entry,
                                                  const ControllerConfig& cfg)
 {
-    return load_candidate_cpu(entry, cfg);
+    return load_candidate_cpu(entry, cfg, current_audio_.lock());
 }
 
 void WallpaperController::install_candidate_sync(CandidateCpu candidate)
@@ -306,6 +367,7 @@ void WallpaperController::install_candidate_sync(CandidateCpu candidate)
     cancel_pointer_gesture();
     previous_program_ = std::move(current_program_);
     previous_instance_ = std::move(current_instance_);
+    current_audio_ = candidate.audio;
     current_program_ = std::move(candidate.program);
     current_instance_ = std::move(candidate.instance);
     applied_gaze_.reset();
@@ -344,14 +406,14 @@ CandidateCpu WallpaperController::load_initial(int character_index, const Contro
     apply_controller_config(cfg);
     if (character_index < 0 || character_index >= static_cast<int>(catalog_.characters.size()))
         return {};
-    return load_candidate_cpu(catalog_.characters[character_index], cfg);
+    return load_candidate_cpu(catalog_.characters[character_index], cfg, current_audio_.lock());
 }
 
 CandidateCpu WallpaperController::load_initial(const CharacterEntry& entry,
                                                const ControllerConfig& cfg)
 {
     apply_controller_config(cfg);
-    return load_candidate_cpu(entry, cfg);
+    return load_candidate_cpu(entry, cfg, current_audio_.lock());
 }
 
 void WallpaperController::install_initial(CandidateCpu candidate)
@@ -359,6 +421,7 @@ void WallpaperController::install_initial(CandidateCpu candidate)
     if (!candidate.ok)
         throw std::runtime_error(candidate.error);
     cancel_pointer_gesture();
+    current_audio_ = candidate.audio;
     current_program_ = std::move(candidate.program);
     current_instance_ = std::move(candidate.instance);
     applied_gaze_.reset();
@@ -387,8 +450,8 @@ void WallpaperController::request_switch_character(int index)
     auto cfg = controller_config_;
     cfg.origin = initial_origin_;
     cfg.scale = initial_scale_;
-    candidate_future_ =
-        std::async(std::launch::async, [entry, cfg]() { return load_candidate_cpu(entry, cfg); });
+    candidate_future_ = std::async(std::launch::async, [entry, cfg, audio = current_audio_.lock()]()
+                                   { return load_candidate_cpu(entry, cfg, audio); });
 }
 
 std::optional<CandidateCpu> WallpaperController::poll_candidate()
@@ -412,6 +475,7 @@ void WallpaperController::confirm_candidate(CandidateCpu candidate)
     cancel_pointer_gesture();
     previous_program_ = std::move(current_program_);
     previous_instance_ = std::move(current_instance_);
+    current_audio_ = candidate.audio;
     current_program_ = std::move(candidate.program);
     current_instance_ = std::move(candidate.instance);
     applied_gaze_.reset();
