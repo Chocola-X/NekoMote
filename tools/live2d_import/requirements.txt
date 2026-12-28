@@ -1,0 +1,5 @@
+# Optional offline converter only. Tested with Python 3.11 on Linux x86_64.
+live2d-py==1.1.1
+numpy==1.24.2
+Pillow==9.4.0
+msgpack==1.0.3

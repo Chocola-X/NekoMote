@@ -240,6 +240,8 @@ gnome-extensions prefs nekomote@nekopara.uk
 
 从角色设计稿制作新模型，请先读[从正视图制作动态立绘](docs/model-authoring.md)，了解拆层、绑定、交互和验收流程。
 
+已有 Cubism 3 及以上格式的模型和动作时，可试用[Live2D 离线转换工具](docs/live2d-import.md)，生成带原生曲面关键帧的模型，并从标准参数提取视线跟随。
+
 NekoMote 运行时只接受当前 **schema 6** 压缩二进制模型（`model.nkm`）与 **version 1** 交互会话（`session.nks.json`）。
 
 > [!NOTE]

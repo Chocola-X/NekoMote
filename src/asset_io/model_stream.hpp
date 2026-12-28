@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "asset_json.hpp"
+#include "mesh_frame_input.hpp"
 
 namespace nekomote::asset_io
 {
@@ -18,6 +19,9 @@ using Json = nlohmann::json;
 // both binary decoding and source migration retain only bounded record trees.
 class ModelStream final : public nlohmann::json_sax<Json>
 {
+    static constexpr std::size_t kMaxDepth = 256;
+    // frame_list, frame, content field/value, mesh field/value, bp field/array.
+    static constexpr std::size_t kMeshDepth = 8;
     enum class Kind
     {
         Other,
@@ -39,6 +43,7 @@ class ModelStream final : public nlohmann::json_sax<Json>
         std::vector<model::LayerFrame> frames;
     };
     std::vector<Context> stack_;
+    MeshFrameInput* binary_{nullptr};
     std::vector<model::Part> parts_;
 
     static bool records(Kind kind)
@@ -154,7 +159,7 @@ class ModelStream final : public nlohmann::json_sax<Json>
     }
     bool begin(bool object)
     {
-        if (values_.size() >= 256)
+        if (values_.size() >= kMaxDepth)
             throw std::runtime_error("model nesting exceeds limit");
         Json value = object ? Json::object() : Json::array();
         event(object ? Json::parse_event_t::object_start : Json::parse_event_t::array_start, value);
@@ -221,12 +226,21 @@ class ModelStream final : public nlohmann::json_sax<Json>
     {
         Json token = value;
         event(Json::parse_event_t::key, token);
+        if (binary_ && value == "frame_list" && stack_.back().kind == Kind::Layer &&
+            stack_.size() <= kMaxDepth - kMeshDepth)
+            binary_->read_prefix(stack_.back().frames);
         pending_keys_.back() = std::move(value);
         return true;
     }
     bool parse_error(std::size_t, const std::string&, const Json::exception& error) override
     {
         throw std::runtime_error(error.what());
+    }
+    model::ModelAsset read(MeshFrameInput& buffer)
+    {
+        binary_ = &buffer;
+        std::istream stream(&buffer);
+        return read(stream, Json::input_format_t::msgpack);
     }
     model::ModelAsset read(std::istream& input, Json::input_format_t format)
     {

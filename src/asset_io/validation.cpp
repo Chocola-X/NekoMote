@@ -18,15 +18,20 @@ void require(bool condition, const std::string& path)
         throw AssetValidationError("invalid asset: " + path);
 }
 template <typename T>
-void finite_field(const model::Field<T>& f, const std::string& p)
+void finite_field(const model::Field<T>& f, const std::string& path, const char* suffix = "")
 {
     if (!f.has_value())
         return;
+    const auto check = [&](auto value)
+    {
+        if (!std::isfinite(value))
+            throw AssetValidationError("invalid asset: " + path + suffix);
+    };
     if constexpr (std::is_arithmetic_v<T>)
-        require(std::isfinite(static_cast<double>(f.data)), p);
+        check(f.data);
     else
         for (auto value : f.data)
-            require(std::isfinite(value), p);
+            check(value);
 }
 } // namespace
 void validate_physics(const model::ModelAsset& asset)
@@ -184,31 +189,32 @@ void validate_asset(const model::ModelAsset& a)
         for (const auto& f : l.frame_list)
         {
             ++frames;
-            require(std::isfinite(f.time) && f.time >= last, path + "/frame time");
+            if (!std::isfinite(f.time) || f.time < last)
+                throw AssetValidationError("invalid asset: " + path + "/frame time");
             last = f.time;
             if (!f.content.has_value())
                 continue;
             const auto& c = f.content.data;
-            finite_field(c.coord, path + "/coord");
-            finite_field(c.opa, path + "/opa");
-            finite_field(c.angle, path + "/angle");
-            finite_field(c.zx, path + "/zx");
-            finite_field(c.zy, path + "/zy");
-            finite_field(c.ox, path + "/ox");
-            finite_field(c.oy, path + "/oy");
+            finite_field(c.coord, path, "/coord");
+            finite_field(c.opa, path, "/opa");
+            finite_field(c.angle, path, "/angle");
+            finite_field(c.zx, path, "/zx");
+            finite_field(c.zy, path, "/zy");
+            finite_field(c.ox, path, "/ox");
+            finite_field(c.oy, path, "/oy");
             if (c.mesh.has_value())
             {
-                finite_field(c.mesh.data.bp, path + "/bp");
-                finite_field(c.mesh.data.cc, path + "/cc");
+                finite_field(c.mesh.data.bp, path, "/bp");
+                finite_field(c.mesh.data.cc, path, "/cc");
                 bp += c.mesh.data.bp.has_value() ? 1 : 0;
                 cc += c.mesh.data.cc.has_value() ? 1 : 0;
             }
             if (c.src.has_value() && c.icon.has_value() && c.src.data != "blank")
             {
                 const auto key = c.src.data + "/" + c.icon.data;
-                require(textures.contains(c.src.data) ? a.icons.contains(key)
-                                                      : motions.contains(key),
-                        path + "/resource " + key);
+                if (!(textures.contains(c.src.data) ? a.icons.contains(key)
+                                                    : motions.contains(key)))
+                    throw AssetValidationError("invalid asset: " + path + "/resource " + key);
             }
         }
         for (const auto& child : l.children)

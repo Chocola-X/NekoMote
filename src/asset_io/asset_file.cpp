@@ -12,8 +12,8 @@ AssetResult load_asset(const std::filesystem::path& file)
     try
     {
         ModelInput buffer(file);
-        std::istream stream(&buffer);
-        result.asset = ModelStream{}.read(stream, Json::input_format_t::msgpack);
+        MeshFrameInput stream(buffer);
+        result.asset = ModelStream{}.read(stream);
         validate_asset(result.asset);
         result.ok = true;
     }

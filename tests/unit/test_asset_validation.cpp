@@ -9,7 +9,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 
+#include "asset_json.hpp"
+#include "mesh_frame_input.hpp"
 #include "model_container.hpp"
 
 namespace
@@ -68,8 +71,9 @@ Json physics_source()
 {
     auto source = read(fs::path(NEKOMOTE_FIXTURES_DIR) / "minimal.json");
     auto& md = source["metadata"];
-    const auto vector = [](float x, float y, float z)
-    { return Json{{"x", x}, {"y", y}, {"z", z}}; };
+    const auto vector = [](float x, float y, float z) {
+        return Json{{"x", x}, {"y", y}, {"z", z}};
+    };
     md["scale"] = 2;
     const Json binding{{"baseLayer", "anchor"}, {"label", "spring"}, {"parameter", "preset"},
                        {"var_lr", "sx"},        {"var_ud", "sy"},    {"enabled", 1}};
@@ -212,6 +216,86 @@ TEST_CASE("Binary model containers reject corrupt, truncated and excessive input
     REQUIRE_FALSE(result.ok);
     REQUIRE_FALSE(result.errors.empty());
     REQUIRE(result.asset.parts.empty());
+}
+
+TEST_CASE("Dense mesh keys stream across buffers and retain a checked mixed suffix", "[asset]")
+{
+    using Ordered = nlohmann::ordered_json;
+    Workspace w;
+    const fs::path root{NEKOMOTE_FIXTURES_DIR};
+    const auto imported = nekomote::asset_io::import_emote(
+        {root / "minimal.json", root / "minimal.resx.json", root, {}});
+    REQUIRE(imported.ok);
+    const auto bundle = w.path / "bundle";
+    REQUIRE(nekomote::asset_io::write_bundle(imported, root, bundle).empty());
+    const auto path = bundle / "model.nkm";
+    Ordered document = read(path);
+    auto& model = document["model"];
+    auto& frames = model["parts"][0]["layers"][0]["frame_list"];
+    auto content = frames[0]["content"];
+    auto& values = content["value"];
+    values["mask"] = {{"state", 0}};
+    values["mesh"]["value"]["cc"] = {{"state", 0}};
+    values["bm"] = {{"state", 2}, {"value", 19}};
+    values["coord"]["value"] = {0, 1, 520};
+    values["opa"]["value"] = 201;
+    auto& controls = values["mesh"]["value"]["bp"]["value"];
+    for (std::size_t i = 0; i < controls.size(); ++i)
+        controls[i] = -0.25 * static_cast<double>(i);
+    frames = Ordered::array();
+    for (int i = 0; i < 100; ++i)
+        frames.push_back(Ordered{{"time", i * 1000}, {"type", 3}, {"content", content}});
+    frames.push_back(Ordered{{"time", 100000}, {"type", 0}, {"content", {{"state", 0}}}});
+    model["total_frames"] = 101;
+    model["bp_nonnull"] = 100;
+    std::string expected_error;
+    SECTION("all frames fit the streaming decoder")
+    {
+        const auto bytes = Ordered::to_msgpack(frames);
+        std::stringbuf source(
+            std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        nekomote::asset_io::MeshFrameInput input(source);
+        std::vector<nekomote::model::LayerFrame> prefix;
+        input.read_prefix(prefix);
+        REQUIRE(prefix.size() == 101);
+        std::istream suffix(&input);
+        REQUIRE(Json::from_msgpack(suffix) == Json::array());
+    }
+    SECTION("explicit null and an extra transform use the ordinary decoder")
+    {
+        frames[99]["content"]["value"]["angle"] = {{"state", 2}, {"value", -4.5}};
+        frames[99]["content"]["value"]["mask"] = {{"state", 1}};
+    }
+    SECTION("invalid control count in the last key cannot hide behind a valid prefix")
+    {
+        frames[99]["content"]["value"]["mesh"]["value"]["bp"]["value"].erase(0);
+        expected_error = "wrong length";
+    }
+    SECTION("resource validation still applies to the decoded prefix")
+    {
+        frames[80]["content"]["value"]["icon"]["value"] = "bad";
+        expected_error = "/resource tex/bad";
+    }
+    const auto data = Ordered::to_msgpack(document);
+    {
+        nekomote::asset_io::ModelOutput buffer(path);
+        std::ostream output(&buffer);
+        output.write(reinterpret_cast<const char*>(data.data()),
+                     static_cast<std::streamsize>(data.size()));
+        buffer.finish();
+    }
+    const auto result = nekomote::asset_io::load_asset(path);
+    if (!expected_error.empty())
+    {
+        REQUIRE_FALSE(result.ok);
+        REQUIRE_FALSE(result.errors.empty());
+        REQUIRE(result.errors.front().find(expected_error) != std::string::npos);
+        return;
+    }
+    INFO((result.errors.empty() ? "" : result.errors.front()));
+    REQUIRE(result.ok);
+    const auto& actual = result.asset.parts[0].layers[0].frame_list;
+    REQUIRE(Json(actual) == Json::from_msgpack(Ordered::to_msgpack(frames)));
 }
 
 TEST_CASE("Offline JSON migration preserves every model field and refuses overwrite", "[asset]")

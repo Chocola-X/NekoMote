@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Bake a trusted Cubism model3.json and its motions into native NekoMote assets."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from asset_resources import publish_directory
+
+
+def read(path):
+    return json.loads(path.read_text(encoding='utf-8-sig'))
+
+
+def write(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+
+def discover(model, directory):
+    refs = read(model)['FileReferences']
+    folder = model.parent
+    if directory:
+        if not directory.is_dir():
+            raise ValueError(f'{directory}: expected a motion directory')
+        paths = sorted(directory.rglob('*.motion3.json'))
+        if not paths:
+            raise ValueError(f'{directory}: no motion3 files')
+    else:
+        paths = [folder / item['File'] for group in refs.get('Motions', {}).values()
+                 for item in group]
+        if not paths:
+            paths = sorted(folder.rglob('*.motion3.json'))
+    motions = {}
+    for path in paths:
+        name = path.name.removesuffix('.motion3.json')
+        if not path.is_file() or not name:
+            raise ValueError(f'{path}: missing or invalid motion')
+        if name in motions and motions[name].resolve() != path.resolve():
+            raise ValueError(f'duplicate motion name: {name}')
+        motions[name] = path
+    return refs, motions or {'rest': None}
+
+
+def select_idle(motions, idle):
+    if not idle:
+        return next((k for k in motions if k.lower().startswith('idle')), next(iter(motions)))
+    if idle not in motions:
+        raise ValueError(f'unknown motion: {idle}')
+    return idle
+
+
+def convert(args, output, scratch):
+    from live2d_import import cubism, geometry, author, tracking
+
+    refs, motions = discover(args.model, args.motions)
+    idle = select_idle(motions, args.idle)
+    folder = args.model.parent
+    cubism.live2d.enableLog(False)
+    cubism.live2d.init()
+    resources = [refs['Moc'], *refs['Textures']]
+    if 'Physics' in refs:
+        resources.append(refs['Physics'])
+    for resource in resources:
+        if not (folder / resource).is_file():
+            raise FileNotFoundError(folder / resource)
+    core = cubism.Core(folder / refs['Moc'])
+    if any(t < 0 or t >= len(refs['Textures']) for t in core.textures):
+        raise ValueError('model references a missing texture index')
+    tiles = geometry.make_tiles(core, [folder / p for p in refs['Textures']])
+    sheets = geometry.atlas(tiles, output)
+    name = args.model.name.removesuffix('.model3.json')
+    rig = tracking.measure(core, tiles)
+    report = dict(model=name, idle=idle, tracking=sorted(rig.channels), sample_hz=30,
+                  parameters=len(core.parameters), drawables=core.count, motions={})
+    warnings = {key + ': not baked' for key in ('Pose', 'Expressions') if refs.get(key)}
+    for index, (label, path) in enumerate(motions.items()):
+        print(f'[{index+1}/{len(motions)}] {label}', flush=True)
+        samples = cubism.sample(core, args.model, path, scratch, warnings)
+        take = author.compile_take(core, tiles, samples, warnings)
+        filename = f'take{index:03d}.nkm'
+        author.save(output / filename, core.canvas, sheets, take, rig=rig,
+                    recorded_lips=author.recorded_lips(path))
+        report['motions'][label] = dict(file=filename, ticks=(len(samples[0])-1)*2)
+        del take, samples
+    os.link(output / report['motions'][idle]['file'], output / 'model.nkm')
+    write(output / 'session.nks.json', author.session(name, rig.eye))
+    report['approximations'] = sorted(warnings)
+    write(output / 'motions.json', report)
+    for warning in sorted(warnings):
+        print('warning:', warning, file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('model', type=Path, help='input .model3.json')
+    parser.add_argument('output', type=Path, help='new output directory')
+    parser.add_argument('--motions', type=Path, help='override model motion list with this directory')
+    parser.add_argument('--idle', help='default motion basename without .motion3.json')
+    args = parser.parse_args()
+    if os.path.lexists(args.output):
+        parser.error(f'{args.output}: output already exists')
+    try:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.output.parent, prefix='.cubism-') as workspace:
+            scratch = Path(workspace)
+            staging = scratch / 'bundle'
+            staging.mkdir()
+            convert(args, staging, scratch)
+            publish_directory(staging, args.output)
+    except ImportError as exc:
+        parser.error(f'{exc}. See docs/live2d-import.md for the optional offline dependencies')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        parser.error(f'{args.model}: {exc}')
+    print(f'Created {args.output} (see motions.json)')
+
+
+if __name__ == '__main__':
+    main()

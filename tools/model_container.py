@@ -142,7 +142,12 @@ def read_model(path):
 
 
 def write_model(path, document):
-    payload = pack(document)
+    write_payload(path, pack(document))
+
+
+def write_payload(path, payload, *, compression=9):
+    """Wrap a MessagePack record, including output from external offline encoders."""
     if not payload or len(payload) > DECODED_LIMIT:
         raise ValueError('encoded model size exceeds limit')
-    pathlib.Path(path).write_bytes(MAGIC + struct.pack('<Q', len(payload)) + zlib.compress(payload, 9))
+    header = MAGIC + struct.pack('<Q', len(payload))
+    pathlib.Path(path).write_bytes(header + zlib.compress(payload, compression))
