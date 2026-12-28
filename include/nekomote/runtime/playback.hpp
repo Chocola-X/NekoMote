@@ -98,7 +98,8 @@ PlaybackCompileResult compile_playback(const model::ModelAsset& asset,
 class PlaybackInstance
 {
   public:
-    explicit PlaybackInstance(const PlaybackProgram& program, AnimationConfig animation = {});
+    explicit PlaybackInstance(const PlaybackProgram& program, AnimationConfig animation = {},
+                              std::span<const AtlasView> atlases = {});
     ~PlaybackInstance();
     PlaybackInstance(const PlaybackInstance&) = delete;
     PlaybackInstance& operator=(const PlaybackInstance&) = delete;

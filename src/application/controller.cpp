@@ -282,8 +282,23 @@ WallpaperController::load_candidate_cpu(const CharacterEntry& entry, const Contr
             result.program = std::move(compiled.program);
         } // Source trees are no longer needed before instance/audio/image allocation.
         const auto& program = *result.program;
+        const auto& scene = program.playback().scene();
+        std::vector<runtime::AtlasView> atlases;
+        atlases.reserve(scene.textures().size());
+        result.textures.reserve(scene.textures().size());
+        for (const auto& texture : scene.textures())
+        {
+            auto image = asset_io::load_cropped_png(entry.model_path.parent_path() / texture.path);
+            if (!image.ok)
+                throw std::runtime_error(image.error);
+            if (image.region.source_width != texture.width ||
+                image.region.source_height != texture.height)
+                throw std::runtime_error(texture.path + ": PNG dimensions disagree with scene");
+            atlases.push_back({image.image, image.region});
+            result.textures.push_back({texture.id, std::move(image.image), image.region});
+        }
         result.instance = std::make_unique<SessionInstance>(
-            program, SessionConfig{{cfg.seed}, cfg.seed, cfg.pointer, cfg.audio});
+            program, SessionConfig{{cfg.seed}, cfg.seed, cfg.pointer, cfg.audio}, atlases);
         // Loading runs on a worker. It owns only this candidate and must not
         // mutate Controller error state or publish a partially valid session.
         const auto check = [&program](SessionStatus status)
@@ -329,17 +344,6 @@ WallpaperController::load_candidate_cpu(const CharacterEntry& entry, const Contr
                 }
                 result.audio = std::move(bank);
             }
-        }
-        const auto& scene = program.playback().scene();
-        for (const auto& texture : scene.textures())
-        {
-            auto image = asset_io::load_cropped_png(entry.model_path.parent_path() / texture.path);
-            if (!image.ok)
-                throw std::runtime_error(image.error);
-            if (image.region.source_width != texture.width ||
-                image.region.source_height != texture.height)
-                throw std::runtime_error(texture.path + ": PNG dimensions disagree with scene");
-            result.textures.push_back({texture.id, std::move(image.image), image.region});
         }
         result.ok = true;
     }
@@ -712,23 +716,52 @@ void WallpaperController::fit_to_output(int width, int height)
         persist_character_transform();
 }
 
+namespace
+{
+struct PlacementBounds
+{
+    float left{INFINITY}, top{INFINITY}, right{-INFINITY}, bottom{-INFINITY};
+};
+PlacementBounds placement_bounds(const runtime::GeometryPrimitive& primitive,
+                                 const RenderFrame& frame)
+{
+    PlacementBounds bounds;
+    if (primitive.opacity <= 0)
+        return bounds;
+    const auto include = [&](const RenderVertex& v)
+    {
+        bounds.left = std::min(bounds.left, v.x);
+        bounds.right = std::max(bounds.right, v.x);
+        bounds.top = std::min(bounds.top, v.y);
+        bounds.bottom = std::max(bounds.bottom, v.y);
+    };
+    if (!primitive.grid_vertices.empty())
+        for (const auto& vertex : primitive.grid_vertices)
+            include(vertex);
+    else
+        for (const auto index :
+             frame.indices.subspan(primitive.draw.first_index, primitive.draw.index_count))
+            include(frame.vertices[index]);
+    return bounds;
+}
+} // namespace
+
 void WallpaperController::fit_character_to_output(int width, int height)
 {
     if (!current_instance_ || width <= 32 || height <= 32)
         return;
     const auto frame = current_instance_->frame();
+    if (frame.commands.empty())
+        return;
     float left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
-    for (const auto& command : frame.commands)
-        for (std::uint32_t i = 0; i < command.index_count; ++i)
-        {
-            const auto& v = frame.vertices[frame.indices[command.first_index + i]];
-            if (v.color[3] <= 0)
-                continue;
-            left = std::min(left, v.x);
-            right = std::max(right, v.x);
-            top = std::min(top, v.y);
-            bottom = std::max(bottom, v.y);
-        }
+    for (const auto& primitive : current_instance_->playback().frame_primitives())
+    {
+        const auto bounds = placement_bounds(primitive, frame);
+        left = std::min(left, bounds.left);
+        right = std::max(right, bounds.right);
+        top = std::min(top, bounds.top);
+        bottom = std::max(bottom, bounds.bottom);
+    }
     if (!(right > left) || !(bottom > top))
         return;
     const auto effective_bottom = current_has_cutoff_ ? current_cutoff_y_ : bottom;
@@ -774,21 +807,13 @@ bool WallpaperController::character_visible(int width, int height) const
     // is valid. Inspect draw geometry rather than the model's origin, which can
     // be outside the view even when the character remains visible.
     const auto frame = current_instance_->frame();
+    if (frame.commands.empty())
+        return false;
     const float half_width = static_cast<float>(width) * .5f;
     const float half_height = static_cast<float>(height) * .5f;
-    for (const auto& command : frame.commands)
+    for (const auto& primitive : current_instance_->playback().frame_primitives())
     {
-        float left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
-        for (std::uint32_t i = 0; i < command.index_count; ++i)
-        {
-            const auto& v = frame.vertices[frame.indices[command.first_index + i]];
-            if (v.color[3] <= 0)
-                continue;
-            left = std::min(left, v.x);
-            right = std::max(right, v.x);
-            top = std::min(top, v.y);
-            bottom = std::max(bottom, v.y);
-        }
+        const auto [left, top, right, bottom] = placement_bounds(primitive, frame);
         if (left < half_width && right > -half_width && top < half_height && bottom > -half_height)
             return true;
     }

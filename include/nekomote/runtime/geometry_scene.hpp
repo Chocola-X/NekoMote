@@ -1,5 +1,6 @@
 #pragma once
 
+#include <nekomote/image.hpp>
 #include <nekomote/math.hpp>
 #include <nekomote/model/asset.hpp>
 #include <nekomote/render_frame.hpp>
@@ -26,6 +27,13 @@ struct TextureBinding
     std::string name, path;
     int width{0}, height{0};
 };
+// In scene texture order. Borrowed during instance construction only. The
+// rendered atlases must keep this alpha coverage for the instance lifetime.
+struct AtlasView
+{
+    ImageViewRgba8 image;
+    TextureRegion region;
+};
 struct GeometryPrimitive
 {
     NodeId node;
@@ -37,6 +45,9 @@ struct GeometryPrimitive
     // Valid after successful build_frame until the next evaluation. Includes
     // opacity-zero mask sources omitted from frame.commands.
     DrawCommand draw;
+    // Full regular grid for placement, even when transparent cells are omitted
+    // from the index buffer. Triangle meshes use their original draw indices.
+    std::span<const RenderVertex> grid_vertices{};
 };
 struct GeometryLocator
 {
@@ -135,7 +146,7 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset);
 class GeometryInstance
 {
   public:
-    explicit GeometryInstance(const GeometryScene& scene);
+    explicit GeometryInstance(const GeometryScene& scene, std::span<const AtlasView> atlases = {});
     ~GeometryInstance();
     GeometryInstance(const GeometryInstance&) = delete;
     GeometryInstance& operator=(const GeometryInstance&) = delete;

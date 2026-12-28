@@ -108,7 +108,8 @@ SessionCompileResult compile_session(const model::ModelAsset&, const model::Sess
 class SessionInstance
 {
   public:
-    explicit SessionInstance(const SessionProgram&, SessionConfig config = {});
+    explicit SessionInstance(const SessionProgram&, SessionConfig config = {},
+                             std::span<const runtime::AtlasView> atlases = {});
     ~SessionInstance();
     SessionInstance(const SessionInstance&) = delete;
     SessionInstance& operator=(const SessionInstance&) = delete;

@@ -304,8 +304,9 @@ struct SessionInstance::Impl
     mutable std::array<RenderVertex, 8> bg_vertices{};
     mutable std::array<std::uint32_t, 12> bg_indices{};
     mutable std::array<DrawCommand, 2> bg_commands{};
-    Impl(const SessionProgram::Impl& data, SessionConfig options)
-        : program(data), player(*data.playback, options.animation), config(options),
+    Impl(const SessionProgram::Impl& data, SessionConfig options,
+         std::span<const runtime::AtlasView> atlases)
+        : program(data), player(*data.playback, options.animation, atlases), config(options),
           random(options.reaction_seed)
     {
         if ((config.pointer != PointerScope::Unavailable &&
@@ -478,8 +479,9 @@ struct SessionInstance::Impl
         return static_cast<Impl*>(context)->tick(upcoming);
     }
 };
-SessionInstance::SessionInstance(const SessionProgram& program, SessionConfig config)
-    : impl_(std::make_unique<Impl>(*program.impl_, config))
+SessionInstance::SessionInstance(const SessionProgram& program, SessionConfig config,
+                                 std::span<const runtime::AtlasView> atlases)
+    : impl_(std::make_unique<Impl>(*program.impl_, config, atlases))
 {
 }
 SessionInstance::~SessionInstance() = default;

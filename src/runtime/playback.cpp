@@ -83,8 +83,9 @@ struct PlaybackInstance::Impl
     Vec2 previous_drag_velocity{};
     std::uint64_t ticks{0};
     bool faulted{false}, dirty{true}, frame_ready{false}, drag_driven{false};
-    explicit Impl(const PlaybackProgram::Impl& data, AnimationConfig config)
-        : geometry(*data.scene), animation(*data.animation, config)
+    explicit Impl(const PlaybackProgram::Impl& data, AnimationConfig config,
+                  std::span<const AtlasView> atlases)
+        : geometry(*data.scene, atlases), animation(*data.animation, config)
     {
         if (data.physics)
             physics = std::make_unique<PhysicsInstance>(*data.physics);
@@ -107,8 +108,9 @@ struct PlaybackInstance::Impl
         return status;
     }
 };
-PlaybackInstance::PlaybackInstance(const PlaybackProgram& program, AnimationConfig animation)
-    : impl_(std::make_unique<Impl>(*program.impl_, animation))
+PlaybackInstance::PlaybackInstance(const PlaybackProgram& program, AnimationConfig animation,
+                                   std::span<const AtlasView> atlases)
+    : impl_(std::make_unique<Impl>(*program.impl_, animation, atlases))
 {
 }
 PlaybackInstance::~PlaybackInstance() = default;

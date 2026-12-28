@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -606,6 +607,92 @@ TEST_CASE("Warmed geometry evaluation and frame building allocate no project hea
     measure_allocations = false;
     REQUIRE(success);
     REQUIRE(measured_allocations == 0);
+}
+
+TEST_CASE("Transparent cells respect filtering, placement and sprite changes", "[runtime][scene]")
+{
+    auto input = rig();
+    input.icons.at("atlas/a") = IconRect{"atlas", 0, 0, 32, 32, 0, 0};
+    input.icons.emplace("atlas/b", IconRect{"atlas", 32, 0, 32, 32, 0, 0});
+    MeshData mesh;
+    std::array<float, 32> raw{};
+    const auto patch = runtime::identity_patch();
+    for (std::size_t i = 0; i < patch.size(); ++i)
+    {
+        raw[i * 2] = patch[i].x;
+        raw[i * 2 + 1] = patch[i].y;
+    }
+    mesh.bp = field(raw);
+    for (std::size_t i = 1; i < input.parts.size(); ++i)
+    {
+        auto& node = input.parts[i].layers[0];
+        node.mesh_division = 6; // 4x4 cells, each 8 texels square.
+        node.frame_list[0].content.data.mesh = field(mesh);
+    }
+    input.parts[2].layers[0].frame_list[0].content.data.icon = field(std::string{"b"});
+    SECTION("a visible mask keeps the original source and content extents")
+    {
+        auto& part = input.parts[1];
+        FrameContent blank;
+        blank.src = field(std::string{"blank"});
+        blank.icon = field(std::string{"32:32:16:16"});
+        auto mask = layer("mask", 12, blank);
+        mask.inherit_mask = 0x24007fc;
+        mask.stencil_type = 5;
+        mask.stencil_composite_mask_layers = {"sprite"};
+        auto child = part.layers[0];
+        child.label = "content";
+        mask.children.push_back(std::move(child));
+        part.layers.push_back(std::move(mask));
+        auto compiled = runtime::compile_geometry_scene(input);
+        REQUIRE(compiled.scene);
+        ImageRgba8 image{64, 32, std::vector<std::uint8_t>(64 * 32 * 4)};
+        image.pixels[3] = 255;
+        const runtime::AtlasView atlas{image, {}};
+        runtime::GeometryInstance instance(*compiled.scene, {&atlas, 1});
+        REQUIRE(instance.evaluate());
+        REQUIRE(instance.build_frame());
+        const auto frame = instance.frame();
+        REQUIRE(frame.mask_commands.size() == 1);
+        REQUIRE(frame.mask_commands.front().index_count == 96);
+        REQUIRE(frame.commands.size() == 2);
+        REQUIRE(frame.commands[0].index_count == 96);
+        REQUIRE(frame.commands[1].index_count == 96);
+    }
+    SECTION("nearest alpha across a cell boundary is retained after cropping")
+    {
+        input.textures.front().width = 72;
+        input.textures.front().height = 40;
+        auto compiled = runtime::compile_geometry_scene(input);
+        REQUIRE(compiled.scene);
+        ImageRgba8 image{64, 32, std::vector<std::uint8_t>(64 * 32 * 4)};
+        // Source (8, 8) and (55, 23) each touch four cells. Even alpha 1 counts.
+        image.pixels[(4 * 64 + 4) * 4 + 3] = 1;
+        image.pixels[(19 * 64 + 51) * 4 + 3] = 255;
+        runtime::AtlasView atlas{image, {72, 40, 4, 4}};
+        runtime::GeometryInstance instance(*compiled.scene, {&atlas, 1});
+        image.pixels.clear();
+        const auto pick = compiled.scene->find_variable("pick");
+        std::uint64_t revision = 0;
+        for (const auto value : {0.0f, 1.0f, 0.0f})
+        {
+            REQUIRE(instance.set_parameter(pick, value));
+            REQUIRE(instance.evaluate());
+            REQUIRE(instance.build_frame());
+            const auto frame = instance.frame();
+            REQUIRE(frame.vertices.size() == 25);
+            REQUIRE(instance.primitives().front().grid_vertices.size() == 25);
+            REQUIRE(frame.indices.size() == 24);
+            REQUIRE(frame.indices.front() == (value == 0 ? 0 : 12));
+            REQUIRE(frame.index_revision != revision);
+            revision = frame.index_revision;
+            REQUIRE(instance.build_frame());
+            REQUIRE(instance.frame().index_revision == revision);
+        }
+        atlas.image = image;
+        REQUIRE_THROWS_AS((runtime::GeometryInstance(*compiled.scene, {&atlas, 1})),
+                          std::invalid_argument);
+    }
 }
 
 TEST_CASE("Geometry topology survives repeated builds and resource and visibility changes",

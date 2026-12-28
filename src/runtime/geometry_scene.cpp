@@ -823,6 +823,63 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset)
     }
     return result;
 }
+namespace
+{
+struct GridCoverage
+{
+    std::pair<int, int> dimensions{};
+    // Top-left vertex of each retained cell in the original row-major order.
+    std::vector<std::uint32_t> cells;
+};
+
+GridCoverage sprite_coverage(const model::IconRect& rect, std::pair<int, int> dimensions,
+                             const AtlasView& atlas)
+{
+    const auto& image = atlas.image;
+    const auto [nx, ny] = dimensions;
+    GridCoverage result{dimensions, {}};
+    // Expand on both sides for bilinear filtering and Float32 UV rounding.
+    // Reject out-of-atlas rectangles before converting any coordinate to int.
+    const auto transform = atlas.region.texel_transform(image.width, image.height);
+    if (!(rect.left >= 0 && rect.top >= 0 && rect.left + rect.width <= transform[0] &&
+          rect.top + rect.height <= transform[1]))
+        return result;
+    const auto occupied = [&](int x, int y)
+    {
+        const auto edge = [](double origin, double size, int i, int count)
+        { return origin + size * i / count; };
+        constexpr int border = 2;
+        const int left =
+            std::max(0, static_cast<int>(std::floor(edge(rect.left, rect.width, x, nx))) -
+                            atlas.region.left - border);
+        const int top =
+            std::max(0, static_cast<int>(std::floor(edge(rect.top, rect.height, y, ny))) -
+                            atlas.region.top - border);
+        const int right = std::min(
+            image.width, static_cast<int>(std::ceil(edge(rect.left, rect.width, x + 1, nx))) -
+                             atlas.region.left + border);
+        const int bottom = std::min(
+            image.height, static_cast<int>(std::ceil(edge(rect.top, rect.height, y + 1, ny))) -
+                              atlas.region.top + border);
+        const auto stride = static_cast<std::size_t>(image.width) * 4;
+        for (int row = top; row < bottom; ++row)
+        {
+            const auto offset = static_cast<std::size_t>(row) * stride;
+            for (int column = left; column < right; ++column)
+                if (image.pixels[offset + static_cast<std::size_t>(column) * 4 + 3] != 0)
+                    return true;
+        }
+        return false;
+    };
+    for (int y = 0; y < ny; ++y)
+        for (int x = 0; x < nx; ++x)
+            if (occupied(x, y))
+                result.cells.push_back(static_cast<std::uint32_t>(y * (nx + 1) + x));
+    if (result.cells.size() == static_cast<std::size_t>(nx * ny))
+        return {dimensions, {}};
+    return result;
+}
+} // namespace
 struct GeometryInstance::Impl
 {
     const GeometryScene& owner;
@@ -849,9 +906,70 @@ struct GeometryInstance::Impl
         const model::IconRect* rect;
         TextureId texture;
         const model::MorphMesh* morph;
+        const GridCoverage* coverage;
     };
     // Index topology and atlas UVs survive pose-only changes. Rects belong to scene.
     std::vector<FrameGrid> frame_grids;
+    std::vector<GridCoverage> coverage;
+    const GridCoverage* grid_coverage(NodeId id, std::pair<int, int> dimensions) const noexcept
+    {
+        if (coverage.empty() || dimensions.first == 1 || scene.nodes[id.value].mask.valid() ||
+            needed_mask_sources[id.value] || scene.nodes[id.value].morph)
+            return nullptr;
+        const auto& plan = coverage[states[id.value].pose.resource.value];
+        return plan.dimensions == dimensions && !plan.cells.empty() ? &plan : nullptr;
+    }
+    void prepare_coverage(std::span<const AtlasView> atlases)
+    {
+        if (atlases.empty())
+            return;
+        if (atlases.size() != scene.textures.size())
+            throw std::invalid_argument("incomplete atlas coverage");
+        for (const auto& texture : scene.textures)
+        {
+            const auto& [image, region] = atlases[texture.id.value - 1];
+            if (image.width <= 0 || image.height <= 0 || image.width > 32768 ||
+                image.height > 32768 || !region.valid_for(image.width, image.height) ||
+                (region.source_width ? region.source_width : image.width) != texture.width ||
+                (region.source_height ? region.source_height : image.height) != texture.height ||
+                image.pixels.size() != static_cast<std::size_t>(image.width) *
+                                           static_cast<std::size_t>(image.height) * 4)
+                throw std::invalid_argument("invalid atlas coverage");
+        }
+        // Bound work and storage even for many keys aliasing large rectangles.
+        // Other resolutions and unplanned sprites retain their original grid.
+        std::size_t remaining_cells = scene.index_capacity / 6;
+        std::size_t remaining_pixels = 0;
+        for (const auto& atlas : atlases)
+            remaining_pixels += atlas.image.pixels.size() / 4;
+        for (const auto& node : scene.nodes)
+        {
+            if (node.morph || node.mask.valid() || !node.has_sprites || node.type != 0)
+                continue;
+            for (const auto& key : node.keys)
+            {
+                const auto id = key.pose.resource.value;
+                const auto& r = scene.resources[id];
+                if (r.kind != ResourceKind::Sprite)
+                    continue;
+                if (coverage.empty())
+                    coverage.resize(scene.resources.size());
+                if (coverage[id].dimensions.first != 0)
+                    continue;
+                const auto dimensions = grid(node.maximum_division, r.rect);
+                const auto cells = static_cast<std::size_t>(dimensions.first * dimensions.second);
+                const auto area =
+                    static_cast<double>(r.rect.width) * static_cast<double>(r.rect.height);
+                constexpr std::size_t minimum_cells = 9;
+                if (cells < minimum_cells || cells > remaining_cells ||
+                    area > static_cast<double>(remaining_pixels))
+                    continue;
+                remaining_cells -= cells;
+                remaining_pixels -= static_cast<std::size_t>(area);
+                coverage[id] = sprite_coverage(r.rect, dimensions, atlases[r.texture.value - 1]);
+            }
+        }
+    }
     std::vector<DrawCommand> commands, mask_commands;
     std::vector<MaskDefinition> masks;
     std::vector<DrawCommand> node_commands;
@@ -924,9 +1042,10 @@ struct GeometryInstance::Impl
         return {static_cast<float>(result[0]), static_cast<float>(result[1])};
     }
 };
-GeometryInstance::GeometryInstance(const GeometryScene& scene)
+GeometryInstance::GeometryInstance(const GeometryScene& scene, std::span<const AtlasView> atlases)
     : impl_(std::make_unique<Impl>(scene, *scene.impl_))
 {
+    impl_->prepare_coverage(atlases);
 }
 GeometryInstance::~GeometryInstance() = default;
 const GeometryScene& GeometryInstance::scene() const noexcept
@@ -1425,8 +1544,10 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                              : static_cast<std::size_t>(dimensions.first + 1) *
                                    static_cast<std::size_t>(dimensions.second + 1);
         if (!rebuild_indices)
-            rebuild_indices = instance.frame_grids[i].dimensions != dimensions ||
-                              instance.frame_grids[i].morph != mesh;
+            rebuild_indices =
+                instance.frame_grids[i].dimensions != dimensions ||
+                instance.frame_grids[i].morph != mesh ||
+                instance.frame_grids[i].coverage != instance.grid_coverage(p.node, dimensions);
     }
     if (rebuild_indices)
     {
@@ -1449,15 +1570,17 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                               instance.frame_grids[primitive_index].rect == p.rect &&
                               instance.frame_grids[primitive_index].texture == p.texture;
         const auto* mesh = instance.scene.nodes[p.node.value].morph.get();
-        const Impl::FrameGrid frame_grid{{nx, ny}, p.rect, p.texture, mesh};
+        const auto* coverage = instance.grid_coverage(p.node, {nx, ny});
+        const Impl::FrameGrid frame_grid{{nx, ny}, p.rect, p.texture, mesh, coverage};
         if (rebuild_indices)
             instance.frame_grids.push_back(frame_grid);
         else
             instance.frame_grids[primitive_index] = frame_grid;
         ++primitive_index;
         const auto first = first_index;
-        const auto index_count = mesh ? static_cast<std::uint32_t>(mesh->indices.size())
-                                      : static_cast<std::uint32_t>(nx * ny * 6);
+        const auto index_count = mesh       ? static_cast<std::uint32_t>(mesh->indices.size())
+                                 : coverage ? static_cast<std::uint32_t>(coverage->cells.size() * 6)
+                                            : static_cast<std::uint32_t>(nx * ny * 6);
         first_index += index_count;
         const auto& texture = instance.scene.textures[p.texture.value - 1];
         const float inv_tex_w = 1.0f / static_cast<float>(texture.width);
@@ -1563,15 +1686,25 @@ GeometryStatus GeometryInstance::build_frame() noexcept
             }
         }
         if (rebuild_indices)
-            for (int y = 0; y < ny; ++y)
-                for (int x = 0; x < nx; ++x)
-                {
-                    const auto a = base + static_cast<std::uint32_t>(y * (nx + 1) + x);
-                    const auto b = a + 1, c = a + static_cast<std::uint32_t>(nx + 1), d = c + 1;
-                    for (const auto index : {a, b, c, b, d, c})
-                        instance.indices.push_back(index);
-                }
-        base += static_cast<std::uint32_t>((nx + 1) * (ny + 1));
+        {
+            const auto append_cell = [&](std::uint32_t offset)
+            {
+                const auto a = base + offset;
+                const auto b = a + 1, c = a + static_cast<std::uint32_t>(nx + 1), d = c + 1;
+                for (const auto index : {a, b, c, b, d, c})
+                    instance.indices.push_back(index);
+            };
+            if (coverage)
+                for (const auto offset : coverage->cells)
+                    append_cell(offset);
+            else
+                for (int y = 0; y < ny; ++y)
+                    for (int x = 0; x < nx; ++x)
+                        append_cell(static_cast<std::uint32_t>(y * (nx + 1) + x));
+        }
+        const auto count = static_cast<std::uint32_t>((nx + 1) * (ny + 1));
+        p.grid_vertices = std::span<const RenderVertex>(instance.vertices).subspan(base, count);
+        base += count;
     }
     for (std::size_t i = 0; i < instance.scene.masks.size(); ++i)
     {
