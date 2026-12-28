@@ -65,6 +65,10 @@ class Renderer
     // Counts against reserve(). The source remains usable and may die first.
     void retain_texture(const Renderer& peer, TextureId source, TextureId destination);
     void prepare(RenderFrame frame);
+    // Combined preparation and resize for a horizontally centered, unit-scale
+    // view (either mirror direction). Recheck every frame. A compact target
+    // grows once if the pose goes beyond it and stays full until output resize.
+    void prepare_centered(RenderFrame frame, int width, int height);
     // Explicit resource-retirement boundary after a successful prepare, before
     // render. Keeps textures referenced by normal or mask commands in that
     // prepared frame; drops the other local bindings. Shared images survive
@@ -82,6 +86,7 @@ class Renderer
     std::string diagnostics() const;
 
   private:
+    void resize_intermediates(int width, int height, int color_width);
     struct Impl;
     explicit Renderer(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;

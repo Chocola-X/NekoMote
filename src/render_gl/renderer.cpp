@@ -351,6 +351,8 @@ struct Renderer::Impl
     GLuint vao{0}, vbo{0}, ebo{0};
     ColorComposition composition{ColorComposition::PremultipliedOver};
     std::unique_ptr<Intermediate> color_target, mask_target;
+    int output_width{0};
+    bool centered_ready{false};
     struct AtlasImage
     {
         GLuint handle{0};
@@ -657,6 +659,7 @@ void Renderer::prepare(RenderFrame frame)
     p.prepared_producer.reset();
     p.prepared_revision = 0;
     p.has_prepared_frame = false;
+    p.centered_ready = false;
     if (frame.composition != ColorComposition::PremultipliedOver &&
         frame.composition != ColorComposition::ProtectedStraight)
         throw std::runtime_error("unsupported color composition");
@@ -794,18 +797,51 @@ std::size_t Renderer::release_unused_textures()
     }
     return released;
 }
+void Renderer::prepare_centered(RenderFrame frame, int width, int height)
+{
+    prepare(frame);
+    auto& p = *impl_;
+    if (p.composition != ColorComposition::ProtectedStraight || width <= 0 || height <= 0)
+        return;
+    if (p.color_target && p.output_width == width && p.color_target->height == height &&
+        p.color_target->width == width)
+        return;
+
+    // Keep the raster origin unchanged. Translating a centered viewport changes
+    // interpolation at translucent edges. Leave the entire mask grid untouched.
+    constexpr int minimum_width = 3840;
+    constexpr float filter_margin = 2;
+    int color_width = width;
+    if (p.shared->api == ShaderApi::Desktop && width >= minimum_width && width % 4 == 0)
+    {
+        const float extent = static_cast<float>(width / 4) - filter_margin;
+        if (std::all_of(frame.vertices.begin(), frame.vertices.end(),
+                        [extent](const RenderVertex& v) { return std::abs(v.x) <= extent; }))
+            color_width -= width / 4;
+    }
+    resize_intermediates(width, height, color_width);
+    p.centered_ready = true;
+}
 void Renderer::resize_output(int width, int height)
+{
+    resize_intermediates(width, height, width);
+}
+void Renderer::resize_intermediates(int width, int height, int color_width)
 {
     auto& p = *impl_;
     if (p.composition == ColorComposition::PremultipliedOver || width <= 0 || height <= 0)
         return;
-    if (p.color_target && p.color_target->width == width && p.color_target->height == height)
+    if (p.color_target && p.output_width == width && p.color_target->height == height)
+    {
+        if (p.color_target->width < color_width)
+            p.color_target = intermediate(width, height, GL_UNSIGNED_BYTE, p.shared->api);
         return;
+    }
     GLint maximum = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
     if (width > maximum || height > maximum)
         throw std::runtime_error("output exceeds GPU texture dimensions");
-    auto color = intermediate(width, height, GL_UNSIGNED_BYTE, p.shared->api);
+    auto color = intermediate(color_width, height, GL_UNSIGNED_BYTE, p.shared->api);
     if (p.es2())
     {
         for (const GLenum channel : {GL_RED_BITS, GL_GREEN_BITS, GL_BLUE_BITS, GL_ALPHA_BITS})
@@ -834,6 +870,7 @@ void Renderer::resize_output(int width, int height)
         if (bits != 5)
             throw std::runtime_error("five-bit RGB mask coverage attachment unsupported");
     }
+    p.output_width = width;
     p.color_target = std::move(color);
     p.mask_target = std::move(mask);
 }
@@ -852,9 +889,13 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     const auto& p = *impl_;
     TextureId uv_texture; // Cache only within this pass; host state may change between calls.
     const bool straight = p.composition == ColorComposition::ProtectedStraight;
-    if (straight && (!p.color_target || p.color_target->width != target.width ||
+    if (straight && (!p.color_target || p.output_width != target.width ||
                      p.color_target->height != target.height))
         throw std::runtime_error("protected composition requires explicit output resize");
+    const bool compact = straight && p.color_target->width < target.width;
+    if (compact && (!p.centered_ready || view.origin_x != static_cast<float>(target.width) * 0.5f ||
+                    view.scale != 1.0f))
+        throw std::runtime_error("compact output requires centered preparation and unit scale");
     const RectangleBinding rectangle_binding(p.shared->atlas_target);
     glBindFramebuffer(GL_FRAMEBUFFER, straight ? p.color_target->framebuffer : target.framebuffer);
     glViewport(0, 0, target.width, target.height);
@@ -1003,7 +1044,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             glDisableVertexAttribArray(1);
             glDisableVertexAttribArray(2);
         }
+        if (compact)
+            glViewport(0, 0, p.color_target->width, target.height);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        if (compact)
+            glViewport(0, 0, target.width, target.height);
     }
     // Surface draw/blit failures at the call boundary, before a host accepts the
     // frame. No pixel readback or explicit completion wait is needed.

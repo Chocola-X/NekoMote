@@ -406,6 +406,55 @@ TEST_CASE("GPU rejects bad frames and supports repeated resource lifetimes", "[g
     }
 }
 
+TEST_CASE("Centered GL output preserves pixels and grows for either mirror direction", "[gpu]")
+{
+    if (std::getenv("NEKOMOTE_TEST_GL2") || std::getenv("NEKOMOTE_TEST_GLES"))
+        return;
+    Context context;
+    render_gl::Renderer renderer(glfwGetProcAddress);
+    GLint maximum = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
+    if (maximum < 3840)
+        SKIP("4K texture unavailable");
+    auto reference = renderer.create_peer();
+    Output output;
+    output.resize(3840, 64);
+    const render_gl::Target target{output.framebuffer, 3840, 64};
+    for (auto* r : {&renderer, &reference})
+    {
+        r->reserve({4, 6, 1, 1});
+        r->upload_texture(TextureId{1}, kAtlas);
+    }
+    const std::array<DrawCommand, 1> commands{
+        {{TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::PreserveTranslucent}}};
+    for (float displacement : {883.25f, -1234.5f, 0.25f})
+    {
+        auto vertices = quad(0, 0, 1, 1);
+        for (auto& vertex : vertices)
+            vertex.x += displacement;
+        const RenderFrame frame{vertices, std::span(kIndices).first(6), commands,
+                                ColorComposition::ProtectedStraight};
+        reference.prepare(frame);
+        reference.resize_output(3840, 64);
+        renderer.prepare_centered(frame, 3840, 64);
+        if (displacement == 883.25f)
+            REQUIRE_THROWS(renderer.render(target, {1920, 0, 2}));
+        for (bool mirror : {false, true})
+        {
+            const render_gl::View view{1920, 0, 1, {.1f, .2f, .3f, 1}, .7f, mirror};
+            reference.render(target, view);
+            const auto expected = reference.capture(target);
+            renderer.render(target, view);
+            REQUIRE(renderer.capture(target).pixels == expected.pixels);
+            GLint viewport[4]{};
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            REQUIRE(viewport[2] == target.width);
+        }
+        if (displacement != 883.25f)
+            REQUIRE_NOTHROW(renderer.render(target, {1920, 0, 2}));
+    }
+}
+
 TEST_CASE("GPU protected straight colour differs from ordinary premultiplied over", "[gpu]")
 {
     Context context;

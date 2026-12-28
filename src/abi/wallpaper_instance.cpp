@@ -404,8 +404,7 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
             next->upload_texture(id, image, region);
         if (output_width_ > 0 && output_height_ > 0)
         {
-            next->prepare(candidate.instance->frame());
-            next->resize_output(output_width_, output_height_);
+            next->prepare_centered(candidate.instance->frame(), output_width_, output_height_);
         }
         std::unique_ptr<render_gl::Renderer> empty_background;
         if (!background_renderer_)
@@ -533,8 +532,8 @@ void WallpaperInstance::handle_switch_poll()
             controller_.prepare_frame();
             if (backend_ == WallpaperBackend::OpenGL)
             {
-                renderer_->prepare(controller_.current_instance()->frame());
-                renderer_->resize_output(output_width_, output_height_);
+                renderer_->prepare_centered(controller_.current_instance()->frame(), output_width_,
+                                            output_height_);
                 if (controller_.has_background())
                 {
                     background_renderer_->prepare(
@@ -668,17 +667,14 @@ nekomote_error WallpaperInstance::render_frame()
 
     if (backend_ == WallpaperBackend::OpenGL)
     {
-        renderer_->prepare(controller_.current_instance()->frame());
+        renderer_->prepare_centered(controller_.current_instance()->frame(), w, h);
         if (in_crossfade)
         {
             controller_.previous_instance()->prepare_frame();
-            previous_renderer_->prepare(controller_.previous_instance()->frame());
+            previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
         }
         if (w != last_render_width_ || h != last_render_height_)
         {
-            renderer_->resize_output(w, h);
-            if (in_crossfade && previous_renderer_)
-                previous_renderer_->resize_output(w, h);
             if (background_renderer_)
                 background_renderer_->resize_output(w, h);
             last_render_width_ = w;
