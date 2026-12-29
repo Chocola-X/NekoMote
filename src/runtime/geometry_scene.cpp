@@ -111,6 +111,7 @@ struct CompiledMask
 };
 struct CompiledData
 {
+    ColorComposition composition{ColorComposition::ProtectedStraight};
     bool presentation_mirror{false};
     std::vector<VariableSymbol> variables;
     std::vector<ParamId> mirrored_parameters;
@@ -487,17 +488,22 @@ struct MorphPose
             bit += width;
         }
     }
-    Vec2 point(std::size_t vertex) const noexcept
+    // Interleave independent vertices to hide the dependency chain of a
+    // long basis sum. Each coordinate retains its original accumulation order.
+    template <std::size_t Count>
+    std::array<Vec2, Count> points(std::size_t first) const noexcept
     {
-        const auto offset = 2 * vertex;
-        Vec2 value{mesh.positions[offset], mesh.positions[offset + 1]};
+        std::array<Vec2, Count> result;
+        for (std::size_t j = 0; j < Count; ++j)
+            result[j] = {mesh.positions[2 * (first + j)], mesh.positions[2 * (first + j) + 1]};
         for (std::size_t k = 0; k < mesh.rank; ++k)
-        {
-            const auto i = offset * mesh.rank + 2 * k;
-            value.x += mesh.deltas[i] * weights[k];
-            value.y += mesh.deltas[i + 1] * weights[k];
-        }
-        return value;
+            for (std::size_t j = 0; j < Count; ++j)
+            {
+                const auto index = 2 * ((first + j) * mesh.rank + k);
+                result[j].x += mesh.deltas[index] * weights[k];
+                result[j].y += mesh.deltas[index + 1] * weights[k];
+            }
+        return result;
     }
 };
 struct State
@@ -706,6 +712,19 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
                 "not a motion");
         compiler.motion(*data->resources[base->second.value].motion, {}, {},
                         asset.base_group + "/" + asset.base_motion);
+        // Decide once across every branch. A hidden grid sprite must not
+        // change the blend contract when an animation reveals it.
+        bool triangles = false;
+        for (const auto& node : data->nodes)
+        {
+            if (!node.has_sprites)
+                continue;
+            triangles = node.morph != nullptr;
+            if (!triangles)
+                break;
+        }
+        if (triangles)
+            data->composition = ColorComposition::PremultipliedGroup;
         for (const auto& name : asset.mirrored_parameters)
         {
             require(asset.mirror && !name.empty(), "mirrored_parameters", "invalid direction");
@@ -1129,7 +1148,7 @@ struct GeometryInstance::Impl
         }
         return p;
     }
-    static Vec2 warp(const State& s, Vec2 p) noexcept
+    static Vec2 local_uv(const State& s, Vec2 p) noexcept
     {
         const double x = static_cast<double>(p.x) - static_cast<double>(s.domain_corner.x);
         const double y = static_cast<double>(p.y) - static_cast<double>(s.domain_corner.y);
@@ -1137,6 +1156,39 @@ struct GeometryInstance::Impl
                                          y * static_cast<double>(s.domain_inverse[2])),
                       static_cast<float>(x * static_cast<double>(s.domain_inverse[1]) +
                                          y * static_cast<double>(s.domain_inverse[3]))};
+        return uv;
+    }
+    // Share the patch walk for adjacent grid vertices. Each still has its own
+    // domain projection and Float32 rounding at every curve in the chain.
+    [[gnu::noinline]] static void warp_pair(const State& s, Vec2& p, Vec2& q) noexcept
+    {
+        const auto a = local_uv(s, p), b = local_uv(s, q);
+        const auto points =
+            detail::evaluate_batch(*s.world_patch, std::array{detail::PatchControl{a.x, a.y},
+                                                              detail::PatchControl{b.x, b.y}});
+        p = {static_cast<float>(points[0][0]), static_cast<float>(points[0][1])};
+        q = {static_cast<float>(points[1][0]), static_cast<float>(points[1][1])};
+    }
+    void deform_pair(NodeId id, Vec2& a, Vec2& b) const noexcept
+    {
+        const auto& start = states[id.value];
+        if (!start.transform.mesh)
+            id = start.next_curve;
+        while (id.valid())
+        {
+            const auto& s = states[id.value];
+            warp_pair(s, a, b);
+            id = s.next_curve;
+        }
+        if (start.excluded_curve.valid())
+        {
+            a = a + start.attachment_offset;
+            b = b + start.attachment_offset;
+        }
+    }
+    static Vec2 warp(const State& s, Vec2 p) noexcept
+    {
+        const auto uv = local_uv(s, p);
         const auto result = evaluate_prepared_patch(*s.world_patch, uv.x, uv.y);
         return {static_cast<float>(result[0]), static_cast<float>(result[1])};
     }
@@ -1551,7 +1603,7 @@ Vec2 GeometryInstance::sample_atlas_point(NodeId node, Vec2 atlas_pixel) const n
         const auto uv = [&](std::size_t i) { return Vec2{mesh->uv[2 * i], mesh->uv[2 * i + 1]}; };
         const auto point = [&](std::size_t i)
         {
-            const auto xy = pose.point(i);
+            const auto xy = pose.points<1>(i)[0];
             const auto target = impl_->transform(node, xy.x, xy.y);
             const auto resource = state.pose.resource.value;
             if (impl_->mesh_weight < 1 && impl_->mesh_sources[resource].node.valid())
@@ -1758,15 +1810,16 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         const float inv_tex_h = 1.0f / static_cast<float>(texture.height);
         const auto& world = instance.states[p.node.value].world;
         const auto mask = instance.scene.nodes[p.node.value].mask;
-        const DrawCommand command{p.texture,
-                                  first,
-                                  index_count,
-                                  instance.states[p.node.value].pose.blend,
-                                  r.attr == 1 && instance.states[p.node.value].pose.blend ==
-                                                     BlendMode::Over
-                                      ? ColorProtection::PreserveTranslucent
-                                      : ColorProtection::None,
-                                  mask};
+        const DrawCommand command{
+            p.texture,
+            first,
+            index_count,
+            instance.states[p.node.value].pose.blend,
+            instance.scene.composition == ColorComposition::ProtectedStraight && r.attr == 1 &&
+                    instance.states[p.node.value].pose.blend == BlendMode::Over
+                ? ColorProtection::PreserveTranslucent
+                : ColorProtection::None,
+            mask};
         p.draw = command;
         instance.node_commands[p.node.value] = command;
         if (p.opacity > 0)
@@ -1775,10 +1828,9 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         {
             const MorphPose pose(*mesh, instance.states[p.node.value].morph_time);
             const auto count = mesh->positions.size() / 2;
-            for (std::size_t i = 0; i < count; ++i)
+            const auto store = [&](std::size_t i, Vec2 local)
             {
                 auto& vertex = instance.vertices[base + i];
-                const auto local = pose.point(i);
                 const auto point = instance.deform(p.node, world.apply(local.x, local.y));
                 vertex.x = point.x;
                 vertex.y = point.y;
@@ -1788,7 +1840,17 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                     vertex.u = (r.left + mesh->uv[2 * i] * r.width) * inv_tex_w;
                     vertex.v = (r.top + mesh->uv[2 * i + 1] * r.height) * inv_tex_h;
                 }
+            };
+            constexpr std::size_t block = 4;
+            std::size_t first_vertex = 0;
+            for (; first_vertex + block <= count; first_vertex += block)
+            {
+                const auto points = pose.points<block>(first_vertex);
+                for (std::size_t j = 0; j < block; ++j)
+                    store(first_vertex + j, points[j]);
             }
+            for (; first_vertex < count; ++first_vertex)
+                store(first_vertex, pose.points<1>(first_vertex)[0]);
             if (instance.mesh_weight < 1)
             {
                 const auto id = instance.states[p.node.value].pose.resource.value;
@@ -1835,7 +1897,7 @@ GeometryStatus GeometryInstance::build_frame() noexcept
             const double row_left_y = (1 - row) * top_left[1] + row * bottom_left[1];
             const double row_right_x = (1 - row) * top_right[0] + row * bottom_right[0];
             const double row_right_y = (1 - row) * top_right[1] + row * bottom_right[1];
-            for (int x = 0; x <= nx; ++x)
+            const auto project = [&](int x)
             {
                 // Atlas packing affects UV only. Adding a large atlas offset and
                 // subtracting it before deformation loses local subpixel precision.
@@ -1843,7 +1905,11 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                 const Vec2 rigid_point{
                     static_cast<float>((1 - column) * row_left_x + column * row_right_x),
                     static_cast<float>((1 - column) * row_left_y + column * row_right_y)};
-                const auto point = instance.deform(p.node, rigid_point);
+                return rigid_point;
+            };
+            const auto store = [&](int x, Vec2 point)
+            {
+                const double column = columns[static_cast<std::size_t>(x)];
                 auto& vertex =
                     instance.vertices[base + static_cast<std::uint32_t>(y * (nx + 1) + x)];
                 vertex.x = point.x;
@@ -1866,6 +1932,18 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                     vertex.u = u * inv_tex_w;
                     vertex.v = v * inv_tex_h;
                 }
+            };
+            int x = 0;
+            for (; x < nx; x += 2)
+            {
+                auto a = project(x), b = project(x + 1);
+                instance.deform_pair(p.node, a, b);
+                store(x, a);
+                store(x + 1, b);
+            }
+            if (x == nx)
+            {
+                store(x, instance.deform(p.node, project(x)));
             }
         }
         if (rebuild_indices)
@@ -1942,10 +2020,8 @@ RenderFrame GeometryInstance::frame() const noexcept
 {
     if (!impl_->frame_ready)
         return {};
-    return {impl_->vertices,       impl_->indices,
-            impl_->commands,       ColorComposition::ProtectedStraight,
-            impl_->mask_commands,  impl_->masks,
-            impl_->frame_revision, impl_->frame_producer,
-            impl_->index_revision};
+    return {impl_->vertices,          impl_->indices,        impl_->commands,
+            impl_->scene.composition, impl_->mask_commands,  impl_->masks,
+            impl_->frame_revision,    impl_->frame_producer, impl_->index_revision};
 }
 } // namespace nekomote::runtime

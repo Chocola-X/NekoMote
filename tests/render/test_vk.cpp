@@ -386,6 +386,17 @@ TEST_CASE("Vulkan transparent order protection multiply and whole-model fade mat
     require_same_picture(images);
     REQUIRE(pixel(images.second, 32, 32)[3] >= 63);
     REQUIRE(pixel(images.second, 32, 32)[3] <= 64);
+
+    commands[0].protection = ColorProtection::None;
+    frame.composition = ColorComposition::PremultipliedGroup;
+    for (const auto alpha : {1.f, .5f})
+    {
+        faded.alpha = alpha;
+        f.draw(frame, faded);
+        images = f.capture();
+        require_same_picture(images);
+        REQUIRE(std::abs(int(pixel(images.second, 32, 32)[3]) - int(128 * alpha)) <= 1);
+    }
 }
 
 TEST_CASE("Vulkan overlapping masks preserve independent unions across channel exhaustion",
@@ -457,6 +468,19 @@ TEST_CASE("Vulkan five-bit mask union reuses descriptors beyond original exhaust
     require_same_picture(images);
     REQUIRE(pixel(images.second, 32, 32)[3] >= 57);
     REQUIRE(pixel(images.second, 32, 32)[3] <= 58);
+    frame.composition = ColorComposition::PremultipliedGroup;
+    commands[0].protection = ColorProtection::None;
+    for (const auto alpha : {1.f, .5f})
+    {
+        render_vk::View view;
+        view.alpha = alpha;
+        f.draw(frame, view);
+        images = f.capture();
+        require_same_picture(images);
+        REQUIRE(std::abs(int(pixel(images.second, 32, 32)[3]) - int(58 * alpha)) <= 1);
+    }
+    frame.composition = ColorComposition::ProtectedStraight;
+    commands[0].protection = ColorProtection::PreserveTranslucent;
     masks[0].command_count = 0;
     f.draw(frame);
     images = f.capture();

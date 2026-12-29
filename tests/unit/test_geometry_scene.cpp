@@ -4324,6 +4324,8 @@ TEST_CASE("Indexed shape weights interpolate, seek and invalidate topology on br
     REQUIRE(instance.evaluate());
     REQUIRE(instance.build_frame());
     const auto frame = instance.frame();
+    REQUIRE(frame.composition == ColorComposition::PremultipliedGroup);
+    REQUIRE(frame.commands.front().protection == ColorProtection::None);
     REQUIRE(frame.vertices.size() == 3);
     REQUIRE(frame.indices.size() == 3);
     near({frame.vertices[1].x, frame.vertices[1].y}, {21, 27});

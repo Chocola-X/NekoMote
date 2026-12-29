@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "frame_validation.hpp"
 #include "mask_batch.hpp"
 #include "spirv_shaders.hpp"
 #include "vk_util.hpp"
@@ -38,9 +39,17 @@ struct PushConstants
 static_assert(offsetof(PushConstants, atlas_texels) == 64, "atlas UV layout mismatch");
 static_assert(sizeof(PushConstants) == 80, "push constant layout mismatch");
 
+struct BlitConstants
+{
+    float alpha;
+    std::int32_t premultiplied;
+};
+
 enum PipelineIndex
 {
     kPremultipliedOver = 0,
+    kGroupOver,
+    kTargetMultiply,
     kStraightOver,
     kProtectionPass,
     kMultiply,
@@ -72,7 +81,7 @@ VkPipelineLayout create_blit_pipeline_layout(VkDevice device, VkDescriptorSetLay
     VkPushConstantRange pc_range{};
     pc_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pc_range.offset = 0;
-    pc_range.size = sizeof(float);
+    pc_range.size = sizeof(BlitConstants);
     VkPipelineLayoutCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     info.setLayoutCount = 1;
@@ -547,6 +556,14 @@ Renderer::Renderer(const DeviceContext& ctx)
         ctx.device, p.shared->target_pass, p.shared->pipeline_layout, p.shared->model_vert,
         p.shared->model_frag, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, false);
+    p.shared->pipelines[kGroupOver] = create_pipeline(
+        ctx.device, p.shared->color_pass, p.shared->pipeline_layout, p.shared->model_vert,
+        p.shared->model_frag, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, false);
+    p.shared->pipelines[kTargetMultiply] = create_pipeline(
+        ctx.device, p.shared->target_pass, p.shared->pipeline_layout, p.shared->model_vert,
+        p.shared->model_frag, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, false);
     p.shared->pipelines[kStraightOver] = create_pipeline(
         ctx.device, p.shared->color_pass, p.shared->pipeline_layout, p.shared->model_vert,
         p.shared->model_frag, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
@@ -673,6 +690,7 @@ void Renderer::prepare(RenderFrame frame)
     p.prepared_revision = 0;
     p.has_prepared_frame = false;
     if (frame.composition != ColorComposition::PremultipliedOver &&
+        frame.composition != ColorComposition::PremultipliedGroup &&
         frame.composition != ColorComposition::ProtectedStraight)
         throw std::runtime_error("unsupported color composition");
     if (frame.vertices.size() > p.vertex_capacity || frame.indices.size() > p.index_capacity ||
@@ -680,15 +698,7 @@ void Renderer::prepare(RenderFrame frame)
         frame.mask_commands.size() > p.mask_command_capacity ||
         frame.masks.size() > p.mask_capacity)
         throw std::runtime_error("frame exceeds reserved capacity");
-    for (const auto& vertex : frame.vertices)
-        if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.u) ||
-            !std::isfinite(vertex.v) ||
-            std::any_of(vertex.color.begin(), vertex.color.end(),
-                        [](float v) { return !std::isfinite(v); }))
-            throw std::runtime_error("nonfinite vertex");
-    for (auto index : frame.indices)
-        if (index >= frame.vertices.size())
-            throw std::runtime_error("frame vertex index out of range");
+    render::validate_geometry(frame);
     const auto validate = [&p, &frame](const DrawCommand& command)
     {
         if (!p.find_texture(command.texture) || command.first_index > frame.indices.size() ||
@@ -700,11 +710,11 @@ void Renderer::prepare(RenderFrame frame)
             throw std::runtime_error("color protection requires straight composition");
         if (command.blend != BlendMode::Over &&
             (command.blend != BlendMode::Multiply ||
-             frame.composition != ColorComposition::ProtectedStraight ||
+             frame.composition == ColorComposition::PremultipliedOver ||
              command.protection != ColorProtection::None))
             throw std::runtime_error("unsupported blend mode");
         if (command.mask.valid() && (command.mask.value > frame.masks.size() ||
-                                     frame.composition != ColorComposition::ProtectedStraight))
+                                     frame.composition == ColorComposition::PremultipliedOver))
             throw std::runtime_error("invalid mask reference");
     };
     for (const auto& command : frame.commands)
@@ -876,9 +886,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         throw std::runtime_error("invalid output view");
     auto& p = *impl_;
     const bool straight = p.composition == ColorComposition::ProtectedStraight;
-    if (straight && (!p.color_target.handle || p.output_width != target.width ||
-                     p.output_height != target.height))
-        throw std::runtime_error("protected composition requires explicit output resize");
+    const bool grouped = p.composition == ColorComposition::PremultipliedGroup;
+    const bool isolated = straight || (grouped && view.alpha < 1);
+    if ((straight || grouped) && (!p.color_target.handle || p.output_width != target.width ||
+                                  p.output_height != target.height))
+        throw std::runtime_error("group composition requires explicit output resize");
     const auto cmd = target.commands;
     const Clip full{0, 0, target.width, target.height};
     const auto set_scissor = [cmd](Clip clip)
@@ -917,7 +929,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             vkCmdClearAttachments(cmd, 1, &attachment, 1, &rect);
         }
     };
-    if (straight)
+    if (isolated)
     {
         record_image_barrier(cmd, p.color_target.handle, p.color_layout,
                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -945,7 +957,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     pc.projection[1] = -2 / static_cast<float>(target.height);
     pc.mask_output_size[0] = static_cast<float>(target.width);
     pc.mask_output_size[1] = static_cast<float>(target.height);
-    pc.global_alpha = straight ? 1 : view.alpha;
+    pc.global_alpha = isolated ? 1 : view.alpha;
+    const auto over = straight ? kStraightOver : (isolated ? kGroupOver : kPremultipliedOver);
+    const auto multiply = isolated ? kMultiply : kTargetMultiply;
     const auto push = [&]()
     {
         vkCmdPushConstants(cmd, p.shared->pipeline_layout,
@@ -1010,8 +1024,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 p.mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                begin(p.shared->color_pass, p.color_framebuffer, target.width, target.height, false,
-                      {});
+                begin(isolated ? p.shared->color_pass : p.shared->target_pass,
+                      isolated ? p.color_framebuffer : target.framebuffer, target.width,
+                      target.height, false, {});
             }
             set_scissor(slot->content);
             pc.mask_write = 0;
@@ -1039,16 +1054,14 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             vkCmdDrawIndexed(cmd, command.index_count, 1, command.first_index, 0, 0);
             pc.protection_pass = 0;
         }
-        const auto pipe = command.blend == BlendMode::Multiply
-                              ? kMultiply
-                              : (straight ? kStraightOver : kPremultipliedOver);
+        const auto pipe = command.blend == BlendMode::Multiply ? multiply : over;
         pc.premultiply = command.blend == BlendMode::Multiply || !straight ? 1 : 0;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[pipe]);
         push();
         vkCmdDrawIndexed(cmd, command.index_count, 1, command.first_index, 0, 0);
     }
     vkCmdEndRenderPass(cmd);
-    if (straight)
+    if (isolated)
     {
         record_image_barrier(cmd, p.color_target.handle, p.color_layout,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1058,9 +1071,10 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[kBlit]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 p.shared->blit_pipeline_layout, 0, 1, &p.blit_set, 0, nullptr);
+        const BlitConstants blit{view.alpha, grouped ? 1 : 0};
         vkCmdPushConstants(cmd, p.shared->blit_pipeline_layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                           sizeof(float), &view.alpha);
+                           sizeof(blit), &blit);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
     }

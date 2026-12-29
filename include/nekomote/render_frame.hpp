@@ -20,7 +20,7 @@ enum class BlendMode
     Over,
     Add,
     // Opacity-weighted RGB multiply preserving destination alpha. Supported in
-    // ProtectedStraight with no color protection; alpha is composited once at
+    // a group with no color protection; alpha is composited once at
     // the whole-model boundary.
     Multiply,
     Screen
@@ -33,7 +33,11 @@ enum class ColorProtection
 enum class ColorComposition
 {
     PremultipliedOver,
-    ProtectedStraight
+    ProtectedStraight,
+    // Triangle artwork uses premultiplied source-over and destination multiply.
+    // At full strength draw onto the target. During a fade isolate the group
+    // and apply opacity once after all of its overlapping layers are drawn.
+    PremultipliedGroup
 };
 struct MaskTag
 {

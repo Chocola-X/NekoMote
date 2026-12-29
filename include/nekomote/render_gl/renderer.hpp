@@ -45,7 +45,7 @@ class Renderer
   public:
     // Desktop GL 3.3 core, GL 2.x with ARB/EXT_framebuffer_object or ES 2.0+.
     // ES 2 requires highp fragment floats. The current context selects the shader dialect.
-    // ES 2 uses 16-bit element indices. ProtectedStraight requires RGBA8 and RGB5_A1.
+    // ES 2 uses 16-bit element indices. Group compositions require RGBA8 and RGB5_A1.
     explicit Renderer(GlLoader loader);
     ~Renderer();
     Renderer(Renderer&&) noexcept;
@@ -75,10 +75,10 @@ class Renderer
     // while another peer retains them. Uses the same context/thread and
     // completion contract as prepare. No allocation; returns bindings dropped.
     std::size_t release_unused_textures();
-    // Explicit loading/resize boundary. ProtectedStraight needs a matching
+    // Explicit loading/resize boundary. Group compositions need a matching
     // RGBA8 intermediate. Repeated unchanged dimensions retain GPU storage.
     void resize_output(int width, int height);
-    // Preserve composites over existing target pixels. The protected model
+    // Preserve composites over existing target pixels. The isolated model
     // intermediate is always independently cleared, regardless of this choice.
     void render(Target target, const View& view, TargetContents contents = TargetContents::Clear);
     // Diagnostic GPU readback only; omitted from render/benchmark paths.

@@ -226,6 +226,9 @@ bool to_cpp_composition(nekomote_color_composition c, nekomote::ColorComposition
         case NEKOMOTE_COMPOSITION_PREMULTIPLIED_OVER:
             out = nekomote::ColorComposition::PremultipliedOver;
             return true;
+        case NEKOMOTE_COMPOSITION_PREMULTIPLIED_GROUP:
+            out = nekomote::ColorComposition::PremultipliedGroup;
+            return true;
         case NEKOMOTE_COMPOSITION_PROTECTED_STRAIGHT:
             out = nekomote::ColorComposition::ProtectedStraight;
             return true;
@@ -239,6 +242,8 @@ nekomote_color_composition to_c_composition(nekomote::ColorComposition c)
     {
         case nekomote::ColorComposition::PremultipliedOver:
             return NEKOMOTE_COMPOSITION_PREMULTIPLIED_OVER;
+        case nekomote::ColorComposition::PremultipliedGroup:
+            return NEKOMOTE_COMPOSITION_PREMULTIPLIED_GROUP;
         case nekomote::ColorComposition::ProtectedStraight:
             return NEKOMOTE_COMPOSITION_PROTECTED_STRAIGHT;
     }

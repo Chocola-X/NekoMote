@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "frame_validation.hpp"
 #include "mask_batch.hpp"
 #include "shader_source.hpp"
 
@@ -123,10 +124,15 @@ void main() {
 })";
 constexpr const char* kBlitFragment = R"(FRAG_IN vec2 texture_uv;
 uniform sampler2D scene;
+uniform int premultiplied;
 uniform float global_alpha;
 FRAG_OUT
 void main() {
     vec4 c=SAMPLE(scene,texture_uv);
+    if (premultiplied != 0) {
+        frag=c*global_alpha;
+        return;
+    }
     c.a*=global_alpha;
     if(c.a<=0.003) discard;
     frag=vec4(c.rgb*c.a,c.a);
@@ -312,7 +318,7 @@ struct Renderer::Impl
         GLuint program{0}, blit_program{0};
         GLint premultiply{-1}, protection_pass{-1}, mask_write{-1}, use_mask{-1},
             mask_output_size{-1};
-        GLint global_alpha{-1}, blit_global_alpha{-1};
+        GLint global_alpha{-1}, blit_global_alpha{-1}, blit_premultiplied{-1};
         GLint output_size{-1}, view{-1}, projection{-1}, flip_x{-1}, atlas_texels{-1},
             atlas_extent{-1}, atlas_storage{-1};
         ~Programs()
@@ -505,6 +511,7 @@ Renderer::Renderer(GlLoader loader)
     p.shared->blit_program = link_program(kBlitVertex, kBlitFragment);
     glUseProgram(p.shared->blit_program);
     glUniform1i(glGetUniformLocation(p.shared->blit_program, "scene"), 0);
+    p.shared->blit_premultiplied = glGetUniformLocation(p.shared->blit_program, "premultiplied");
     p.shared->blit_global_alpha = glGetUniformLocation(p.shared->blit_program, "global_alpha");
     p.shared->premultiply = glGetUniformLocation(p.shared->program, "premultiply");
     p.shared->protection_pass = glGetUniformLocation(p.shared->program, "protection_pass");
@@ -663,6 +670,7 @@ void Renderer::prepare(RenderFrame frame)
     p.has_prepared_frame = false;
     p.centered_ready = false;
     if (frame.composition != ColorComposition::PremultipliedOver &&
+        frame.composition != ColorComposition::PremultipliedGroup &&
         frame.composition != ColorComposition::ProtectedStraight)
         throw std::runtime_error("unsupported color composition");
     if (frame.vertices.size() > p.vertex_capacity || frame.indices.size() > p.index_capacity ||
@@ -670,26 +678,14 @@ void Renderer::prepare(RenderFrame frame)
         frame.mask_commands.size() > p.mask_command_capacity ||
         frame.masks.size() > p.mask_capacity)
         throw std::runtime_error("frame exceeds reserved capacity");
-    for (const auto& vertex : frame.vertices)
+    const auto largest = render::validate_geometry(frame);
+    if (p.es2())
     {
-        if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.u) ||
-            !std::isfinite(vertex.v) ||
-            std::any_of(vertex.color.begin(), vertex.color.end(),
-                        [](float value) { return !std::isfinite(value); }))
-            throw std::runtime_error("nonfinite vertex");
-    }
-    for (std::size_t i = 0; i < frame.indices.size(); ++i)
-    {
-        const auto index = frame.indices[i];
-        if (index >= frame.vertices.size())
-            throw std::runtime_error("frame vertex index out of range");
-        if (p.es2())
-        {
-            if (index > std::numeric_limits<std::uint16_t>::max())
-                throw std::runtime_error("OpenGL ES 2.0 vertex index exceeds 65535");
-            if (!reuse_indices)
-                p.short_indices[i] = static_cast<std::uint16_t>(index);
-        }
+        if (largest > std::numeric_limits<std::uint16_t>::max())
+            throw std::runtime_error("OpenGL ES 2.0 vertex index exceeds 65535");
+        if (!reuse_indices)
+            std::transform(frame.indices.begin(), frame.indices.end(), p.short_indices.begin(),
+                           [](auto index) { return static_cast<std::uint16_t>(index); });
     }
     const auto validate = [&p, &frame](const DrawCommand& command)
     {
@@ -703,11 +699,11 @@ void Renderer::prepare(RenderFrame frame)
             throw std::runtime_error("color protection requires straight composition");
         if (command.blend != BlendMode::Over &&
             (command.blend != BlendMode::Multiply ||
-             frame.composition != ColorComposition::ProtectedStraight ||
+             frame.composition == ColorComposition::PremultipliedOver ||
              command.protection != ColorProtection::None))
             throw std::runtime_error("unsupported blend mode");
         if (command.mask.valid() && (command.mask.value > frame.masks.size() ||
-                                     frame.composition != ColorComposition::ProtectedStraight))
+                                     frame.composition == ColorComposition::PremultipliedOver))
             throw std::runtime_error("invalid mask reference");
     };
     for (const auto& command : frame.commands)
@@ -803,7 +799,7 @@ void Renderer::prepare_centered(RenderFrame frame, int width, int height)
 {
     prepare(frame);
     auto& p = *impl_;
-    if (p.composition != ColorComposition::ProtectedStraight || width <= 0 || height <= 0)
+    if (p.composition == ColorComposition::PremultipliedOver || width <= 0 || height <= 0)
         return;
     if (p.color_target && p.output_width == width && p.color_target->height == height &&
         p.color_target->width == width)
@@ -891,15 +887,18 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     const auto& p = *impl_;
     TextureId uv_texture; // Cache only within this pass; host state may change between calls.
     const bool straight = p.composition == ColorComposition::ProtectedStraight;
-    if (straight && (!p.color_target || p.output_width != target.width ||
-                     p.color_target->height != target.height))
-        throw std::runtime_error("protected composition requires explicit output resize");
-    const bool compact = straight && p.color_target->width < target.width;
+    const bool grouped = p.composition == ColorComposition::PremultipliedGroup;
+    const bool isolated = straight || (grouped && view.alpha < 1);
+    if ((straight || grouped) && (!p.color_target || p.output_width != target.width ||
+                                  p.color_target->height != target.height))
+        throw std::runtime_error("group composition requires explicit output resize");
+    const bool compact = isolated && p.color_target->width < target.width;
     if (compact && (!p.centered_ready || view.origin_x != static_cast<float>(target.width) * 0.5f ||
                     view.scale != 1.0f))
         throw std::runtime_error("compact output requires centered preparation and unit scale");
     const RectangleBinding rectangle_binding(p.shared->atlas_target);
-    glBindFramebuffer(GL_FRAMEBUFFER, straight ? p.color_target->framebuffer : target.framebuffer);
+    const GLuint color_fbo = isolated ? p.color_target->framebuffer : target.framebuffer;
+    glBindFramebuffer(GL_FRAMEBUFFER, color_fbo);
     glViewport(0, 0, target.width, target.height);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -909,11 +908,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         glDisable(GL_FRAMEBUFFER_SRGB);
     glDisable(GL_DITHER);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    if (straight)
+    if (isolated)
         glClearColor(0, 0, 0, 0);
     else
         glClearColor(view.clear[0], view.clear[1], view.clear[2], view.clear[3]);
-    if (straight || contents == TargetContents::Clear)
+    if (isolated || contents == TargetContents::Clear)
         glClear(GL_COLOR_BUFFER_BIT);
     glUseProgram(p.shared->program);
     if (p.legacy())
@@ -938,10 +937,14 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     glUniform1i(p.shared->use_mask, 0);
     glUniform2f(p.shared->mask_output_size, static_cast<float>(target.width),
                 static_cast<float>(target.height));
-    glUniform1f(p.shared->global_alpha, straight ? 1.0f : view.alpha);
+    glUniform1f(p.shared->global_alpha, isolated ? 1.0f : view.alpha);
     glEnable(GL_BLEND);
     glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    // Only cache state inside this pass. Mask generation and protection
+    // temporarily override the blend function for the next colour draw.
+    bool masked = false;
+    bool blend_dirty = true;
+    BlendMode blend = BlendMode::Over;
     render::MaskBatch batch;
     const auto clip_for = [&](MaskId id)
     {
@@ -959,9 +962,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             continue;
         if (command.mask.valid())
         {
+            masked = true;
             const auto* slot = batch.find(command.mask);
             if (!slot)
             {
+                blend_dirty = true;
                 batch.build(commands.subspan(pos), target.width, target.height,
                             p.mask_target->width, p.mask_target->height, clip_for);
                 slot = &batch.slots().front();
@@ -989,7 +994,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                         p.draw_elements(draw);
                     }
                 }
-                glBindFramebuffer(GL_FRAMEBUFFER, p.color_target->framebuffer);
+                glBindFramebuffer(GL_FRAMEBUFFER, color_fbo);
                 glViewport(0, 0, target.width, target.height);
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, p.mask_target->texture);
@@ -1002,8 +1007,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             glUniform1i(p.shared->use_mask,
                         p.masks[command.mask.value - 1].inverted ? -slot->channel : slot->channel);
         }
-        else
+        else if (masked)
         {
+            masked = false;
             glDisable(GL_SCISSOR_TEST);
             glUniform1i(p.shared->use_mask, 0);
         }
@@ -1016,23 +1022,30 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         }
         if (straight && command.protection == ColorProtection::PreserveTranslucent)
         {
+            blend_dirty = true;
             glUniform1i(p.shared->protection_pass, 1);
             glBlendFuncSeparate(GL_ONE_MINUS_DST_ALPHA, GL_DST_ALPHA, GL_ZERO, GL_ONE);
             p.draw_elements(command);
             glUniform1i(p.shared->protection_pass, 0);
         }
-        if (command.blend == BlendMode::Multiply)
-            // Source V6: opacity-weighted multiply changes RGB only; global alpha
-            // remains a final composite operation, as for ordinary straight draws.
-            glBlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-        else
-            glBlendFuncSeparate(straight ? GL_SRC_ALPHA : GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
-                                GL_ONE_MINUS_SRC_ALPHA);
+        if (blend_dirty || blend != command.blend)
+        {
+            blend_dirty = false;
+            blend = command.blend;
+            if (blend == BlendMode::Multiply)
+                // Source V6: opacity-weighted multiply changes RGB only; global alpha
+                // remains a final composite operation, as for ordinary straight draws.
+                glBlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            else
+                glBlendFuncSeparate(straight ? GL_SRC_ALPHA : GL_ONE, GL_ONE_MINUS_SRC_ALPHA,
+                                    GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        }
         p.draw_elements(command);
     }
-    if (straight)
-    {
+    if (masked)
         glDisable(GL_SCISSOR_TEST);
+    if (isolated)
+    {
         glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
         if (contents == TargetContents::Clear)
         {
@@ -1042,6 +1055,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         glUseProgram(p.shared->blit_program);
         glBindTexture(GL_TEXTURE_2D, p.color_target->texture);
         glUniform1f(p.shared->blit_global_alpha, view.alpha);
+        glUniform1i(p.shared->blit_premultiplied, grouped ? 1 : 0);
         glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         if (p.legacy())
         {

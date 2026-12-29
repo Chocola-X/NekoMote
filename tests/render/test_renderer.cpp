@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 
 #include "geometry_fixture.hpp"
 #include "index_reuse_fixture.hpp"
@@ -285,6 +286,14 @@ TEST_CASE("GPU frame revisions gate reuse without weakening external frame valid
     frame.producer = producer;
     frame.revision = 0;
     REQUIRE_THROWS(renderer.prepare(frame)); // External/zero-revision frames always validate.
+    commands[0].texture = TextureId{1};
+    vertices.back().color[3] = std::numeric_limits<float>::infinity();
+    REQUIRE_THROWS_WITH(renderer.prepare(frame), "nonfinite vertex");
+    vertices.back().color[3] = 1;
+    vertices.front().v = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE_THROWS_WITH(renderer.prepare(frame), "nonfinite vertex");
+    vertices.front().v = 0;
+    REQUIRE_NOTHROW(renderer.prepare(frame));
     render_gl::View invalid_view{};
     invalid_view.alpha = std::numeric_limits<float>::quiet_NaN();
     REQUIRE_THROWS(renderer.render({output.framebuffer, 64, 64}, invalid_view));
@@ -504,6 +513,44 @@ TEST_CASE("GPU protected straight colour differs from ordinary premultiplied ove
     REQUIRE(sample[0] >= 127);
     REQUIRE(sample[0] <= 129);
     REQUIRE(glGetError() == GL_NO_ERROR);
+}
+
+TEST_CASE("Premultiplied groups restore the host after masking and fade only once", "[gpu]")
+{
+    Context context;
+    render_gl::Renderer renderer(glfwGetProcAddress);
+    Output output;
+    output.resize(64, 64);
+    renderer.reserve({4, 6, 2, 3, 1, 1});
+    renderer.upload_texture(TextureId{1}, ImageRgba8{1, 1, {255, 0, 0, 128}});
+    renderer.upload_texture(TextureId{2}, ImageRgba8{1, 1, {0, 255, 0, 128}});
+    renderer.upload_texture(TextureId{3}, ImageRgba8{1, 1, {255, 255, 255, 255}});
+    const auto vertices = quad(0, 0, 1, 1);
+    std::array<DrawCommand, 2> commands{
+        {{TextureId{1}, 0, 6},
+         {TextureId{2}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{1}}}};
+    const std::array<DrawCommand, 1> sources{{{TextureId{3}, 0, 6}}};
+    const std::array<MaskDefinition, 1> masks{{{0, 1}}};
+    RenderFrame frame{vertices, std::span(kIndices).first(6),
+                      commands, ColorComposition::PremultipliedGroup,
+                      sources,  masks};
+    renderer.prepare_centered(frame, 64, 64);
+    const render_gl::Target target{output.framebuffer, 64, 64};
+    for (const auto alpha : {1.f, .5f, 0.f, 1.f})
+    {
+        render_gl::View view;
+        view.alpha = alpha;
+        renderer.render(target, view);
+        const auto sample = pixel(renderer.capture(target), 32, 32);
+        REQUIRE(std::abs(int(sample[3]) - int(192 * alpha)) <= 1);
+        if (alpha > 0)
+        {
+            REQUIRE(std::abs(int(sample[0]) - 85) <= 2);
+            REQUIRE(std::abs(int(sample[1]) - 170) <= 2);
+        }
+    }
+    commands[0].protection = ColorProtection::PreserveTranslucent;
+    REQUIRE_THROWS(renderer.prepare(frame));
 }
 
 TEST_CASE("GPU multiply preserves alpha, weights opacity and restores ordinary over", "[gpu]")
@@ -782,7 +829,7 @@ TEST_CASE("Opacity-zero source vertices retain full texture mask coverage", "[gp
     REQUIRE(glGetError() == GL_NO_ERROR);
 }
 
-TEST_CASE("Model compositing preserves a host background in both composition modes", "[gpu]")
+TEST_CASE("Model compositing preserves a host background in all composition modes", "[gpu]")
 {
     Context context;
     render_gl::Renderer renderer(glfwGetProcAddress);
@@ -794,7 +841,8 @@ TEST_CASE("Model compositing preserves a host background in both composition mod
     const auto vertices = quad(0, 0, 1, 1);
     std::array<DrawCommand, 1> commands{{{TextureId{1}, 0, 6, BlendMode::Over}}};
     for (const auto composition :
-         {ColorComposition::PremultipliedOver, ColorComposition::ProtectedStraight})
+         {ColorComposition::PremultipliedOver, ColorComposition::ProtectedStraight,
+          ColorComposition::PremultipliedGroup})
     {
         commands[0].protection = composition == ColorComposition::ProtectedStraight
                                      ? ColorProtection::PreserveTranslucent
