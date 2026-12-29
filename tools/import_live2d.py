@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from asset_resources import publish_directory
+from live2d_import.motion import constant_curve, recorded_lips
 
 
 def read(path):
@@ -57,23 +58,32 @@ def select_idle(motions, idle):
     return idle
 
 
-def motion_groups(motions, idle, recorded_lips):
-    """Keep default playback independent of library size. Bound preview groups
-    to one minute of source motion, without splitting a long take's physics."""
-    yield [(idle, motions[idle])], recorded_lips(motions[idle])
+def motion_groups(motions, idle, *, preview):
+    """Keep idle independent. Bound groups without splitting a take's physics."""
+    path = motions[idle]
+    yield [(idle, path)], recorded_lips(read(path)['Curves']) if path else False
     grouped = {False: [], True: []}
     for label, path in motions.items():
-        if label != idle:
-            grouped[recorded_lips(path)].append((label, path))
+        if label == idle:
+            continue
+        doc = read(path)
+        curves = doc['Curves']
+        # A preview loads one bank per session. Sharing mutually exclusive
+        # limbs makes every preview evaluate the union of the deformation axes.
+        separate = preview and any(c['Target'] == 'PartOpacity' and
+                                   constant_curve(c['Segments']) != 1 for c in curves)
+        grouped[recorded_lips(curves)].append((label, path, doc['Meta']['Duration'], separate))
     for lips, items in grouped.items():
         group, duration = [], 0
-        for label, path in items:
-            seconds = read(path)['Meta']['Duration']
-            if group and (duration + seconds > 60 or len(group) >= 16):
+        for label, path, seconds, separate in items:
+            if group and (separate or duration + seconds > 60 or len(group) >= 16):
                 yield group, lips
                 group, duration = [], 0
-            group.append((label, path))
-            duration += seconds
+            if separate:
+                yield [(label, path)], lips
+            else:
+                group.append((label, path))
+                duration += seconds
         if group:
             yield group, lips
 
@@ -153,19 +163,25 @@ def convert(args, output, scratch):
                                                 bank.finish(), rig=rig, recorded_lips=lips,
                                                 timelines=timelines)
 
-    def samples(label, path):
-        blocks = cubism.blocks(core, args.model, path, scratch, warnings)
-        return touch.capture(blocks) if label == idle else blocks
+    actor_path = cubism.actor_model(args.model, model, scratch)
+
+    def append(bank, label, path):
+        def sample():
+            return cubism.blocks(core, actor_path, path, scratch, warnings)
+
+        # Replaying a take for a mesh refit must not duplicate its hit tracks.
+        blocks = touch.capture(sample()) if label == idle else sample()
+        return bank.append(blocks, replay=sample)
 
     number = 0
-    for group, lips in motion_groups(motions, idle, author.recorded_lips):
+    for group, lips in motion_groups(motions, idle, preview=not bindings):
         bank = author.MotionBank(core, tiles, warnings, seams)
         clips = []
         for label, path in group:
             number += 1
             print(f'[{number}/{len(motions)}] {label}', flush=True)
             try:
-                start, length = bank.append(samples(label, path))
+                start, length = append(bank, label, path)
             except geometry.RankLimit:
                 if not clips:
                     raise
@@ -173,7 +189,7 @@ def convert(args, output, scratch):
                 publish(bank, clips, lips)
                 bank = author.MotionBank(core, tiles, warnings, seams)
                 clips = []
-                start, length = bank.append(samples(label, path))
+                start, length = append(bank, label, path)
             clips.append((label, start, length))
         publish(bank, clips, lips)
         del bank

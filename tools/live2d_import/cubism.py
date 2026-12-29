@@ -1,11 +1,12 @@
 """Offline sampling only. The native player never loads Cubism or the Python binding."""
 import ctypes as ct
 import json
+import os
 
 import live2d
 import numpy as np
 
-from .author import constant_curve
+from .motion import normalize, opacity_samples, sdk_json
 
 Int, Float, Ptr = ct.c_int, ct.c_float, ct.c_void_p
 pointer = ct.POINTER
@@ -46,6 +47,9 @@ class Core:
         self.values = self.array('ParameterValues', Float, n)
         self.minimum = self.array('ParameterMinimumValues', Float, n)
         self.maximum = self.array('ParameterMaximumValues', Float, n)
+        parts = self.get('PartCount', Int)
+        self.parts = {name: i for i, name in enumerate(self.ids('Part', parts))}
+        self.part_opacity = self.array('PartOpacities', Float, parts)
         self.names = self.ids('Drawable', self.count)
         self.order = self.array('RenderOrders', Int)
         self.opacity = self.array('DrawableOpacities', Float)
@@ -74,6 +78,8 @@ class Core:
         return self.call('Get' + name, result, self.model)
 
     def ids(self, name, count):
+        if not count:
+            return []
         return [s.decode() for s in self.get(name + 'Ids', pointer(ct.c_char_p))[:count]]
 
     def array(self, name, dtype=Int, count=None):
@@ -88,40 +94,71 @@ class Core:
                 if n else np.empty((0, width), dtype=dtype) for i, n in enumerate(counts)]
 
 
+def actor_model(model_path, model, scratch):
+    """Load only the rig. The SDK otherwise preloads unvalidated motion files."""
+    refs = model['FileReferences']
+    if not refs.get('Motions'):
+        return model_path
+    files = {k: os.path.relpath(model_path.parent / refs[k], scratch)
+             for k in ('Moc', 'Physics') if k in refs}
+    files['Textures'] = [os.path.relpath(model_path.parent / p, scratch)
+                         for p in refs['Textures']]
+    path = scratch / 'rig.model3.json'
+    path.write_text(sdk_json(dict(model, FileReferences=files)), encoding='utf-8')
+    return path
+
+
+def start_motion(actor, core, motion, scratch, warnings):
+    document = json.loads(motion.read_text(encoding='utf-8-sig'))
+    try:
+        version = document['Version']
+        constants = normalize(document)
+        if version == 0:
+            warnings.add(f'{motion.name}: normalized motion3 Version 0 and point count')
+    except (KeyError, ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(f'{motion}: {exc}') from exc
+    meta = document['Meta']
+    frames = max(2, round(meta['Duration'] * 30) + 1)
+    parts, watched = {}, []
+    indices = {name: i for i, name in enumerate(core.parameters)}
+    for curve, constant in zip(document['Curves'], constants):
+        target, name = curve['Target'], curve['Id']
+        if target == 'Parameter':
+            if name not in indices:
+                warnings.add(f'{motion.name}: unbound parameter {name}')
+            elif constant is None:
+                watched.append(indices[name])
+        elif target == 'PartOpacity':
+            index = core.parts.get(name)
+            if index is None:
+                warnings.add(f'{motion.name}: unbound part {name}')
+            elif constant != 1:
+                parts[index] = opacity_samples(
+                    curve['Segments'], meta.get('AreBeziersRestricted', False), frames)
+        elif target == 'Model' and name == 'Opacity':
+            if constant != 1:
+                raise ValueError(f'{motion}: unsupported non-unit opacity {target}/{name}')
+        elif target != 'Model' or name not in ('EyeBlink', 'LipSync'):
+            raise ValueError(f'{motion}: unsupported curve {target}/{name}')
+    path = scratch / 'take.motion3.json'
+    path.write_text(sdk_json(document), encoding='utf-8')
+    if actor.LoadExtraMotion('take', str(path)) != 0:
+        raise ValueError(f'{motion}: SDK rejected motion')
+    actor.StartMotion('take', 0)
+    return frames, parts, watched
+
+
 def blocks(core, model_path, motion, scratch, warnings):
     """One fresh physics state per take. Sample at 30 Hz for a 60 Hz NekoMote clock."""
     actor = live2d.Model()
     actor.LoadModelJson(str(model_path), False)
     if actor.GetParamIds() != core.parameters:
         raise ValueError(f'{model_path}: SDK parameter order mismatch')
-    frames = 2
+    core.part_opacity.fill(1)
+    frames, parts, watched = 2, {}, []
     if motion:
-        document = json.loads(motion.read_text(encoding='utf-8-sig'))
-        meta = document['Meta']
-        if document['Version'] != 3 or not 0 < meta['Duration'] <= 600:
-            raise ValueError(f'{motion}: expected motion3 with duration in (0, 600]')
-        curves = document['Curves']
-        if not curves or len(curves) != meta['CurveCount']:
-            raise ValueError(f'{motion}: empty or inconsistent curve list')
-        for curve in curves:
-            target, name = curve['Target'], curve['Id']
-            if target == 'Parameter':
-                if name not in core.parameters:
-                    warnings.add(f'{motion.name}: unbound parameter {name}')
-            elif target == 'PartOpacity' or (target == 'Model' and name == 'Opacity'):
-                # Only parameter values are transferred to the sampling Core.
-                if constant_curve(curve['Segments']) != 1:
-                    raise ValueError(f'{motion}: unsupported non-unit opacity {target}/{name}')
-            elif target != 'Model' or name not in ('EyeBlink', 'LipSync'):
-                raise ValueError(f'{motion}: unsupported curve {target}/{name}')
-        frames = max(2, round(meta['Duration'] * 30) + 1)
-        # Remove the SDK's implicit one-second start/end fades for standalone loops.
-        meta.update(FadeInTime=0.0, FadeOutTime=0.0, Loop=False)
-        path = scratch / 'take.motion3.json'
-        path.write_text(json.dumps(document), encoding='utf-8')
-        if actor.LoadExtraMotion('take', str(path)) != 0:
-            raise ValueError(f'{motion}: SDK rejected motion')
-        actor.StartMotion('take', 0)
+        frames, parts, watched = start_motion(actor, core, motion, scratch, warnings)
+    initial = None
     # Retain a bounded window, even for long clips. The same SDK actor and
     # physics state advance continuously across block boundaries.
     stride = int(core.offsets[-1] + core.count) * 8
@@ -136,6 +173,18 @@ def blocks(core, model_path, motion, scratch, warnings):
         for frame in range(count):
             if motion:
                 actor.UpdateMotion(1 / 30)
+                # LoadExtraMotion may return success even on a JSON parse error.
+                # Check before physics, which can animate a rejected take on its own.
+                if initial is None:
+                    if actor.IsMotionFinished():
+                        raise ValueError(f'{motion}: SDK failed to start motion')
+                    initial = [actor.GetParamValueByIndex(i) for i in watched]
+                elif watched and any(actor.GetParamValueByIndex(i) != x
+                                     for i, x in zip(watched, initial)):
+                    watched.clear()
+                for index, samples in parts.items():
+                    value = next(samples)
+                    core.part_opacity[index] = min(1., max(0., value))
                 actor.UpdatePhysics(1 / 30)
             core.values[:] = [actor.GetParamValueByIndex(i) for i in range(len(core.parameters))]
             core.update()
@@ -146,3 +195,5 @@ def blocks(core, model_path, motion, scratch, warnings):
         if not np.isfinite(xy).all() or not np.isfinite(opacity).all():
             raise ValueError(f'{motion}: nonfinite Cubism samples')
         yield xy, opacity, order
+    if watched:
+        warnings.add(f'{motion.name}: animated parameters stayed constant before physics')

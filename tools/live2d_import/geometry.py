@@ -283,6 +283,20 @@ class ShapeBasis:
             weights = np.column_stack([weights, *columns])
         self.keys.append((start + keep, weights))
 
+    def refit(self, rows):
+        """Fit one oversized take from its original samples, with no key reduction."""
+        self.origin = rows.mean(axis=0)
+        offsets = rows - self.origin
+        try:
+            axes = np.linalg.svd(offsets, full_matrices=False)[2]
+        except np.linalg.LinAlgError as exc:
+            raise RankLimit('shape decomposition did not converge') from exc
+        self.basis = axes[:_MAX_RANK].copy()
+        weights = offsets @ self.basis.T
+        if np.max(np.abs(offsets - weights @ self.basis)) > self.tolerance / 2:
+            weights = self._refine(offsets)
+        self.keys = [(np.arange(len(rows)), weights)]
+
     def _refine(self, offsets):
         # Orthogonal projection minimizes squared error, but acceptance depends
         # on the worst coordinate. Project excess error back into the same span.
@@ -306,11 +320,23 @@ class ShapeBasis:
         if self.keys:
             self.basis = self.basis[:self.keys[-1][1].shape[1]]
 
+    def _weight_scales(self, values):
+        minimum = np.max(abs(values), axis=0) / 32767
+        step = .15 / np.max(np.sum(abs(self.basis), axis=0))
+        # Try the compact grid first, then all 16 bits. Sum the worst-case
+        # displacement per coordinate, including the half-step rounding error.
+        for scales in (np.maximum(minimum, step), np.where(minimum > 0, minimum, step)):
+            bound = np.max(np.sum(abs(self.basis * scales[:, None]), axis=0)) * .5
+            if bound <= .1:
+                return scales
+        return None
+
     def encode(self, uv, indices):
         return mesh_streams(self.encode_shape(), uv, indices)
 
     def encode_shape(self):
         rank = len(self.basis)
+        origin = self.origin
         widths = []
         times, weights, deltas = b"", b"", b""
         if rank:
@@ -323,23 +349,21 @@ class ShapeBasis:
             for keys, block in self.keys:
                 values[first:first+len(keys), :block.shape[1]] = block
                 first += len(keys)
-            minimum = np.max(abs(values), axis=0) / 32767
-            # Spend unused precision on a coarser binary grid. The sum of
-            # absolute weighted displacements bounds error at every vertex.
-            step = .15 / np.max(np.sum(abs(self.basis), axis=0))
-            scales = np.maximum(minimum, step)
-            scaled = self.basis * scales[:, None]
-            if np.max(np.sum(np.abs(scaled), axis=0)) * .5 > .1:
-                # Wide motion ranges can consume the spare rounding budget.
-                # Keep full precision in that case, before rejecting the mesh.
-                scales = np.where(minimum > 0, minimum, step)
-                scaled = self.basis * scales[:, None]
-                if np.max(np.sum(np.abs(scaled), axis=0)) * .5 > .1:
+            scales = self._weight_scales(values)
+            if scales is None:
+                # A large one-sided displacement can use both signed halves by
+                # rebasing the origin. Do this once per shared seam, before slicing.
+                center = (values.max(axis=0) + values.min(axis=0)) * .5
+                origin = origin + center @ self.basis
+                values -= center
+                scales = self._weight_scales(values)
+                if scales is None:
                     raise ValueError('weight rounding error exceeds 0.1 model pixel')
+            scaled = self.basis * scales[:, None]
             packed = np.rint(values / scales).clip(-32767, 32767)
             deltas = scaled.reshape(rank, -1, 2).transpose(1, 0, 2).astype("<f4").tobytes()
             widths, weights = pack_weights(packed.astype(np.int16))
-        return dict(positions=self.origin.astype("<f4", copy=False).tobytes(),
+        return dict(positions=origin.astype("<f4", copy=False).tobytes(),
                     rank=rank, times=times, weight_bits=widths, weights=weights, deltas=deltas)
 
 

@@ -72,14 +72,63 @@ class DiscoveryTests(unittest.TestCase):
     def test_preview_groups_keep_idle_separate_and_respect_lip_tracks(self):
         with tempfile.TemporaryDirectory() as root:
             motions = {}
-            for name in ['idle', 'wave', 'smile', 'turn', 'speak']:
+            for name in ['idle', 'wave', 'smile', 'turn', 'speak', 'arm']:
                 path = Path(root) / f'{name}.motion3.json'
-                path.write_text(json.dumps({'Meta': {'Duration': 30}}))
+                curves = []
+                if name == 'speak':
+                    curves = [dict(Target='Model', Id='LipSync')]
+                if name == 'arm':
+                    curves = [dict(Target='PartOpacity', Id='arm', Segments=[0, 0])]
+                path.write_text(json.dumps({'Meta': {'Duration': 30}, 'Curves': curves}))
                 motions[name] = path
-            groups = import_live2d.motion_groups(motions, 'idle', lambda p: p == motions['speak'])
+            groups = import_live2d.motion_groups(motions, 'idle', preview=True)
             self.assertEqual([([name for name, _ in bank], lips) for bank, lips in groups],
                              [(['idle'], False), (['wave', 'smile'], False), (['turn'], False),
-                              (['speak'], True)])
+                              (['arm'], False), (['speak'], True)])
+            groups = import_live2d.motion_groups(motions, 'idle', preview=False)
+            self.assertIn(['turn', 'arm'], [[k for k, _ in bank] for bank, _ in groups])
+
+    def test_sdk_decimal_numbers_preserve_strings_and_precision(self):
+        from live2d_import.motion import sdk_json
+        doc = dict(Id='星 "1e-6"', data=[-1e-6, 1e+20, 9.40561294555664e-05])
+        text = sdk_json(doc)
+        self.assertEqual(json.loads(text), doc)
+        self.assertIn('-0.000001', text)
+        self.assertNotIn('e+20', text)
+        self.assertNotIn('e-05', text)
+        with self.assertRaises(ValueError):
+            sdk_json([float('nan')])
+
+    def test_version_zero_requires_verified_stream_and_known_count_pattern(self):
+        from live2d_import.motion import normalize
+        def motion(version, count):
+            return dict(Version=version, Meta=dict(Duration=1, CurveCount=1,
+                        TotalSegmentCount=2, TotalPointCount=count),
+                        Curves=[dict(Id='x', Target='Parameter',
+                                     Segments=[0, 0, 1, .1, 0, .4, 1, .5, 1, 0, 1, 0])])
+        doc = motion(0, 8)
+        self.assertEqual(normalize(doc), [None])
+        self.assertEqual(doc['Version'], 3)
+        self.assertEqual(doc['Meta']['TotalPointCount'], 5)
+        self.assertEqual(normalize(doc), [None])
+        for version, count in ((3, 8), (0, 6), (1, 5)):
+            with self.assertRaises(ValueError):
+                normalize(motion(version, count))
+        with self.assertRaisesRegex(ValueError, 'integer'):
+            normalize(motion(3, 5.0))
+        doc['Curves'][0]['Segments'].pop()
+        with self.assertRaisesRegex(ValueError, 'Parameter/x.*truncated'):
+            normalize(doc)
+
+    def test_part_opacity_time_interpolation_and_boundaries(self):
+        from live2d_import.motion import opacity_samples
+        data = [0, 0, 0, 2/30, 1, 2, 4/30, .3, 3, 6/30, .8]
+        self.assertEqual(list(opacity_samples(data, True, 8)), [0, .5, 1, 1, .8, .8, .8, .8])
+        cubic = [0, 0, 1, 0, 0, 0, 1, 1, 1]
+        self.assertAlmostEqual(list(opacity_samples(cubic, True, 16))[-1], .5)
+        # x = u³ and y = 3u² - 2u³
+        u = .5**(1/3)
+        self.assertAlmostEqual(list(opacity_samples(cubic, False, 16))[-1], 3*u*u-2*u**3, 6)
 
     def test_idle_selection_without_application_rules(self):
         motions = {'wave': None, 'Idle2': None}
@@ -92,7 +141,7 @@ class DiscoveryTests(unittest.TestCase):
 @unittest.skipIf(np is None, 'optional Live2D import dependencies unavailable')
 class GeometryTests(unittest.TestCase):
     def test_constant_opacity_includes_control_points(self):
-        from live2d_import.author import constant_curve
+        from live2d_import.motion import constant_curve
         self.assertEqual(constant_curve([0, 1, 0, 1, 1, 1, 1.2, 1, 1.5, 1, 2, 1]), 1)
         self.assertEqual(constant_curve([0, 0]), 0)
         self.assertIsNone(constant_curve([0, 1, 1, .2, 0, .6, 1, 1, 1]))
@@ -156,18 +205,16 @@ class GeometryTests(unittest.TestCase):
 
     def test_recorded_lips_and_no_inferred_touch(self):
         from live2d_import import author
+        from live2d_import.motion import recorded_lips
         session = author.session('test', 0)['session']
         self.assertEqual(session['reactions'], [])
         self.assertEqual(session['interaction']['regions'], [])
         self.assertEqual(session['interaction']['eye'], 0)
-        with tempfile.TemporaryDirectory() as root:
-            motion = Path(root) / 'wave.motion3.json'
-            for identifier, segments, expected in (
-                    ('LipSync', [0, 0], True),
-                    ('ParamMouthOpenY', [0, 0, 0, 1, 0], False),
-                    ('ParamMouthOpenY', [0, 0, 1, .3, .5, .7, .5, 1, 0], True)):
-                motion.write_text(json.dumps({'Curves': [{'Id': identifier, 'Segments': segments}]}))
-                self.assertEqual(author.recorded_lips(motion), expected)
+        for identifier, segments, expected in (
+                ('LipSync', [0, 0], True),
+                ('ParamMouthOpenY', [0, 0, 0, 1, 0], False),
+                ('ParamMouthOpenY', [0, 0, 1, .3, .5, .7, .5, 1, 0], True)):
+            self.assertEqual(recorded_lips([dict(Id=identifier, Segments=segments)]), expected)
 
     def test_tracking_respects_stencil_and_recorded_mouth(self):
         from live2d_import import author, tracking
@@ -233,17 +280,19 @@ class GeometryTests(unittest.TestCase):
 
     def test_large_motion_uses_full_precision_before_rejecting_rounding_error(self):
         from live2d_import.geometry import ShapeBasis
-        for shift in (4600, 7200):
+        for shift in (4600, 7200, 15000):
             shape = ShapeBasis((100, 100))
             points = np.array([[0, 0], [shift, shift], [1, -1]], dtype='f')
             shape.append(0, points)
-            if shift == 7200:
+            if shift == 15000:
                 with self.assertRaisesRegex(ValueError, 'weight rounding error'):
                     shape.encode(np.zeros((1, 2)), np.array([]))
                 continue
             data = shape.encode(np.zeros((1, 2)), np.array([]))
             deltas = np.frombuffer(data['deltas'], '<f4').reshape(2, 2)
-            np.testing.assert_allclose(unpack_weights(data) @ deltas, points, atol=.1, rtol=0)
+            origin = np.frombuffer(data['positions'], '<f4')
+            np.testing.assert_allclose(origin + unpack_weights(data) @ deltas, points, atol=.1, rtol=0)
+            self.assertEqual(data['positions'], shape.encode_shape()['positions'])
 
     def test_signed_weight_columns_cross_byte_boundaries(self):
         from live2d_import.geometry import pack_weights
@@ -277,6 +326,26 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(bank.end, 2)
         self.assertEqual(bank.finish(), expected)
         self.assertEqual(bank.append(second), (2, 3))
+
+    def test_single_take_replays_only_after_rank_overflow(self):
+        from live2d_import import author, geometry
+        from unittest.mock import Mock, patch
+        core = SimpleNamespace(offsets=[0, 1], names=['arm'], flags=[0], masks=[np.array([])])
+        tiles = {0: SimpleNamespace(image=SimpleNamespace(size=(100, 100)))}
+        # Rank one around the first point cannot fit these rows within .34.
+        # A line through the middle can. Exercise both sides of a block boundary.
+        rows = np.array([[0, .29], [10, .29], [10, -.29], [0, -.29]], dtype='f')
+        blocks = [(a[:, None, :], np.ones((2, 1)), np.zeros((2, 1))) for a in np.split(rows, 2)]
+        replay = Mock(return_value=blocks)
+        bank = author.MotionBank(core, tiles, set())
+        with patch.object(geometry, '_MAX_RANK', 1):
+            self.assertEqual(bank.append(blocks, replay=replay), (0, 3))
+            replay.assert_called_once_with()
+            shape = bank.shapes[0]
+            self.assertEqual(len(shape.basis), 1)
+            np.testing.assert_allclose(shape.origin + shape.keys[0][1] @ shape.basis, rows, atol=.34)
+            with self.assertRaises(geometry.RankLimit):
+                shape.refit(rows*5)
 
     def test_static_mesh_has_no_animation_payload(self):
         from live2d_import.geometry import ShapeBasis
@@ -522,6 +591,9 @@ class WallpaperTests(unittest.TestCase):
             def StartMotion(self, group, index):
                 pass
 
+            def IsMotionFinished(self):
+                return False
+
             def UpdateMotion(self, seconds):
                 self.value += 1
 
@@ -533,6 +605,8 @@ class WallpaperTests(unittest.TestCase):
 
         class Core:
             parameters = ['x']
+            parts = {'arm': 0}
+            part_opacity = np.ones(1)
             values = np.array([0.], dtype='f')
             count = 1
             offsets = [0, 1]
@@ -541,17 +615,38 @@ class WallpaperTests(unittest.TestCase):
             def update(self):
                 x = self.values[0]
                 self.xy = [np.array([[x, x*x]], dtype='f')]
-                self.opacity, self.order = [x / 256], [int(x)]
+                self.opacity, self.order = [self.part_opacity[0]], [int(x)]
 
         with patch.dict(sys.modules, live2d=SimpleNamespace(Model=Actor)):
             spec.loader.exec_module(cubism)
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             path = folder/'wave.motion3.json'
-            path.write_text(json.dumps(dict(Version=3, Meta=dict(Duration=256/30, CurveCount=1),
-                                            Curves=[dict(Target='Parameter', Id='x')])))
+            doc = dict(Version=3, Meta=dict(Duration=256/30, CurveCount=2, TotalSegmentCount=2,
+                                            TotalPointCount=4),
+                       Curves=[dict(Target='Parameter', Id='x', Segments=[0, 0, 0, 256/30, 1]),
+                               dict(Target='PartOpacity', Id='arm', Segments=[0, 1, 0, 256/30, 0])])
+            path.write_text(json.dumps(doc))
+            rig = dict(FileReferences=dict(Moc='角色.moc3', Textures=['atlas.png'],
+                                           Motions={'idle': [{'File': 'broken.motion3.json'}]}))
+            sanitized = cubism.actor_model(folder/'actor.model3.json', rig, folder)
+            files = json.loads(sanitized.read_text())['FileReferences']
+            self.assertEqual(files, dict(Moc='角色.moc3', Textures=['atlas.png']))
+            self.assertIn('角色.moc3', sanitized.read_text())
             raw, tail = cubism.blocks(Core(), path, path, folder, set())
             self.assertEqual(raw[0][-1, 0, 0], 256)
             self.assertEqual(len(tail[0]), 1)
             np.testing.assert_array_equal(tail[0][0, 0], [257, 257**2])
             self.assertEqual(tail[2][0, 0], 257)
+
+            self.assertEqual(raw[1][128, 0], .5)
+            self.assertEqual(tail[1][0, 0], 0)
+            rest, = cubism.blocks(Core(), path, None, folder, set())
+            self.assertEqual(rest[1][0, 0], 1)
+            with patch.object(Actor, 'IsMotionFinished', return_value=True):
+                with self.assertRaisesRegex(ValueError, 'SDK failed to start'):
+                    list(cubism.blocks(Core(), path, path, folder, set()))
+            with patch.object(Actor, 'UpdateMotion', return_value=None):
+                warnings = set()
+                list(cubism.blocks(Core(), path, path, folder, warnings))
+                self.assertTrue(any('stayed constant' in msg for msg in warnings))

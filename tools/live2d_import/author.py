@@ -1,6 +1,4 @@
 """Compile sampled meshes to native schema 6 layers, stencils and timelines."""
-import json
-
 import msgpack
 import numpy as np
 
@@ -56,8 +54,17 @@ class MotionBank:
         self.shapes = {}
         self.states = {}
         self.end = 0
+        self._refitted = False
 
-    def append(self, blocks):
+    def _points(self, i, xy):
+        if i in self.seams:
+            return self.seams[i].sample(xy, self.core.offsets)
+        return xy[:, self.core.offsets[i]:self.core.offsets[i+1]]
+
+    def append(self, blocks, *, replay=None):
+        if self._refitted:
+            raise RankLimit('keep the full-rank refit in its own bank')
+        overflow = set()
         start = self.end
         for xy, opacity, order in blocks:
             if not len(xy) or self.end + len(xy) > 1 << 24:
@@ -74,18 +81,19 @@ class MotionBank:
                     active.update(self.seams[i].members)
             for i in active:
                 seam = self.seams.get(i)
-                if seam and i != seam.members[0]:
+                if i in overflow or (seam and i != seam.members[0]):
                     continue
                 tile = self.tiles[i]
                 if i not in self.shapes:
                     self.shapes[i] = ShapeBasis(tile.image.size)
-                points = (seam.sample(xy, self.core.offsets) if seam else
-                          xy[:, self.core.offsets[i]:self.core.offsets[i+1]])
                 try:
-                    self.shapes[i].append(self.end, points)
+                    self.shapes[i].append(self.end, self._points(i, xy))
                 except ValueError as exc:
                     sample = self.end
                     if isinstance(exc, RankLimit):
+                        if not start and replay is not None:
+                            overflow.add(i)
+                            continue
                         self._truncate(start)
                     raise type(exc)(f'{self.core.names[i]} at {sample}: {exc}') from exc
             for i in active:
@@ -106,7 +114,34 @@ class MotionBank:
             self.end += len(xy)
         if self.end - start < 2:
             raise ValueError('motion must contain at least two samples')
+        if overflow:
+            self._refit(overflow, replay())
+            self._refitted = True
         return start, self.end - start - 1
+
+    def _refit(self, overflow, blocks):
+        """Replay only a single failed take. Retain samples of overflowing meshes only."""
+        rows = {}
+        remaining = 16 << 20
+        for i in sorted(overflow):
+            width = self.shapes[i].origin.size
+            remaining -= self.end * width * 4
+            if remaining < 0 or min(self.end, width) > 1024:
+                raise RankLimit(f'{self.core.names[i]}: shape refit exceeds workspace')
+            rows[i] = np.empty((self.end, width), dtype='f')
+        start = 0
+        for xy, _, _ in blocks:
+            for i, target in rows.items():
+                points = self._points(i, xy)
+                target[start:start+len(xy)] = points.reshape(len(xy), -1)
+            start += len(xy)
+        if start != self.end:
+            raise ValueError('sample count changed during refit')
+        for i, values in rows.items():
+            try:
+                self.shapes[i].refit(values)
+            except RankLimit as exc:
+                raise RankLimit(f'{self.core.names[i]}: {exc}') from exc
 
     def _truncate(self, start):
         # Blocks never straddle takes. Keep the completed prefix in place.
@@ -183,37 +218,6 @@ def timeline(label, phase, length, start=0):
     keys.append(dict(time=ticks+2, type=0, value=field(), easing=field()))
     return dict(label=label, diff=1, last_time=ticks+2, loop_begin=0, loop_end=ticks,
                 tracks=[dict(label=phase, keys=keys)])
-
-
-def constant_curve(segments):
-    """Return a constant value or None. Cubic control points also count."""
-    if not isinstance(segments, list) or len(segments) < 2:
-        raise ValueError('missing initial curve point')
-    value = segments[1]
-    i = 2
-    while i < len(segments):
-        kind = segments[i]
-        if kind not in (0, 1, 2, 3):
-            raise ValueError(f'unknown curve segment type {kind}')
-        end = i + (7 if kind == 1 else 3)
-        if end > len(segments):
-            raise ValueError('truncated curve segment')
-        if any(y != segments[1] for y in segments[i+2:end:2]):
-            value = None
-        i = end
-    return value
-
-
-def recorded_lips(path):
-    """Keep recorded mouth animation independent of device audio."""
-    if not path:
-        return False
-    for curve in json.loads(path.read_text(encoding='utf-8-sig'))['Curves']:
-        if curve['Id'] == 'LipSync':
-            return True
-        if curve['Id'] == 'ParamMouthOpenY' and constant_curve(curve['Segments']) is None:
-            return True
-    return False
 
 
 def same_transform(first, second):
