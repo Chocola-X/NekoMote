@@ -479,13 +479,9 @@ GpuCandidate prepare_candidate_gpu(application::CandidateCpu& candidate, const G
         result.gpu.current_background_path = background;
     }
     check(candidate.instance->prepare_frame(), candidate.program.get(), candidate.name);
-    result.gpu.renderer->prepare(candidate.instance->frame());
-    result.gpu.renderer->resize_output(width, height);
+    result.gpu.renderer->prepare_centered(candidate.instance->frame(), width, height);
     if (result.gpu.background_renderer)
-    {
         result.gpu.background_renderer->prepare(candidate.instance->background_frame());
-        result.gpu.background_renderer->resize_output(width, height);
-    }
     result.gpu.audio_clips = candidate.audio_clips();
     if (audio_mode == application::AudioMode::Device && result.gpu.audio_clips)
         result.gpu.device = create_audio_device(result.gpu.audio_clips);
@@ -1297,17 +1293,14 @@ int run(int argc, char** argv)
         controller.prepare_frame();
         check(controller.last_error(), controller.current_program(),
               controller.current_character_name());
-        gpu.renderer->prepare(controller.current_instance()->frame());
+        gpu.renderer->prepare_centered(controller.current_instance()->frame(), w, h);
         const bool in_crossfade =
             controller.switch_state() == application::SwitchState::CrossFade &&
             controller.previous_instance();
         if (in_crossfade)
-            gpu.previous_renderer->prepare(controller.previous_instance()->frame());
+            gpu.previous_renderer->prepare_centered(controller.previous_instance()->frame(), w, h);
         if (w != last_width || h != last_height)
         {
-            gpu.renderer->resize_output(w, h);
-            if (in_crossfade && gpu.previous_renderer)
-                gpu.previous_renderer->resize_output(w, h);
             controller.set_output_size(w, h);
             std::printf("Output %dx%d, model scale %.6f origin (%.3f, %.3f)\n", w, h,
                         static_cast<double>(controller.scale()),

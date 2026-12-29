@@ -121,7 +121,9 @@ class Renderer
     Renderer(Renderer&&) noexcept;
     Renderer& operator=(Renderer&&) noexcept;
     // Peers share pipelines and may reuse same-size scratch attachments.
-    // Geometry and descriptor sets stay local. Record peers serially and submit
+    // Geometry and texture bindings stay local. Complete preparation and
+    // resource changes for all peers before recording the first peer. A
+    // shared colour attachment may grow. Record peers serially and submit
     // in recording order on the same graphics queue, with one submission in
     // flight. The source may die first. Destroy all peers before the device.
     Renderer create_peer() const;
@@ -134,6 +136,10 @@ class Renderer
     // Counts against reserve(). The source remains usable and may die first.
     void retain_texture(const Renderer& peer, TextureId source, TextureId destination);
     void prepare(RenderFrame frame);
+    // Combined preparation and resize for a horizontally centered, unit-scale
+    // view (either mirror direction). Recheck every frame. A compact colour
+    // image grows on demand. Use resize_output for unrestricted views.
+    void prepare_centered(RenderFrame frame, int width, int height);
     // Explicit resource-retirement boundary after a successful prepare, before
     // render. Keeps textures referenced by normal or mask commands in that
     // prepared frame; drops the other local bindings. Shared images survive
@@ -145,6 +151,7 @@ class Renderer
     std::string diagnostics() const;
 
   private:
+    void resize_intermediates(int width, int height, int color_width);
     struct Impl;
     explicit Renderer(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;

@@ -314,8 +314,6 @@ void WallpaperInstance::reset_gpu_resources()
     panel_.ui_ready = false;
     panel_.icon_texture = 0;
     presentation_dirty_ = true;
-    last_render_width_ = 0;
-    last_render_height_ = 0;
 }
 
 nekomote_error WallpaperInstance::load_initial()
@@ -429,10 +427,7 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
         for (const auto& [id, image, region] : candidate.textures)
             next->upload_texture(id, image, region);
         if (output_width_ > 0 && output_height_ > 0)
-        {
-            next->prepare(candidate.instance->frame());
-            next->resize_output(output_width_, output_height_);
-        }
+            next->prepare_centered(candidate.instance->frame(), output_width_, output_height_);
         std::unique_ptr<render_vk::Renderer> empty_background;
         if (!vk_background_renderer_)
         {
@@ -446,8 +441,6 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
             vk_background_renderer_ = std::move(empty_background);
     }
 #endif
-    last_render_width_ = 0;
-    last_render_height_ = 0;
 }
 
 void WallpaperInstance::create_audio_device(const application::CandidateCpu& candidate)
@@ -535,23 +528,17 @@ void WallpaperInstance::handle_switch_poll()
                 renderer_->prepare_centered(controller_.current_instance()->frame(), output_width_,
                                             output_height_);
                 if (controller_.has_background())
-                {
                     background_renderer_->prepare(
                         controller_.current_instance()->background_frame());
-                    background_renderer_->resize_output(output_width_, output_height_);
-                }
             }
 #if defined(NEKOMOTE_HAS_VULKAN)
             else
             {
-                vk_renderer_->prepare(controller_.current_instance()->frame());
-                vk_renderer_->resize_output(output_width_, output_height_);
+                vk_renderer_->prepare_centered(controller_.current_instance()->frame(),
+                                               output_width_, output_height_);
                 if (controller_.has_background())
-                {
                     vk_background_renderer_->prepare(
                         controller_.current_instance()->background_frame());
-                    vk_background_renderer_->resize_output(output_width_, output_height_);
-                }
             }
 #endif
         }
@@ -672,13 +659,6 @@ nekomote_error WallpaperInstance::render_frame()
         renderer_->prepare_centered(controller_.current_instance()->frame(), w, h);
         if (in_crossfade)
             previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
-        if (w != last_render_width_ || h != last_render_height_)
-        {
-            if (background_renderer_)
-                background_renderer_->resize_output(w, h);
-            last_render_width_ = w;
-            last_render_height_ = h;
-        }
         const render_gl::Target target{render_target_fbo_, w, h};
         if (!bg_frame.commands.empty())
         {
@@ -715,19 +695,9 @@ nekomote_error WallpaperInstance::render_frame()
             set_error(NEKOMOTE_ERROR_RENDERER, "Vulkan target not set before render_frame");
             return NEKOMOTE_ERROR_RENDERER;
         }
-        vk_renderer_->prepare(controller_.current_instance()->frame());
+        vk_renderer_->prepare_centered(controller_.current_instance()->frame(), w, h);
         if (in_crossfade)
-            vk_previous_renderer_->prepare(controller_.previous_instance()->frame());
-        if (w != last_render_width_ || h != last_render_height_)
-        {
-            vk_renderer_->resize_output(w, h);
-            if (in_crossfade && vk_previous_renderer_)
-                vk_previous_renderer_->resize_output(w, h);
-            if (vk_background_renderer_)
-                vk_background_renderer_->resize_output(w, h);
-            last_render_width_ = w;
-            last_render_height_ = h;
-        }
+            vk_previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
         const render_vk::Target target = vk_target_;
         if (!bg_frame.commands.empty())
         {

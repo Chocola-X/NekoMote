@@ -131,13 +131,13 @@ class BackendRenderer
             vk_->release_unused_textures();
 #endif
     }
-    void resize_output(int width, int height)
+    void prepare_centered(RenderFrame frame, int width, int height)
     {
         if (gl_)
-            gl_->resize_output(width, height);
+            gl_->prepare_centered(frame, width, height);
 #if defined(NEKOMOTE_HAS_VULKAN)
         if (vk_)
-            vk_->resize_output(width, height);
+            vk_->prepare_centered(frame, width, height);
 #endif
     }
 #if defined(NEKOMOTE_HAS_VULKAN)

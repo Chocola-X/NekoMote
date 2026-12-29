@@ -164,8 +164,6 @@ class WallpaperInstance
     int output_width_{0};
     int output_height_{0};
     std::uint32_t render_target_fbo_{0};
-    int last_render_width_{0};
-    int last_render_height_{0};
     bool paused_{false};
     bool minimized_{false};
     bool output_unavailable_{false};

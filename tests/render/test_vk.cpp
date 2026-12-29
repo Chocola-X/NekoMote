@@ -1514,6 +1514,66 @@ TEST_CASE("Vulkan peers reuse masked outputs in order across fades and independe
     REQUIRE(f.host.validation_errors() == 0);
 }
 
+TEST_CASE("Vulkan compact groups keep the full projection as peers grow or change views",
+          "[gpu][vulkan][peer]")
+{
+    Fixture f;
+    constexpr int width = 1280, height = 105;
+    f.ensure_output(width, height);
+    f.upload(TextureId{1}, {1, 1, {245, 32, 81, 245}});
+    auto peer = f.vk->create_peer();
+    player::VkCompletionGuard completion{&f.host};
+    peer.reserve({4, 6, 1, 1});
+    peer.retain_texture(*f.vk, TextureId{1}, TextureId{1});
+    const std::array<DrawCommand, 1> commands{
+        {{TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{1}}}};
+    const std::array<DrawCommand, 1> source{{{TextureId{1}, 6, 6}}};
+    const std::array<MaskDefinition, 1> masks{{{0, 1}}};
+    std::array<RenderVertex, 8> vertices{};
+    const auto content = quad(-87, 5, 132, 88);
+    const auto mask = quad(-46, 8, 92, 47);
+    std::copy(content.begin(), content.end(), vertices.begin());
+    std::copy(mask.begin(), mask.end(), vertices.begin() + 4);
+    const RenderFrame frame{vertices, std::span(kIndices).first(12),
+                            commands, ColorComposition::ProtectedStraight,
+                            source,   masks};
+    const std::array<DrawCommand, 1> over{{{TextureId{1}, 0, 6}}};
+    for (int x : {60, 335, 510, 60})
+    {
+        f.host.wait_ready();
+        f.vk->prepare_centered(frame, width, height);
+        // Growing the colour image after another peer was prepared must
+        // update its composite binding as well. The mask grid stays put.
+        const auto left = static_cast<float>(x);
+        const auto edge = quad(left, 55, left + 71, 82);
+        const RenderFrame other{edge, std::span(kIndices).first(6), over,
+                                ColorComposition::PremultipliedGroup};
+        peer.prepare_centered(other, width, height);
+        f.gl->prepare(frame);
+        f.gl->resize_output(width, height);
+        const bool flip = x == 335;
+        f.gl->render({f.framebuffer, width, height}, {640, 0, 1, {}, .72f, flip});
+        const auto target = f.host.begin_frame(width, height, false);
+        if (x == 335)
+            REQUIRE_THROWS(f.vk->render(target, {640, 0, 2}));
+        f.vk->render(target, {640, 0, 1, {}, .72f, flip});
+        const auto images = f.capture();
+        require_same_picture(images);
+        REQUIRE(pixel(images.second, 640, 25)[3] > 0);
+
+        f.host.wait_ready();
+        peer.render(f.host.begin_frame(width, height, false), {640, 0, 1, {}, .9f});
+        const auto shifted = f.host.capture(width, height);
+        REQUIRE(pixel(shifted, 640 + x + 40, 68)[3] > 0);
+        REQUIRE(pixel(shifted, 640, 25)[3] == 0);
+    }
+    f.host.wait_ready();
+    f.vk->resize_output(width, height);
+    f.gl->render({f.framebuffer, width, height}, {1150, 0, 1.5f});
+    f.vk->render(f.host.begin_frame(width, height, false), {1150, 0, 1.5f});
+    require_same_picture(f.capture());
+}
+
 TEST_CASE("Vulkan peers isolate frame state and outlive their pipeline source",
           "[gpu][vulkan][peer]")
 {
