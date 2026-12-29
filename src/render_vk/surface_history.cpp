@@ -21,7 +21,9 @@ std::uint32_t bottom(VkRect2D rect) noexcept
     return static_cast<std::uint32_t>(rect.offset.y) + rect.extent.height;
 }
 
-void include(VkRect2D& area, VkRect2D rect) noexcept
+} // namespace
+
+void SurfaceHistory::include(VkRect2D& area, VkRect2D rect) noexcept
 {
     if (empty(rect))
         return;
@@ -36,7 +38,6 @@ void include(VkRect2D& area, VkRect2D rect) noexcept
             {std::max(right(area), right(rect)) - static_cast<std::uint32_t>(x),
              std::max(bottom(area), bottom(rect)) - static_cast<std::uint32_t>(y)}};
 }
-} // namespace
 
 void SurfaceHistory::attach(Target& target, std::uint32_t image_age) noexcept
 {

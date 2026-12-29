@@ -686,6 +686,62 @@ TEST_CASE("Vulkan UI preserves painter order glyphs icon UVs and nested clips ac
     }
 }
 
+TEST_CASE("Black surface replacement needs full coverage and clears a moving group",
+          "[gpu][vulkan][surface]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {192, 120, 40, 110}});
+    auto vertices = quad();
+    std::array<DrawCommand, 1> commands{{{TextureId{1}, 0, 6}}};
+    RenderFrame frame{vertices, std::span(kIndices).first(6),
+                      commands, ColorComposition::PremultipliedOver,
+                      {},       {},
+                      1,        std::make_shared<FrameProducer>()};
+    for (int i = 0; i < 23; ++i)
+    {
+        CAPTURE(i);
+        render_vk::View view{0, 0, 1, {0, 0, 0, 1}};
+        if (i == 4)
+        {
+            // Its bounds still fill the screen, but one triangle is missing.
+            commands[0].index_count = 3;
+            ++frame.revision;
+        }
+        if (i == 7)
+        {
+            commands[0].index_count = 6;
+            ++frame.revision;
+        }
+        if (i >= 7 && i < 10)
+            view.origin_x = 13;
+        if (i == 10)
+        {
+            frame.composition = ColorComposition::ProtectedStraight;
+            vertices = quad(0, 4, 16, 29);
+            ++frame.revision;
+        }
+        if (i >= 10)
+        {
+            view.origin_x = static_cast<float>((i % 4) * 25);
+            view.alpha = i % 3 == 0 ? .001f : .63f;
+        }
+        if (i == 18)
+        {
+            frame.composition = ColorComposition::PremultipliedGroup;
+            ++frame.revision;
+        }
+        if (i == 21)
+            view.clear = {0, 0, 0, 0};
+        f.draw(frame, view, 64, 64, render_vk::TargetContents::Clear, Fixture::Output::Surface);
+        if (!f.host.can_capture())
+            SKIP("swapchain transfer source is unavailable");
+        auto images = f.capture();
+        f.host.present();
+        require_same_picture(images);
+    }
+    REQUIRE(f.host.validation_errors() == 0);
+}
+
 TEST_CASE("Surface restores discarded foreground and UI over the right background",
           "[gpu][vulkan][surface]")
 {

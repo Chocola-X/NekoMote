@@ -33,7 +33,7 @@ struct PushConstants
     std::int32_t use_mask{0};
     float mask_output_size[2]{};
     float global_alpha{1};
-    float padding{0};
+    std::int32_t over_black{0};
     std::array<float, 4> atlas_texels{1, 1, 0, 0};
 };
 static_assert(offsetof(PushConstants, atlas_texels) == 64, "atlas UV layout mismatch");
@@ -44,6 +44,7 @@ struct BlitConstants
     float alpha;
     std::int32_t premultiplied;
     std::int32_t top_left;
+    std::int32_t over_black;
 };
 
 enum PipelineIndex
@@ -346,6 +347,7 @@ struct Renderer::Impl
     std::vector<MaskDefinition> masks;
     std::vector<MaskBounds> mask_bounds;
     Bounds coverage;
+    bool base_quad{false};
     std::size_t vertex_capacity{0}, index_capacity{0}, command_capacity{0}, texture_capacity{0};
     std::size_t mask_command_capacity{0}, mask_capacity{0}, descriptor_texture_capacity{0};
     std::uint64_t prepared_revision{0};
@@ -740,6 +742,23 @@ void Renderer::prepare(RenderFrame frame)
             mask.command_count > frame.mask_commands.size() - mask.first_command)
             throw std::runtime_error("invalid mask command range");
 
+    // A bounding box alone cannot prove that a layer covers every sample.
+    // Recognize the two triangles of an axis-aligned rectangle once per
+    // prepared base. The actual output extent and placement are checked below.
+    p.base_quad = false;
+    if (frame.composition == ColorComposition::PremultipliedOver && frame.commands.size() == 1 &&
+        frame.commands.front().index_count == 6)
+    {
+        const auto indices = frame.indices.subspan(frame.commands.front().first_index, 6);
+        const auto& a = frame.vertices[indices[0]];
+        const auto& b = frame.vertices[indices[1]];
+        const auto& c = frame.vertices[indices[2]];
+        const auto& d = frame.vertices[indices[5]];
+        p.base_quad = indices[0] == indices[3] && indices[2] == indices[4] && a.x == 0 &&
+                      a.y == 0 && b.x == c.x && b.y == 0 && d.x == 0 && d.y == c.y &&
+                      c.x == p.coverage.right && c.y == p.coverage.bottom;
+    }
+
     const auto bounds = [&frame](const DrawCommand& command)
     {
         Bounds result;
@@ -923,6 +942,12 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                               p.composition == ColorComposition::PremultipliedOver &&
                               p.commands.size() == 1 && !p.commands.front().mask.valid() &&
                               p.prepared_revision && p.prepared_producer;
+    const bool over_black = target.history && contents == TargetContents::Clear &&
+                            view.clear == std::array<float, 4>{0, 0, 0, 1};
+    const bool opaque_base = over_black && restore_base && p.base_quad && view.origin_x == 0 &&
+                             view.origin_y == 0 && view.scale == 1 &&
+                             p.coverage.right == static_cast<float>(target.width) &&
+                             p.coverage.bottom == static_cast<float>(target.height);
     SurfaceHistory::Regions restore{};
     if (target.history)
     {
@@ -941,6 +966,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             target.history->cover_model(rect(coverage));
         }
     }
+    const auto to_clip = [](VkRect2D area)
+    {
+        return Clip{area.offset.x, area.offset.y, static_cast<int>(area.extent.width),
+                    static_cast<int>(area.extent.height)};
+    };
     Clip scissor{-1, -1, 0, 0};
     const auto set_scissor = [&](Clip clip)
     {
@@ -1010,7 +1040,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     }
     else
         begin(p.shared->target_pass, target.framebuffer, target.width, target.height, full,
-              contents == TargetContents::Clear, view.clear);
+              contents == TargetContents::Clear && !opaque_base, view.clear);
 
     if (p.vbo.handle && p.ebo.handle)
     {
@@ -1032,6 +1062,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     pc.mask_output_size[0] = static_cast<float>(target.width);
     pc.mask_output_size[1] = static_cast<float>(target.height);
     pc.global_alpha = isolated ? 1 : view.alpha;
+    pc.over_black = opaque_base ? 1 : 0;
     const auto over = straight ? kStraightOver : (isolated ? kGroupOver : kPremultipliedOver);
     const auto multiply = isolated ? kMultiply : kTargetMultiply;
     // The mask and colour pipelines use the same layout. Track only commands
@@ -1152,9 +1183,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             {
                 if (!region.extent.width || !region.extent.height)
                     continue;
-                set_scissor({region.offset.x, region.offset.y,
-                             static_cast<int>(region.extent.width),
-                             static_cast<int>(region.extent.height)});
+                set_scissor(to_clip(region));
                 draw_indexed(command, pipeline, set);
             }
         }
@@ -1167,15 +1196,22 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         record_image_barrier(cmd, p.color_target.handle, p.color_layout,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         p.color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        // The scratch image was fully cleared. A composite over opaque black
+        // can replace the old model area as well as paint the new one. Keep
+        // disjoint UI damage on the regular clear path.
+        auto area = rect(coverage);
+        if (over_black)
+        {
+            SurfaceHistory::include(area, restore[0]);
+            restore[0] = {};
+        }
         begin(p.shared->target_pass, target.framebuffer, target.width, target.height, full,
               contents == TargetContents::Clear, view.clear);
-        // Only the final composite can be cropped. Include two guard pixels
-        // around filtered edge texels in both the draw and the next restore.
-        set_scissor(coverage);
+        set_scissor(to_clip(area));
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[kBlit]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 p.shared->blit_pipeline_layout, 0, 1, &p.blit_set, 0, nullptr);
-        const BlitConstants blit{view.alpha, grouped ? 1 : 0, top_left ? 1 : 0};
+        const BlitConstants blit{view.alpha, grouped ? 1 : 0, top_left ? 1 : 0, over_black ? 1 : 0};
         vkCmdPushConstants(cmd, p.shared->blit_pipeline_layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(blit), &blit);

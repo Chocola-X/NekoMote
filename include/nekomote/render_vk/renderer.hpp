@@ -96,6 +96,7 @@ class SurfaceHistory
     Regions restore(const Target& target, const View& base, std::uint64_t revision,
                     const std::shared_ptr<const FrameProducer>& producer,
                     const std::shared_ptr<const void>& image) noexcept;
+    static void include(VkRect2D& area, VkRect2D rect) noexcept;
     void cover_model(VkRect2D rect) noexcept;
     void cover_ui(VkRect2D rect) noexcept;
 };

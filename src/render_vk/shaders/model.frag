@@ -19,6 +19,7 @@ layout(push_constant) uniform PC {
     int use_mask;
     vec2 mask_output_size;
     float global_alpha;
+    int over_black;
     vec4 atlas_texels;
 } pc;
 
@@ -44,5 +45,7 @@ void main() {
         col.a *= pc.use_mask < 0 ? 1.0 - coverage : coverage;
     }
     if (pc.protection_pass != 0 && col.a < 0.0000001) discard;
-    output_color = vec4(pc.premultiply != 0 ? col.rgb * col.a : col.rgb, col.a);
+    // A full base drawn over opaque black already has the final premultiplied RGB.
+    output_color = vec4(pc.premultiply != 0 ? col.rgb * col.a : col.rgb,
+                        pc.over_black != 0 ? 1.0 : col.a);
 }
