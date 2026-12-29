@@ -881,9 +881,12 @@ GridCoverage sprite_coverage(const model::IconRect& rect, std::pair<int, int> di
         for (int row = top; row < bottom; ++row)
         {
             const auto offset = static_cast<std::size_t>(row) * stride;
+            // A row reduction lets the compiler test multiple RGBA pixels at once.
+            std::uint8_t alpha = 0;
             for (int column = left; column < right; ++column)
-                if (image.pixels[offset + static_cast<std::size_t>(column) * 4 + 3] != 0)
-                    return true;
+                alpha |= image.pixels[offset + static_cast<std::size_t>(column) * 4 + 3];
+            if (alpha != 0)
+                return true;
         }
         return false;
     };
