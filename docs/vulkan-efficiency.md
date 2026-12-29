@@ -5,6 +5,8 @@ Debian 12、KDE Plasma 5、X11 1920×1080 144 Hz、2200U / Vega 3、Mesa 22.3.6
 radeonsi 和 RADV。GCC 12 Release，关闭验证层和诊断读回。基准未锁频，未取得可用的
 独立 GPU 功耗读数。实际数据和独立测试桩留在本机 `experiments/vk30/`。
 
+共享求值和 CPU 硬件采样见[整条引擎链路的复核](engine-efficiency.md)。
+
 ## 口径
 
 默认离屏 1920×1080，按初始几何居中适配 94%，固定步长 1/60 秒，限速 60 FPS。
