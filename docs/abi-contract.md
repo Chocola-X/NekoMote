@@ -65,8 +65,10 @@ NULL 路径选择入口默认文件；不存在的文件只生成内存默认值
 - 候选通过 `audio_clips()` 发布只读的 `shared_ptr<const model::AudioBank>`（无声时为空），内部宿主与音频 Device 共享同一份 PCM/RMS；不得保留可变别名。Device 工作线程退出并 join 后才释放其 bank，宿主可保留 bank 以重建设备；引用计数操作不进入音频命令/快照帧路径。此为内部 C++ 所有权约束，不向 C ABI 暴露 shared_ptr，验证见 [语音共享](audio-bank-sharing-2026-10-17.md)。
 - model/session_asset 可在 program 编译成功后销毁；program 必须比借用它的 session 活得更久。GPU renderer 与 CPU session 分别拥有资源；renderer 创建、调用和销毁都要求宿主提供同一有效上下文及图形线程。
 - 同一壁纸实例的当前/候选/渐变旧模型和背景 renderer 显式共享 GL program 或 VK
-  pipeline、layout、renderpass、sampler 等固定资源；图集、几何、descriptor pool/set、
-  上传池和中间目标仍由各 renderer 独立拥有。共享仅限同一 context/device 与串行图形线程，
+  pipeline、layout、renderpass、sampler 等固定资源。几何、descriptor pool/set 和上传池各自独立。
+  只读纹理可显式保留。GL 和 Vulkan 在相同尺寸时可共用临时颜色图和遮罩图，
+  每次使用前清理所需区域。Vulkan 按录制顺序在同一队列提交，一次只允许一个在途提交。
+  共享仅限同一 context/device 与串行图形线程，
   原始 renderer 可先销毁，最后一个 peer 必须在有效 context/device 内释放；重建 GPU
   上下文先清空全部 peers。没有全局缓存或跨设备句柄共享，C ABI 的调用与完成边界不变。
 - C/C++ 帧逐字段复制到各自预分配的存储，不互转对象指针。session 创建时按 scene 容量预分配主帧，背景预留 8 顶点/12 索引/2 命令；renderer reserve 同时预留复制缓冲区和 GPU 容量。

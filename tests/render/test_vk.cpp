@@ -1385,6 +1385,59 @@ TEST_CASE("Vulkan texture retirement retains textures referenced only by masks",
     REQUIRE(f.host.validation_errors() == 0);
 }
 
+TEST_CASE("Vulkan peers reuse masked outputs in order across fades and independent resizes",
+          "[gpu][vulkan][peer]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {240, 35, 20, 200}});
+    auto gl = f.gl->create_peer();
+    auto vk = f.vk->create_peer();
+    player::VkCompletionGuard completion{&f.host};
+    gl.reserve({8, 12, 1, 1, 1, 1});
+    vk.reserve({8, 12, 1, 1, 1, 1});
+    const ImageRgba8 blue{1, 1, {20, 30, 210, 240}};
+    gl.upload_texture(TextureId{1}, blue);
+    vk.upload_texture(TextureId{1}, blue);
+
+    const std::array<DrawCommand, 1> commands{
+        {{TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{1}}}};
+    const std::array<DrawCommand, 1> source{{{TextureId{1}, 6, 6}}};
+    const std::array<MaskDefinition, 1> masks{{{0, 1}}};
+    std::array<RenderVertex, 8> vertices{};
+    const auto content = quad(2, 3, 57, 55);
+    const auto mask = quad(7, 11, 38, 29);
+    std::copy(content.begin(), content.end(), vertices.begin());
+    std::copy(mask.begin(), mask.end(), vertices.begin() + 4);
+    const RenderFrame first{vertices, std::span(kIndices).first(12),
+                            commands, ColorComposition::ProtectedStraight,
+                            source,   masks};
+    auto second = first;
+    second.composition = ColorComposition::PremultipliedGroup;
+    gl.prepare(second);
+    vk.prepare(second);
+    for (int width : {64, 64, 91, 64})
+    {
+        f.host.wait_ready();
+        gl.resize_output(width, 64);
+        vk.resize_output(width, 64);
+        const auto target = f.draw(first, {0, 0, 1, {}, .65f}, width, 64);
+        gl.render({f.framebuffer, width, 64}, {12, 9, 1, {}, .35f},
+                  render_gl::TargetContents::Preserve);
+        vk.render(target, {12, 9, 1, {}, .35f}, render_vk::TargetContents::Preserve);
+        const auto images = f.capture();
+        require_same_picture(images);
+        REQUIRE(pixel(images.second, 10, 14)[0] > 0);
+        REQUIRE(pixel(images.second, 44, 32)[2] > 0);
+    }
+    f.host.wait_ready();
+    f.vk->resize_output(95, 75);
+    f.vk.reset();
+    gl.render({f.framebuffer, 64, 64}, {3, 6, 1, {}, .8f});
+    vk.render(f.host.begin_frame(64, 64, false), {3, 6, 1, {}, .8f});
+    require_same_picture(f.capture());
+    REQUIRE(f.host.validation_errors() == 0);
+}
+
 TEST_CASE("Vulkan peers isolate frame state and outlive their pipeline source",
           "[gpu][vulkan][peer]")
 {

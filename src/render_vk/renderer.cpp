@@ -307,6 +307,29 @@ int floor_power_two(int value) noexcept
 
 struct Renderer::Impl
 {
+    // Peers record in order on one queue. Each render clears its scratch
+    // attachments before use, and finishes sampling them within the same call.
+    // Layouts follow the images, even if the next draw uses a different peer.
+    struct Attachments
+    {
+        Image color, mask;
+        VkFramebuffer color_framebuffer{VK_NULL_HANDLE}, mask_framebuffer{VK_NULL_HANDLE};
+        VkImageLayout color_layout{VK_IMAGE_LAYOUT_UNDEFINED},
+            mask_layout{VK_IMAGE_LAYOUT_UNDEFINED};
+
+        bool matches(int width, int height) const noexcept
+        {
+            return color.width == width && color.height == height;
+        }
+        ~Attachments()
+        {
+            if (color_framebuffer)
+                vkDestroyFramebuffer(color.device, color_framebuffer, nullptr);
+            if (mask_framebuffer)
+                vkDestroyFramebuffer(mask.device, mask_framebuffer, nullptr);
+        }
+    };
+
     struct Pipelines
     {
         DeviceContext ctx;
@@ -322,10 +345,12 @@ struct Renderer::Impl
         std::uint32_t max_texture_size{0};
         std::string device_name;
         Image dummy;
+        // Do not retain an unused output through background-only peers.
+        std::weak_ptr<Attachments> last_output;
         ~Pipelines();
     };
     DeviceContext ctx;
-    // Last peer destroys pipelines only after its private images/descriptors.
+    // Pipelines outlive every descriptor set and framebuffer created from them.
     std::shared_ptr<Pipelines> shared;
     Impl(const DeviceContext& context, std::shared_ptr<Pipelines> pipelines)
         : ctx(context), shared(std::move(pipelines))
@@ -356,21 +381,14 @@ struct Renderer::Impl
     std::shared_ptr<const FrameProducer> prepared_producer;
     bool has_prepared_frame{false};
     ColorComposition composition{ColorComposition::PremultipliedOver};
-    Image color_target, mask_target;
-    VkFramebuffer color_framebuffer{VK_NULL_HANDLE}, mask_framebuffer{VK_NULL_HANDLE};
+    std::shared_ptr<Attachments> output;
     VkDescriptorSet blit_set{VK_NULL_HANDLE};
-    VkImageLayout color_layout{VK_IMAGE_LAYOUT_UNDEFINED}, mask_layout{VK_IMAGE_LAYOUT_UNDEFINED};
-    int output_width{0}, output_height{0};
 
     // The host has completed the preceding submission before destruction or
     // resource mutation. The backend neither owns nor waits on host fences.
     ~Impl()
     {
         const auto dev = ctx.device;
-        if (color_framebuffer)
-            vkDestroyFramebuffer(dev, color_framebuffer, nullptr);
-        if (mask_framebuffer)
-            vkDestroyFramebuffer(dev, mask_framebuffer, nullptr);
         if (descriptor_pool)
             vkDestroyDescriptorPool(dev, descriptor_pool, nullptr);
         if (upload_pool)
@@ -447,8 +465,7 @@ struct Renderer::Impl
         check_vk(vkAllocateDescriptorSets(ctx.device, &info, sets.data()),
                  "allocate model texture descriptors");
         write_descriptor_set(sets[0], image->view, shared->dummy.view, shared->atlas_sampler);
-        write_descriptor_set(sets[1], image->view,
-                             mask_target.view ? mask_target.view : shared->dummy.view,
+        write_descriptor_set(sets[1], image->view, output ? output->mask.view : shared->dummy.view,
                              shared->atlas_sampler);
         textures.push_back({id, std::move(image), texel_transform, sets[0], sets[1]});
     }
@@ -844,58 +861,46 @@ void Renderer::resize_output(int width, int height)
     auto& p = *impl_;
     if (p.composition == ColorComposition::PremultipliedOver || width <= 0 || height <= 0)
         return;
-    if (width == p.output_width && height == p.output_height && p.color_target.handle)
+    if (p.output && p.output->matches(width, height))
         return;
     if (!p.blit_set)
         throw std::runtime_error("reserve resources before protected output resize");
     if (static_cast<std::uint32_t>(width) > p.shared->max_texture_size ||
         static_cast<std::uint32_t>(height) > p.shared->max_texture_size)
         throw std::runtime_error("output exceeds GPU texture dimensions");
-    auto color =
-        create_image(p.ctx.device, p.ctx.physical_device, width, height, VK_FORMAT_R8G8B8A8_UNORM,
-                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    auto mask = create_image(p.ctx.device, p.ctx.physical_device, floor_power_two(width),
-                             floor_power_two(height), p.shared->mask_format,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    const auto make_fb = [&p](const Image& image, VkRenderPass pass, VkFramebuffer* result)
+    auto output = p.shared->last_output.lock();
+    if (!output || !output->matches(width, height))
     {
-        VkFramebufferCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-        info.renderPass = pass;
-        info.attachmentCount = 1;
-        info.pAttachments = &image.view;
-        info.width = static_cast<std::uint32_t>(image.width);
-        info.height = static_cast<std::uint32_t>(image.height);
-        info.layers = 1;
-        check_vk(vkCreateFramebuffer(p.ctx.device, &info, nullptr, result),
-                 "create intermediate framebuffer");
-    };
-    VkFramebuffer new_color{VK_NULL_HANDLE}, new_mask{VK_NULL_HANDLE};
-    make_fb(color, p.shared->color_pass, &new_color);
-    try
-    {
-        make_fb(mask, p.shared->mask_pass, &new_mask);
+        output = std::make_shared<Impl::Attachments>();
+        constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        output->color = create_image(p.ctx.device, p.ctx.physical_device, width, height,
+                                     VK_FORMAT_R8G8B8A8_UNORM, usage);
+        output->mask = create_image(p.ctx.device, p.ctx.physical_device, floor_power_two(width),
+                                    floor_power_two(height), p.shared->mask_format, usage);
+        const auto make_fb = [&p](const Image& image, VkRenderPass pass)
+        {
+            VkFramebufferCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            info.renderPass = pass;
+            info.attachmentCount = 1;
+            info.pAttachments = &image.view;
+            info.width = static_cast<std::uint32_t>(image.width);
+            info.height = static_cast<std::uint32_t>(image.height);
+            info.layers = 1;
+            VkFramebuffer framebuffer{};
+            check_vk(vkCreateFramebuffer(p.ctx.device, &info, nullptr, &framebuffer),
+                     "create intermediate framebuffer");
+            return framebuffer;
+        };
+        output->color_framebuffer = make_fb(output->color, p.shared->color_pass);
+        output->mask_framebuffer = make_fb(output->mask, p.shared->mask_pass);
+        p.shared->last_output = output;
     }
-    catch (...)
-    {
-        vkDestroyFramebuffer(p.ctx.device, new_color, nullptr);
-        throw;
-    }
-    if (p.color_framebuffer)
-        vkDestroyFramebuffer(p.ctx.device, p.color_framebuffer, nullptr);
-    if (p.mask_framebuffer)
-        vkDestroyFramebuffer(p.ctx.device, p.mask_framebuffer, nullptr);
-    p.color_framebuffer = new_color;
-    p.mask_framebuffer = new_mask;
-    p.color_target = std::move(color);
-    p.mask_target = std::move(mask);
-    p.color_layout = p.mask_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    p.output_width = width;
-    p.output_height = height;
-    p.write_descriptor_set(p.blit_set, p.color_target.view, p.shared->dummy.view,
+    p.output = std::move(output);
+    p.write_descriptor_set(p.blit_set, p.output->color.view, p.shared->dummy.view,
                            p.shared->sampler);
     for (const auto& texture : p.textures)
-        p.write_descriptor_set(texture.masked, texture.image->view, p.mask_target.view,
+        p.write_descriptor_set(texture.masked, texture.image->view, p.output->mask.view,
                                p.shared->atlas_sampler);
 }
 
@@ -917,8 +922,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     const bool straight = p.composition == ColorComposition::ProtectedStraight;
     const bool grouped = p.composition == ColorComposition::PremultipliedGroup;
     const bool isolated = straight || (grouped && view.alpha < 1);
-    if ((straight || grouped) && (!p.color_target.handle || p.output_width != target.width ||
-                                  p.output_height != target.height))
+    auto* output = p.output.get();
+    if ((straight || grouped) && (!output || !output->matches(target.width, target.height)))
         throw std::runtime_error("group composition requires explicit output resize");
     const bool top_left = target.origin == TargetOrigin::TopLeft;
     const auto target_clip = [&](Clip rect)
@@ -1032,11 +1037,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     };
     if (isolated)
     {
-        record_image_barrier(cmd, p.color_target.handle, p.color_layout,
+        record_image_barrier(cmd, output->color.handle, output->color_layout,
                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        p.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        begin(p.shared->color_pass, p.color_framebuffer, target.width, target.height, full, true,
-              {});
+        output->color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        begin(p.shared->color_pass, output->color_framebuffer, target.width, target.height, full,
+              true, {});
     }
     else
         begin(p.shared->target_pass, target.framebuffer, target.width, target.height, full,
@@ -1114,15 +1119,15 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             const auto* slot = batch.find(command.mask);
             if (!slot)
             {
-                batch.build(commands.subspan(pos), target.width, target.height, p.mask_target.width,
-                            p.mask_target.height, clip_for);
+                batch.build(commands.subspan(pos), target.width, target.height, output->mask.width,
+                            output->mask.height, clip_for);
                 slot = &batch.slots().front();
                 vkCmdEndRenderPass(cmd);
-                record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
+                record_image_barrier(cmd, output->mask.handle, output->mask_layout,
                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                p.mask_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                begin(p.shared->mask_pass, p.mask_framebuffer, p.mask_target.width,
-                      p.mask_target.height, mask_area(batch, p.mask_target), true, {});
+                output->mask_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                begin(p.shared->mask_pass, output->mask_framebuffer, output->mask.width,
+                      output->mask.height, mask_area(batch, output->mask), true, {});
                 // Reuse the same bottom-up mask and guard texels on both outputs.
                 pc.projection[1] = -y_scale;
                 pc.use_mask = 0;
@@ -1145,12 +1150,12 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                     }
                 }
                 vkCmdEndRenderPass(cmd);
-                record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
+                record_image_barrier(cmd, output->mask.handle, output->mask_layout,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                p.mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                output->mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 pc.projection[1] = color_y;
                 begin(isolated ? p.shared->color_pass : p.shared->target_pass,
-                      isolated ? p.color_framebuffer : target.framebuffer, target.width,
+                      isolated ? output->color_framebuffer : target.framebuffer, target.width,
                       target.height, full, false, {});
             }
             set_scissor(isolated ? slot->content : target_clip(slot->content));
@@ -1193,9 +1198,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     vkCmdEndRenderPass(cmd);
     if (isolated)
     {
-        record_image_barrier(cmd, p.color_target.handle, p.color_layout,
+        record_image_barrier(cmd, output->color.handle, output->color_layout,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        p.color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        output->color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         // The scratch image was fully cleared. A composite over opaque black
         // can replace the old model area as well as paint the new one. Keep
         // disjoint UI damage on the regular clear path.

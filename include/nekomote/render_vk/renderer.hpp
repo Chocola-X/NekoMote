@@ -120,11 +120,10 @@ class Renderer
     ~Renderer();
     Renderer(Renderer&&) noexcept;
     Renderer& operator=(Renderer&&) noexcept;
-    // Peers share pipeline state and an immutable placeholder image on this
-    // device. Geometry, descriptors and intermediates remain
-    // independent. All peers use the same serial graphics thread and completion
-    // contract; the source may die first. The final peer must be
-    // destroyed before its context/device. No global or cross-context cache.
+    // Peers share pipelines and may reuse same-size scratch attachments.
+    // Geometry and descriptor sets stay local. Record peers serially and submit
+    // in recording order on the same graphics queue, with one submission in
+    // flight. The source may die first. Destroy all peers before the device.
     Renderer create_peer() const;
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
