@@ -195,7 +195,8 @@ class ModelStream final : public nlohmann::json_sax<Json>
         if (stack_.empty() || stack_.back().kind != Kind::Morph || bytes.has_subtype())
             throw std::runtime_error("unexpected binary asset record");
         const auto& key = stack_.back().key;
-        if (key != "weights" && key != "deltas" && key != "times")
+        if (key != "weights" && key != "deltas" && key != "times" && key != "positions" &&
+            key != "uv" && key != "indices")
             throw std::runtime_error("unexpected binary morph field: " + key);
         return scalar(Json::binary(std::move(bytes)));
     }

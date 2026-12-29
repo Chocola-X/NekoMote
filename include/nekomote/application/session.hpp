@@ -14,6 +14,15 @@
 
 namespace nekomote::application
 {
+// Diagnostic output in centered pixels. Empty indices identify an ellipse.
+// Names and topology borrow the immutable session program.
+struct ProjectedRegion
+{
+    std::string_view name;
+    model::TouchEllipse ellipse{};
+    std::vector<Vec2> vertices;
+    std::span<const std::uint32_t> indices;
+};
 enum class PointerScope
 {
     Unavailable,
@@ -120,14 +129,10 @@ class SessionInstance
     SessionStatus pointer_move(Vec2 position) noexcept;
     SessionStatus pointer_leave() noexcept;
     SessionStatus pointer_enter(Vec2 position) noexcept;
-    // Touch selects a seeded reaction from the first eligible region in authored
-    // bust/eye/face/head/pant priority. Empty means no region; Busy preserves state.
+    // First eligible region in asset order wins. Busy preserves state.
     SessionStatus touch(Vec2 position) noexcept;
-    // Diagnostic projection of eligible static authored regions into centered
-    // output pixels. Same placement/scale/mirror contract as touch(); not a
-    // deformed mesh hit test. Index order is TouchZone priority. No allocation.
-    std::array<std::optional<model::TouchEllipse>, model::kTouchZoneCount>
-    touch_regions() const noexcept;
+    // Borrowed until the next projection, touch or instance destruction.
+    std::span<const ProjectedRegion> touch_regions() const noexcept;
     SessionStatus react(ReactionId id) noexcept;
     // Latest RMS snapshot from actual PCM playback, in 0..1. No fake audio.
     SessionStatus set_audio_level(float rms) noexcept;

@@ -19,6 +19,24 @@ from asset_resources import audio_group_name, convert_audio, group_audio, sha256
 ZONES = ('bust', 'eye', 'face', 'head', 'pant')
 
 
+def bind_touch_layers(regions, labels):
+    """Attach the reference catalog's markers only to known E-mote layers."""
+    face = ('■輪郭',)
+    targets = dict(head=face, eye=face, face=face,
+                   bust=('■胸', '■胸#0', '■胴体', '■胴体#0'),
+                   pant=('■下半身', '■下半身#0', '■スカート'))
+    for region in regions:
+        available = [name for name in targets.get(region['name'], ()) if name in labels]
+        if available:
+            region['follow'] = available
+
+
+def layer_labels(layers):
+    for layer in layers:
+        yield layer.get('label')
+        yield from layer_labels(layer.get('children', []))
+
+
 def sha(path):
     return sha256(path)
 
@@ -52,7 +70,12 @@ def main():
     source_path = model_dir / (args.model + '.json')
     if not source_path.exists():
         source_path = model_dir / (args.model + '.pure.json')
-    metadata = json.loads(source_path.read_text())['metadata']
+    source = json.loads(source_path.read_text())
+    metadata = source['metadata']
+    labels = {label for part in source.get('object', {}).values()
+              for motion in part.get('motion', {}).values()
+              for label in layer_labels(motion.get('layer', []))}
+    del source
     markers = dict(metadata.get('charaProfile', {}).get('pixelMarker', {}))
     presentation_path = root / 'config/model-presentation.json'
     presentation = json.loads(presentation_path.read_text()).get(args.model, {})
@@ -176,7 +199,12 @@ process.stdout.write(vm.runInContext('JSON.stringify(getConfig())',context,{time
                                     recovery=action(item['recovery'], label+'/recovery'), beats=beats,
                                     audio_path=audio_path, duration_ticks=duration,
                                     recovery_ticks=math.ceil(item.get('recoveryDuration', 180) * .06))
-    payload = dict(schema='nekomote.session', version=1,
+    regions = [dict(name=k, **v) for k, v in regions.items() if v is not None]
+    bind_touch_layers(regions, labels)
+    names = {region['name'] for region in regions}
+    for reaction in reactions.values():
+        reaction['zones'] = [z for z in reaction['zones'] if z in names]
+    payload = dict(schema='nekomote.session', version=2,
                    session=dict(model=args.model, interaction=dict(eye=eye, regions=regions),
                                 idle_timeline='差分用_waiting_loop' if '差分用_waiting_loop' in timelines else '',
                                 talk_max=5, reactions=list(reactions.values())))

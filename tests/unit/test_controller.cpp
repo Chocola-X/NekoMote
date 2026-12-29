@@ -79,21 +79,15 @@ struct LayoutFixture
                                 {30, 0, {}, {}}}});
         imported.asset.timelines.push_back(idle);
         REQUIRE(nekomote::asset_io::write_bundle(imported, root, path / "model").empty());
-        const nlohmann::json document{{"schema", "nekomote.session"},
-                                      {"version", 1},
-                                      {"session",
-                                       {{"model", "synthetic"},
-                                        {"idle_timeline", "idle"},
-                                        {"talk_max", 5},
-                                        {"interaction",
-                                         {{"eye", 0},
-                                          {"regions",
-                                           {{"bust", nullptr},
-                                            {"eye", nullptr},
-                                            {"face", nullptr},
-                                            {"head", nullptr},
-                                            {"pant", nullptr}}}}},
-                                        {"reactions", nlohmann::json::array()}}}};
+        const nlohmann::json document{
+            {"schema", "nekomote.session"},
+            {"version", 2},
+            {"session",
+             {{"model", "synthetic"},
+              {"idle_timeline", "idle"},
+              {"talk_max", 5},
+              {"interaction", {{"eye", 0}, {"regions", nlohmann::json::array()}}},
+              {"reactions", nlohmann::json::array()}}}};
         std::ofstream(path / "session.nks.json") << document;
         entry = {"synthetic", path / "model/model.nkm", path / "session.nks.json", path};
     }
@@ -267,8 +261,8 @@ TEST_CASE("Controller distinguishes clicks from drag gestures",
     c.install_initial(std::move(candidate));
     auto* session = c.current_instance();
     const auto regions = session->touch_regions();
-    REQUIRE(regions.front().has_value());
-    const auto point = regions.front()->center;
+    REQUIRE_FALSE(regions.empty());
+    const auto point = regions.front().ellipse.center;
     using namespace std::chrono_literals;
     const WallpaperController::PointerTime start{1s};
     SECTION("short release selects a reaction")
@@ -1259,7 +1253,7 @@ TEST_CASE("Controller resolves shared FLAC links once within the character direc
                                 {"difference_slots", {"", "", "", "", "", ""}},
                                 {"variables", nlohmann::json::array()}};
     document["session"]["reactions"] = {{{"label", "voice"},
-                                         {"zones", {"bust"}},
+                                         {"zones", nlohmann::json::array()},
                                          {"action", action},
                                          {"recovery", action},
                                          {"audio_path", "audio/voice.flac"},

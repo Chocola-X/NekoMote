@@ -52,7 +52,7 @@ def switch(label, choice):
 
 doc = a.session(model.name.removesuffix('.model3.json'), rig.eye)
 session = doc['session']
-session['interaction']['regions']['face'] = dict(center=[0, rig.eye or 0], radius=[100, 100])
+session['interaction']['regions'].append(dict(name='face', center=[0, rig.eye or 0], radius=[100, 100]))
 session['reactions'].append(dict(label='wave', zones=['face'], action=switch('wave', 1),
                                  recovery=switch('', 0), beats=[], audio_path='',
                                  duration_ticks=2 * length, recovery_ticks=12))
@@ -68,14 +68,21 @@ PY
     --mute --fit --no-save --show-touch-regions
 ```
 
-脸部区域显示为绿色。短按并松开，检查动作只播一次、结束后回到待机、再次点击可重新触发。按住 300 ms 会进入拖拽。若点击无效，先用以下命令绕过命中检测，检查反应本身。
+示例只有一个区域，脸部显示为红色。短按并松开，检查动作只播一次、结束后回到待机、再次点击可重新触发。按住 300 ms 会进入拖拽。若点击无效，先用以下命令绕过命中检测，检查反应本身。
 
 ```bash
 "$player" --model "$bundle/model.nkm" --session "$bundle/session.nks.json" \
     --mute --fit --no-save --reaction wave --steps 20 --capture "$work/reaction.png"
 ```
 
-- **校正区域**。`center` 和 `radius` 使用模型坐标。示例只用眼线估计 Y，X 和半径是占位值。根据叠加图修改生成的会话，再把量好的值写回组装脚本。可用区域为 `head`、`eye`、`face`、`bust`、`pant`。有 `HitAreas` 时可用对应网格在默认姿态下的包围盒估计椭圆，每套服装都要复核。
+- **校正区域**。`center` 和 `radius` 使用模型坐标。示例只用眼线估计 Y，X 和半径是占位值。根据叠加图修改生成的会话，再把量好的值写回组装脚本。区域名可自定义。若有 `HitAreas`，优先保留原始网格和顺序，按下文核对每套服装。
 - **增加动作**。在 `finish` 之前为每段反应调用 `actions.append`。用各自返回的 `start`、`length` 创建唯一的时间线和反应。`start` 是组内起点，`length` 是这段动作的采样间隔数，持续时间为 `2 * length` 个 tick。多个动作共享这组基底，不能把其他组已经编码的权重直接拼进来。
 - **增加语音**。把 FLAC 放入型号目录的 `audio/`，用相对路径填写 `audio_path`，去掉 `--mute` 验收。若语音更长，同时延长 `duration_ticks` 和主时间线的 `last_time`，让反应覆盖整段语音。示例只要任一动作已录口型，就对整个模型禁用额外的 `face_talk`。需要按音量驱动时应选用未录口型的动作，并先确认模型探测到了嘴部响应。
 - **发布**。本例直接写入 `bundle`，失败时可能留有部分文件。验收通过后将整个目录复制为 `assets/characters/hero/interactive/`，与其他型号并列。背景和语音目录见[资产格式](asset-format.md)，反应槽位和验收方法见[接入待机和触摸](model-authoring.md#7-接入待机和触摸)。
+
+## 还原源模型的触摸区域
+
+1. 逐项读取 `HitAreas`。以 `Id` 区分网格，以 `Name` 匹配外部事件。同名事件可能对应左右手两块网格，不能用单值字典按事件名去重。保留源文件的区域顺序作为重叠优先级，缺少网格或动作时单独报告。
+2. 在 `core.names` 中按 `Id` 找到下标 `i`。三角形索引取 `core.faces[i].flatten().tolist()`，坐标取 `core.xy[i] * core.scale`。命中网格可能完全透明，不要只扫描裁出的图块。
+3. 需要跟随待机时，在 `idle.append` 消费采样块期间提取 `xy[:, core.offsets[i]:core.offsets[i+1]]`。这些坐标已经转换到模型单位。用待机第一个姿态作 `vertices`，其余按 `phase` 的样本序号写[变形键](asset-format.md#交互会话-v2)。分块时累加前面所有样本数。检查简化后的顶点误差和循环边界。
+4. 对每条反应，将对应事件的所有网格 ID 写入 `zones`。逐块测试，检查左右手、重叠边缘、缩放和镜像。反应播放和恢复期间不再接受触摸。若源应用另有优先级或命中算法，需要单独对照。

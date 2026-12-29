@@ -115,10 +115,9 @@ def write_fixture(root, importer, timeout):
     (root / "import.log").write_text(result.stdout + result.stderr, encoding="utf-8")
     if result.returncode:
         raise RuntimeError("synthetic model import failed; see import.log")
-    session = dict(schema="nekomote.session", version=1, session=dict(
+    session = dict(schema="nekomote.session", version=2, session=dict(
         model="synthetic-layer-shell", idle_timeline="idle", talk_max=5,
-        interaction=dict(eye=None, regions={name: None for name in (
-            "bust", "eye", "face", "head", "pant")}), reactions=[]))
+        interaction=dict(eye=None, regions=[]), reactions=[]))
     session_path = root / "session.nks.json"
     session_path.write_text(json.dumps(session), encoding="utf-8")
     catalog_model = root / "assets/characters/synthetic/default"

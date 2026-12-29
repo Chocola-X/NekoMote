@@ -141,17 +141,22 @@ int run(int argc, char** argv)
                 {"samples", samples},
                 {"audio_commands", commands},
                 {"frame", diagnostics::frame_json(session.frame(), scene.textures())}};
-    constexpr std::array<const char*, nekomote::model::kTouchZoneCount> zones{"bust", "eye", "face",
-                                                                              "head", "pant"};
-    const auto regions = session.touch_regions();
-    for (std::size_t i = 0; i < regions.size(); ++i)
+    for (const auto& region : session.touch_regions())
     {
-        if (!regions[i])
-            output["touch_regions"][zones[i]] = nullptr;
+        auto& output_region = output["touch_regions"][std::string(region.name)];
+        if (region.indices.empty())
+        {
+            const auto& e = region.ellipse;
+            output_region = {{"center", {e.center.x, e.center.y}},
+                             {"radius", {e.radius.x, e.radius.y}}};
+        }
         else
-            output["touch_regions"][zones[i]] = {
-                {"center", {regions[i]->center.x, regions[i]->center.y}},
-                {"radius", {regions[i]->radius.x, regions[i]->radius.y}}};
+        {
+            for (auto v : region.vertices)
+                output_region["vertices"].push_back({v.x, v.y});
+            for (auto i : region.indices)
+                output_region["indices"].push_back(i);
+        }
     }
     std::ofstream file(argv[4]);
     if (!file)

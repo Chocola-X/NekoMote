@@ -69,6 +69,95 @@ struct Beat
     std::uint32_t tick;
     Action action;
 };
+// A rigid sprite can become a subdivided grid during motion. Average the
+// full grid, including transparent cells, so culling and atlas UVs do not
+// change the tracked point. Only sampled at bind time and on hit tests.
+Vec2 grid_center(std::span<const RenderVertex> vertices) noexcept
+{
+    double x = 0, y = 0;
+    for (const auto& v : vertices)
+    {
+        x += static_cast<double>(v.x);
+        y += static_cast<double>(v.y);
+    }
+    const auto count = static_cast<double>(vertices.size());
+    return {static_cast<float>(x / count), static_cast<float>(y / count)};
+}
+
+struct Attachment
+{
+    NodeId node;
+    Vec2 rest{};
+};
+
+Attachment bind_attachment(const model::TouchEllipse& ellipse, float author_scale,
+                           std::span<const runtime::GeometryPrimitive> sprites)
+{
+    for (const auto& label : ellipse.follow)
+    {
+        Attachment result;
+        float best = std::numeric_limits<float>::infinity();
+        for (const auto& sprite : sprites)
+        {
+            if (sprite.grid_vertices.empty() ||
+                sprite.label.substr(sprite.label.rfind('/') + 1) != label)
+                continue;
+            const auto center = grid_center(sprite.grid_vertices);
+            const float x = center.x - ellipse.center.x * author_scale;
+            const float y = center.y - ellipse.center.y * author_scale;
+            const float distance = x * x + y * y;
+            if (distance < best)
+            {
+                best = distance;
+                result = {sprite.node, center};
+            }
+        }
+        if (result.node.valid())
+            return result;
+    }
+    return {};
+}
+
+struct Region
+{
+    model::TouchRegion definition;
+    ParamId variable;
+    Attachment attachment;
+    std::vector<ReactionId> choices;
+};
+bool contains(const ProjectedRegion& region, Vec2 p) noexcept
+{
+    if (region.indices.empty())
+    {
+        const auto center = region.ellipse.center;
+        const auto radius = region.ellipse.radius;
+        const double x = (static_cast<double>(p.x) - static_cast<double>(center.x)) /
+                         static_cast<double>(radius.x);
+        const double y = (static_cast<double>(p.y) - static_cast<double>(center.y)) /
+                         static_cast<double>(radius.y);
+        return x * x + y * y <= 1;
+    }
+    const auto cross = [](Vec2 a, Vec2 b, Vec2 c)
+    {
+        return (static_cast<double>(b.x) - static_cast<double>(a.x)) *
+                   (static_cast<double>(c.y) - static_cast<double>(a.y)) -
+               (static_cast<double>(b.y) - static_cast<double>(a.y)) *
+                   (static_cast<double>(c.x) - static_cast<double>(a.x));
+    };
+    const auto& v = region.vertices;
+    const auto indices = region.indices;
+    for (std::size_t i = 0; i < indices.size(); i += 3)
+    {
+        const auto a = v[indices[i]], b = v[indices[i + 1]], c = v[indices[i + 2]];
+        const auto area = cross(a, b, c);
+        if (area == 0)
+            continue;
+        const auto x = cross(a, b, p), y = cross(b, c, p), z = cross(c, a, p);
+        if (area > 0 ? (x >= 0 && y >= 0 && z >= 0) : (x <= 0 && y <= 0 && z <= 0))
+            return true;
+    }
+    return false;
+}
 struct Reaction
 {
     std::string label;
@@ -94,14 +183,15 @@ bool finite(Vec2 value) noexcept
 struct SessionProgram::Impl
 {
     std::unique_ptr<const runtime::PlaybackProgram> playback;
-    model::InteractionProfile interaction;
+    std::optional<float> eye;
     float author_scale{1}, talk_max{5};
     TimelineId idle;
     std::array<ParamId, kGazeVariables.size()> gaze_parameters;
     VariableSourceId gaze, lip;
     ParamId talk;
     std::vector<Reaction> reactions{1};
-    std::array<std::vector<ReactionId>, model::kTouchZoneCount> zones;
+    std::vector<Region> regions;
+    bool follows_geometry{false};
     std::vector<std::string> audio;
     bool mirror{false};
 };
@@ -135,12 +225,7 @@ bool SessionProgram::gaze_available() const noexcept
 }
 bool SessionProgram::touch_available() const noexcept
 {
-    for (std::size_t i = 0; i < impl_->zones.size(); ++i)
-    {
-        if (impl_->interaction.regions[i] && !impl_->zones[i].empty())
-            return true;
-    }
-    return false;
+    return !impl_->regions.empty();
 }
 bool SessionProgram::mirror() const noexcept
 {
@@ -153,7 +238,7 @@ SessionCompileResult compile_session(const model::ModelAsset& model,
     try
     {
         auto data = std::make_unique<SessionProgram::Impl>();
-        data->interaction = asset.interaction;
+        data->eye = asset.interaction.eye;
         data->author_scale = model.author_scale.has_value() ? model.author_scale.data : 1;
         data->talk_max = asset.talk_max;
         data->mirror = model.mirror;
@@ -161,13 +246,69 @@ SessionCompileResult compile_session(const model::ModelAsset& model,
                 "invalid talk limit");
         require(!asset.interaction.eye || std::isfinite(*asset.interaction.eye),
                 "nonfinite eye marker");
-        for (const auto& ellipse : asset.interaction.regions)
-            require(!ellipse || (finite(ellipse->center) && finite(ellipse->radius) &&
-                                 ellipse->radius.x > 0 && ellipse->radius.y > 0),
-                    "invalid touch region");
         auto geometry = runtime::compile_geometry_scene(model);
         require(static_cast<bool>(geometry.scene),
                 geometry.errors.empty() ? "geometry compilation failed" : geometry.errors.front());
+        std::optional<runtime::GeometryInstance> rest;
+        for (const auto& region : asset.interaction.regions)
+        {
+            require(!region.name.empty() &&
+                        std::none_of(data->regions.begin(), data->regions.end(),
+                                     [&](const auto& r)
+                                     { return r.definition.name == region.name; }),
+                    "invalid/duplicate region name");
+            ParamId parameter;
+            Attachment attachment;
+            if (const auto* ellipse = std::get_if<model::TouchEllipse>(&region.shape))
+            {
+                require(finite(ellipse->center) && finite(ellipse->radius) &&
+                            ellipse->radius.x > 0 && ellipse->radius.y > 0,
+                        "invalid touch ellipse");
+                if (!ellipse->follow.empty())
+                {
+                    if (!rest)
+                    {
+                        rest.emplace(*geometry.scene);
+                        require(rest->evaluate() && rest->build_frame(),
+                                "cannot bind touch regions at rest");
+                    }
+                    attachment = bind_attachment(*ellipse, data->author_scale, rest->primitives());
+                    require(attachment.node.valid(),
+                            region.name + ": no matching neutral touch layer");
+                    data->follows_geometry = true;
+                }
+            }
+            else
+            {
+                const auto& mesh = std::get<model::TouchMesh>(region.shape);
+                const auto valid = [&](const auto& points)
+                {
+                    return points.size() == mesh.vertices.size() &&
+                           std::all_of(points.begin(), points.end(),
+                                       [](Vec2 v) { return finite(v); });
+                };
+                require(mesh.vertices.size() >= 3 && valid(mesh.vertices) &&
+                            !mesh.indices.empty() && mesh.indices.size() % 3 == 0 &&
+                            std::all_of(mesh.indices.begin(), mesh.indices.end(),
+                                        [&](auto i) { return i < mesh.vertices.size(); }) &&
+                            mesh.variable.empty() == mesh.keys.empty(),
+                        region.name + ": invalid touch mesh");
+                if (!mesh.keys.empty())
+                {
+                    parameter = geometry.scene->find_variable(mesh.variable);
+                    require(parameter.valid(), region.name + ": unknown variable " + mesh.variable);
+                    float previous = 0;
+                    for (const auto& key : mesh.keys)
+                    {
+                        require(std::isfinite(key.time) && key.time > previous &&
+                                    valid(key.vertices),
+                                region.name + ": invalid touch key");
+                        previous = key.time;
+                    }
+                }
+            }
+            data->regions.push_back({region, parameter, attachment, {}});
+        }
         std::vector<runtime::VariableSourceDefinition> sources;
         bool gaze = asset.interaction.eye.has_value();
         for (const auto name : kGazeVariables)
@@ -228,8 +369,7 @@ SessionCompileResult compile_session(const model::ModelAsset& model,
             require(source.duration_ticks > 0 && source.duration_ticks <= 3600000 &&
                         source.recovery_ticks <= 3600000,
                     source.label + ": invalid duration");
-            require(!source.zones.empty() && source.zones.size() <= model::kTouchZoneCount &&
-                        source.beats.size() <= 256,
+            require(source.zones.size() <= data->regions.size() && source.beats.size() <= 256,
                     source.label + ": invalid zones/beats");
             Reaction reaction{source.label, action(source.action), action(source.recovery), {},
                               {},           source.duration_ticks, source.recovery_ticks};
@@ -256,15 +396,19 @@ SessionCompileResult compile_session(const model::ModelAsset& model,
             }
             const ReactionId id{static_cast<std::uint32_t>(data->reactions.size())};
             data->reactions.push_back(std::move(reaction));
-            std::array<bool, model::kTouchZoneCount> seen{};
+            std::vector<bool> seen(data->regions.size());
             for (const auto zone : source.zones)
             {
                 const auto i = static_cast<std::size_t>(zone);
                 require(i < seen.size() && !seen[i], source.label + ": invalid/duplicate zone");
                 seen[i] = true;
-                data->zones[i].push_back(id);
+                data->regions[i].choices.push_back(id);
             }
         }
+        auto& regions = data->regions;
+        regions.erase(std::remove_if(regions.begin(), regions.end(),
+                                     [](const Region& region) { return region.choices.empty(); }),
+                      regions.end());
         result.program = std::unique_ptr<const SessionProgram>(new SessionProgram(std::move(data)));
     }
     catch (const std::exception& error)
@@ -278,6 +422,7 @@ struct SessionInstance::Impl
     const SessionProgram::Impl& program;
     runtime::PlaybackInstance player;
     SessionConfig config;
+    std::vector<ProjectedRegion> projected;
     Vec2 origin{}, pointer{}, return_from{};
     float scale{1}, audio_level{0}, lip_value{0};
     bool started{false}, faulted{false}, pointer_inside{false}, pending_gaze{false},
@@ -313,6 +458,17 @@ struct SessionInstance::Impl
              config.pointer != PointerScope::LocalSurface) ||
             (config.audio != AudioMode::Disabled && config.audio != AudioMode::Device))
             throw std::invalid_argument("invalid session capabilities");
+        projected.resize(data.regions.size());
+        for (std::size_t i = 0; i < projected.size(); ++i)
+        {
+            const auto& region = data.regions[i].definition;
+            projected[i].name = region.name;
+            if (const auto* mesh = std::get_if<model::TouchMesh>(&region.shape))
+            {
+                projected[i].indices = mesh->indices;
+                projected[i].vertices.resize(mesh->vertices.size());
+            }
+        }
     }
     SessionStatus fail(SessionStatus status) noexcept
     {
@@ -366,9 +522,9 @@ struct SessionInstance::Impl
         const double total_scale = static_cast<float>(static_cast<double>(scale) *
                                                       static_cast<double>(program.author_scale));
         const double x = static_cast<double>(point.x) - static_cast<double>(origin.x);
-        const double y = static_cast<double>(point.y) -
-                         (static_cast<double>(*program.interaction.eye) * total_scale +
-                          static_cast<double>(origin.y));
+        const double y =
+            static_cast<double>(point.y) -
+            (static_cast<double>(*program.eye) * total_scale + static_cast<double>(origin.y));
         const auto request = [&](std::size_t i, double target, float frames)
         {
             return player.queue_difference_transition(program.gaze, program.gaze_parameters[i],
@@ -579,25 +735,16 @@ SessionStatus SessionInstance::touch(Vec2 position) noexcept
         return {SessionError::InputUnavailable, {}};
     if (data.phase != ReactionPhase::Idle)
         return {SessionError::Busy, {}};
-    const double total_scale = static_cast<float>(static_cast<double>(data.scale) *
-                                                  static_cast<double>(data.program.author_scale));
-    double x = (static_cast<double>(position.x) - static_cast<double>(data.origin.x)) / total_scale;
-    if (data.program.mirror)
-        x = -x;
-    const double y =
-        (static_cast<double>(position.y) - static_cast<double>(data.origin.y)) / total_scale;
-    for (std::size_t i = 0; i < data.program.zones.size(); ++i)
+    // Headless callers may advance without preparing a display frame.
+    if (data.program.follows_geometry)
+        if (auto status = prepare_frame(); !status)
+            return status;
+    const auto regions = touch_regions();
+    for (std::size_t i = 0; i < regions.size(); ++i)
     {
-        const auto& region = data.program.interaction.regions[i];
-        const auto& choices = data.program.zones[i];
-        if (!region || choices.empty())
+        if (!contains(regions[i], position))
             continue;
-        const double dx =
-            (x - static_cast<double>(region->center.x)) / static_cast<double>(region->radius.x);
-        const double dy =
-            (y - static_cast<double>(region->center.y)) / static_cast<double>(region->radius.y);
-        if (dx * dx + dy * dy > 1)
-            continue;
+        const auto& choices = data.program.regions[i].choices;
         // Separate deterministic state from Eye's random sequence.
         std::uint32_t next = data.random + 0x9e3779b9u;
         next ^= next >> 16;
@@ -608,30 +755,69 @@ SessionStatus SessionInstance::touch(Vec2 position) noexcept
     }
     return {};
 }
-std::array<std::optional<model::TouchEllipse>, model::kTouchZoneCount>
-SessionInstance::touch_regions() const noexcept
+std::span<const ProjectedRegion> SessionInstance::touch_regions() const noexcept
 {
-    const auto& data = *impl_;
-    auto regions = data.program.interaction.regions;
-    const double scale = static_cast<float>(static_cast<double>(data.scale) *
-                                            static_cast<double>(data.program.author_scale));
-    const double direction = data.program.mirror ? -1 : 1;
-    for (std::size_t i = 0; i < regions.size(); ++i)
+    auto& data = *impl_;
+    const auto values = data.player.values();
+    const double scale =
+        static_cast<double>(data.scale) * static_cast<double>(data.program.author_scale);
+    const double horizontal = data.program.mirror ? -scale : scale;
+    const auto project = [&](Vec2 p) -> Vec2
     {
-        if (data.program.zones[i].empty())
-            regions[i].reset();
-        if (!regions[i])
+        return {static_cast<float>(static_cast<double>(data.origin.x) +
+                                   horizontal * static_cast<double>(p.x)),
+                static_cast<float>(static_cast<double>(data.origin.y) +
+                                   scale * static_cast<double>(p.y))};
+    };
+    for (std::size_t i = 0; i < data.projected.size(); ++i)
+    {
+        const auto& bound = data.program.regions[i];
+        auto& out = data.projected[i];
+        if (const auto* ellipse = std::get_if<model::TouchEllipse>(&bound.definition.shape))
+        {
+            out.ellipse = {project(ellipse->center),
+                           {static_cast<float>(static_cast<double>(ellipse->radius.x) * scale),
+                            static_cast<float>(static_cast<double>(ellipse->radius.y) * scale)}};
+            const auto& anchor = bound.attachment;
+            if (anchor.node.valid())
+            {
+                for (const auto& sprite : data.player.frame_primitives())
+                {
+                    if (sprite.node != anchor.node || sprite.grid_vertices.empty())
+                        continue;
+                    const auto vertex = grid_center(sprite.grid_vertices);
+                    // Grid vertices already include placement and uniform scale.
+                    // Apply the presentation mirror once, including the offset.
+                    const float dx =
+                        vertex.x + data.scale * (ellipse->center.x * data.program.author_scale -
+                                                 anchor.rest.x);
+                    out.ellipse.center = {
+                        data.program.mirror ? -dx : dx,
+                        vertex.y + data.scale * (ellipse->center.y * data.program.author_scale -
+                                                 anchor.rest.y)};
+                    break;
+                }
+            }
             continue;
-        auto& region = *regions[i];
-        region.center = {
-            static_cast<float>(static_cast<double>(data.origin.x) +
-                               direction * scale * static_cast<double>(region.center.x)),
-            static_cast<float>(static_cast<double>(data.origin.y) +
-                               scale * static_cast<double>(region.center.y))};
-        region.radius = {static_cast<float>(scale * static_cast<double>(region.radius.x)),
-                         static_cast<float>(scale * static_cast<double>(region.radius.y))};
+        }
+        const auto& mesh = std::get<model::TouchMesh>(bound.definition.shape);
+        const float time =
+            bound.variable.valid() && !values.empty() ? values[bound.variable.value - 1].value : 0;
+        const auto next = std::upper_bound(mesh.keys.begin(), mesh.keys.end(), time,
+                                           [](float t, const auto& key) { return t < key.time; });
+        const auto* prev = next == mesh.keys.begin() ? nullptr : &*std::prev(next);
+        const auto& from = prev ? prev->vertices : mesh.vertices;
+        const auto& to = next == mesh.keys.end() ? from : next->vertices;
+        const float start = prev ? prev->time : 0;
+        const float t =
+            next == mesh.keys.end() ? 0 : (std::max(time, 0.f) - start) / (next->time - start);
+        for (std::size_t j = 0; j < from.size(); ++j)
+        {
+            out.vertices[j] =
+                project({std::lerp(from[j].x, to[j].x, t), std::lerp(from[j].y, to[j].y, t)});
+        }
     }
-    return regions;
+    return data.projected;
 }
 SessionStatus SessionInstance::react(ReactionId id) noexcept
 {

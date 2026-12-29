@@ -272,13 +272,11 @@ inline void to_json(Json& j, const Layer& v)
     if (v.morph)
     {
         const auto& m = *v.morph;
-        j["morph"] = Json{{"positions", m.positions},
-                          {"uv", m.uv},
-                          {"indices", m.indices},
-                          {"rank", m.rank},
-                          {"deltas", morph_bytes(m.deltas)},
-                          {"times", morph_bytes(m.times)},
-                          {"weights", morph_bytes(m.weights)}};
+        j["morph"] =
+            Json{{"positions", morph_bytes(m.positions)}, {"uv", morph_bytes(m.uv)},
+                 {"indices", morph_bytes(m.indices)},     {"rank", m.rank},
+                 {"deltas", morph_bytes(m.deltas)},       {"times", morph_bytes(m.times)},
+                 {"weight_bits", m.weight_bits},          {"weights", morph_bytes(m.weights)}};
     }
 }
 inline void from_json(const Json& j, Layer& v)
@@ -312,13 +310,17 @@ inline void from_json(const Json& j, Layer& v)
     if (j.contains("morph"))
     {
         const auto& record = j.at("morph");
+        if (!record.contains("weight_bits"))
+            throw std::runtime_error(
+                "missing morph weight_bits; run tools/pack_dynamic_assets.py on an asset copy");
         auto m = std::make_shared<MorphMesh>();
         m->rank = checked_value<decltype(m->rank)>(record.at("rank"));
-        m->positions = checked_value<decltype(m->positions)>(record.at("positions"));
-        m->uv = checked_value<decltype(m->uv)>(record.at("uv"));
-        m->indices = checked_value<decltype(m->indices)>(record.at("indices"));
+        read_morph_bytes(record, "positions", m->positions);
+        read_morph_bytes(record, "uv", m->uv);
+        read_morph_bytes(record, "indices", m->indices);
         read_morph_bytes(record, "deltas", m->deltas);
         read_morph_bytes(record, "times", m->times);
+        m->weight_bits = checked_value<decltype(m->weight_bits)>(record.at("weight_bits"));
         read_morph_bytes(record, "weights", m->weights);
         v.morph = std::move(m);
     }

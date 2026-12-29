@@ -6,32 +6,44 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace nekomote::model
 {
-inline constexpr std::uint32_t kSessionAssetVersion = 1;
-enum class TouchZone : std::uint8_t
-{
-    Bust,
-    Eye,
-    Face,
-    Head,
-    Pant,
-    Count
-};
-inline constexpr std::size_t kTouchZoneCount = static_cast<std::size_t>(TouchZone::Count);
+inline constexpr std::uint32_t kSessionAssetVersion = 2;
 // Profile and regions are in authored model units, Y down. Output conversion
 // includes both the asset's author scale and the instance's scale/placement.
 struct TouchEllipse
 {
     Vec2 center;
     Vec2 radius;
+    // Neutral-pose sprite labels, in preference order. Empty is a fixed ellipse.
+    std::vector<std::string> follow{};
+};
+// Triangulated polygon in model units. Optional keys interpolate vertices
+// from the base pose at parameter zero, with fixed topology.
+struct TouchKey
+{
+    float time;
+    std::vector<Vec2> vertices;
+};
+struct TouchMesh
+{
+    std::vector<Vec2> vertices;
+    std::vector<std::uint32_t> indices;
+    std::string variable;
+    std::vector<TouchKey> keys;
+};
+struct TouchRegion
+{
+    std::string name;
+    std::variant<TouchEllipse, TouchMesh> shape;
 };
 struct InteractionProfile
 {
     std::optional<float> eye;
-    std::array<std::optional<TouchEllipse>, kTouchZoneCount> regions;
+    std::vector<TouchRegion> regions;
 };
 struct SessionVariable
 {
@@ -54,7 +66,7 @@ struct ReactionBeat
 struct ReactionAsset
 {
     std::string label;
-    std::vector<TouchZone> zones;
+    std::vector<std::size_t> zones;
     SessionAction action;
     SessionAction recovery;
     std::vector<ReactionBeat> beats;

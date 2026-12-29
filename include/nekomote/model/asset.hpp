@@ -106,7 +106,9 @@ struct MorphMesh
 {
     std::vector<float> positions, uv, deltas;
     std::vector<std::uint32_t> indices, times;
-    std::vector<std::int16_t> weights;
+    // Each row starts at a byte boundary. Columns use 1..16 signed bits
+    // (low bit first). Two trailing zero bytes permit a 24-bit read at the end.
+    std::vector<std::uint8_t> weight_bits, weights;
     std::uint32_t rank{0};
 };
 

@@ -117,6 +117,11 @@ def unpack(payload):
 
 
 def read_model(path):
+    return unpack(read_payload(path))
+
+
+def read_payload(path):
+    """Read the bounded MessagePack payload for an offline decoder."""
     path = pathlib.Path(path)
     if path.stat().st_size > DECODED_LIMIT + 1024 * 1024:
         raise ValueError('encoded model size exceeds limit')
@@ -142,7 +147,7 @@ def read_model(path):
                 raise ValueError('trailing model compressed data')
         if not decoder.eof or produced != expected:
             raise ValueError('truncated model or decoded length mismatch')
-    return unpack(b''.join(chunks))
+    return b''.join(chunks)
 
 
 def write_model(path, document):

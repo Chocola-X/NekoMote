@@ -97,24 +97,42 @@ def convert(args, output, scratch):
                   parameters=len(core.parameters), drawables=core.count, motions={})
     warnings = {key + ': not baked' for key in ('Pose', 'Expressions') if refs.get(key)}
     report['banks'] = {}
-    groups = motion_groups(motions, idle, author.recorded_lips)
-    for index, (group, lips) in enumerate(groups):
-        bank = author.MotionBank(core, tiles, warnings)
-        filename = 'model.nkm' if index == 0 else f'bank{index:03d}.nkm'
-        clips = []
-        for label, path in group:
-            number = len(report['motions'])
-            print(f'[{number+1}/{len(motions)}] {label}', flush=True)
-            start, length = bank.append(cubism.blocks(core, args.model, path, scratch, warnings))
-            clip = 'play' if label == idle else f'take{number:03d}'
+
+    def publish(bank, clips, lips):
+        filename = 'model.nkm' if not report['banks'] else f"bank{len(report['banks']):03d}.nkm"
+        timelines = []
+        for label, start, length in clips:
+            clip = 'play' if label == idle else f"take{len(report['motions']):03d}"
             session = 'session.nks.json' if label == idle else clip + '.nks.json'
-            clips.append(author.timeline(clip, 'phase', length, start))
+            timelines.append(author.timeline(clip, 'phase', length, start))
             write(output / session, author.session(name, rig.eye, clip))
             report['motions'][label] = dict(file=filename, session=session, timeline=clip,
                                             ticks=length*2)
         report['banks'][filename] = author.save(output / filename, core.canvas, sheets,
                                                 bank.finish(), rig=rig, recorded_lips=lips,
-                                                timelines=clips)
+                                                timelines=timelines)
+
+    def samples(path):
+        return cubism.blocks(core, args.model, path, scratch, warnings)
+
+    for group, lips in motion_groups(motions, idle, author.recorded_lips):
+        bank = author.MotionBank(core, tiles, warnings)
+        clips = []
+        for label, path in group:
+            number = len(report['motions']) + len(clips) + 1
+            print(f'[{number}/{len(motions)}] {label}', flush=True)
+            try:
+                start, length = bank.append(samples(path))
+            except geometry.RankLimit:
+                if not clips:
+                    raise
+                # Only resample this take. Its physics must start from rest.
+                publish(bank, clips, lips)
+                bank = author.MotionBank(core, tiles, warnings)
+                clips = []
+                start, length = bank.append(samples(path))
+            clips.append((label, start, length))
+        publish(bank, clips, lips)
         del bank
     report['approximations'] = sorted(warnings)
     write(output / 'motions.json', report)

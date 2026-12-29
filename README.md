@@ -240,7 +240,7 @@ gnome-extensions prefs nekomote@nekopara.uk
 
 从角色设计稿制作新模型，请先读[从正视图制作动态立绘](docs/model-authoring.md)，了解拆层、绑定、交互和验收流程。
 
-NekoMote 运行时只接受当前 **schema 6** 压缩二进制模型（`model.nkm`）与 **version 1** 交互会话（`session.nks.json`）。
+NekoMote 运行时只接受当前 **schema 6** 压缩二进制模型（`model.nkm`）与 **version 2** 交互会话（`session.nks.json`）。已有 v1 资产请先在副本上执行[一次性会话迁移](docs/asset-format.md#交互会话-v2)，模型与语音无需重建。
 
 > [!NOTE]
 > **开放资产库与自定义构建说明**：

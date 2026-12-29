@@ -853,7 +853,8 @@ TEST_CASE("Triangle assets validate topology and binary shape tracks", "[asset]"
     mesh->indices = {0, 1, 2};
     mesh->deltas = {1, 0, 1, 0, 1, 0};
     mesh->times = {0, 2};
-    mesh->weights = {-1, 2};
+    mesh->weight_bits = {16};
+    mesh->weights = {255, 255, 2, 0, 0, 0};
     layer.morph = mesh;
     const auto bundle = workspace.path / "bundle";
     REQUIRE(nekomote::asset_io::write_bundle(imported, root, bundle).empty());
@@ -871,12 +872,24 @@ TEST_CASE("Triangle assets validate topology and binary shape tracks", "[asset]"
     REQUIRE(record["weights"].get_binary()[2] == 2);
     SECTION("bad index")
     {
-        record["indices"][2] = 3;
+        record["indices"].get_binary()[8] = 3;
     }
     SECTION("non-finite delta")
     {
         record["deltas"].get_binary()[3] = 0x7f;
         record["deltas"].get_binary()[2] = 0xc0;
+    }
+    SECTION("invalid column width")
+    {
+        record["weight_bits"][0] = 17;
+    }
+    SECTION("missing width")
+    {
+        record.erase("weight_bits");
+    }
+    SECTION("nonzero weight padding")
+    {
+        record["weights"].get_binary().back() = 1;
     }
     SECTION("partial weight")
     {

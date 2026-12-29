@@ -33,11 +33,9 @@ Json session_document()
         {"difference_slots", {"", "", "", "idle", "", ""}},
         {"variables",
          {{{"label", "head_LR"}, {"target", 10}, {"author_frames", 7.2}, {"easing", -1}}}}};
-    const Json regions{{"bust", {{"center", {0, 10}}, {"radius", {40, 20}}}},
-                       {"eye", nullptr},
-                       {"face", nullptr},
-                       {"head", nullptr},
-                       {"pant", nullptr}};
+    const Json regions = Json::array(
+        {{{"name", "bust"}, {"center", {0, 10}}, {"radius", {40, 20}}},
+         {{"name", "head"}, {"vertices", {{0, 0}, {10, 0}, {0, 10}}}, {"indices", {0, 1, 2}}}});
     const Json reaction{{"label", "test/voice"},
                         {"zones", {"bust", "head"}},
                         {"action", action},
@@ -51,7 +49,7 @@ Json session_document()
                        {"talk_max", 5},
                        {"interaction", {{"eye", -100}, {"regions", regions}}},
                        {"reactions", {reaction}}};
-    return {{"schema", "nekomote.session"}, {"version", 1}, {"session", session}};
+    return {{"schema", "nekomote.session"}, {"version", 2}, {"session", session}};
 }
 } // namespace
 
@@ -71,13 +69,21 @@ TEST_CASE("Session assets preserve authored bindings and reject corrupt rules", 
         REQUIRE(result.asset.reactions[0].beats[0].author_tick == 10);
         return;
     }
+    SECTION("empty attachment list")
+    {
+        j["session"]["interaction"]["regions"][0]["follow"] = Json::array();
+    }
+    SECTION("mesh cannot also follow a sprite")
+    {
+        j["session"]["interaction"]["regions"][1]["follow"] = {"base"};
+    }
     SECTION("legacy WAVE audio reference")
     {
         j["session"]["reactions"][0]["audio_path"] = "audio/voice.wav";
     }
     SECTION("version")
     {
-        j["version"] = 0;
+        j["version"] = 1;
     }
     SECTION("fractional duration")
     {
@@ -85,7 +91,7 @@ TEST_CASE("Session assets preserve authored bindings and reject corrupt rules", 
     }
     SECTION("negative radius")
     {
-        j["session"]["interaction"]["regions"]["bust"]["radius"][0] = -1;
+        j["session"]["interaction"]["regions"][0]["radius"][0] = -1;
     }
     SECTION("duplicate reaction")
     {
@@ -94,6 +100,57 @@ TEST_CASE("Session assets preserve authored bindings and reject corrupt rules", 
     SECTION("unreachable beat")
     {
         j["session"]["reactions"][0]["beats"][0]["author_tick"] = 60;
+    }
+    SECTION("duplicate region name")
+    {
+        j["session"]["interaction"]["regions"][1]["name"] = "bust";
+    }
+    SECTION("triangle index outside mesh")
+    {
+        j["session"]["interaction"]["regions"][1]["indices"][0] = 3;
+    }
+    SECTION("packed deformation")
+    {
+        auto& mesh = j["session"]["interaction"]["regions"][1];
+        mesh["variable"] = "phase";
+        const std::string row = "3f800000c0000000000000003f80000000000000000000003f800000";
+        SECTION("finite positions and time")
+        {
+            mesh["keys"] = row;
+            file.write(j);
+            const auto result = nekomote::asset_io::load_session_asset(file.path);
+            REQUIRE(result.ok);
+            const auto& keys =
+                std::get<nekomote::model::TouchMesh>(result.asset.interaction.regions[1].shape)
+                    .keys;
+            REQUIRE(keys.size() == 1);
+            REQUIRE(keys.front().time == 1.0f);
+            REQUIRE(keys.front().vertices[0].x == -2.0f);
+            REQUIRE(keys.front().vertices[2].y == 1.0f);
+            return;
+        }
+        SECTION("truncated pose")
+        {
+            mesh["keys"] = row.substr(1);
+        }
+        SECTION("duplicate times")
+        {
+            mesh["keys"] = row + row;
+        }
+        SECTION("nonfinite vertex")
+        {
+            mesh["keys"] = row.substr(0, 48) + "7fc00000";
+        }
+        SECTION("invalid hex")
+        {
+            mesh["keys"] = row.substr(0, 55) + "z";
+        }
+    }
+    SECTION("unpacked deformation")
+    {
+        auto& mesh = j["session"]["interaction"]["regions"][1];
+        mesh["variable"] = "phase";
+        mesh["keys"] = {{1, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}}};
     }
     SECTION("duplicate zone")
     {

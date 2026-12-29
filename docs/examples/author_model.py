@@ -116,8 +116,7 @@ def action(name):
 
 def main(out):
     png, icons = atlas()
-    regions = dict(head=dict(center=[-20, 0], radius=[40, 36]),
-                   eye=None, face=None, bust=None, pant=None)
+    regions = [dict(name="head", center=[-20, 0], radius=[40, 36])]
     reaction = dict(label="twitch", zones=["head"], action=action("twitch"), recovery=action(""),
                     beats=[], audio_path="", duration_ticks=36, recovery_ticks=12)
     session = dict(model="demo", interaction=dict(eye=None, regions=regions),
@@ -126,7 +125,7 @@ def main(out):
     (out / "textures").mkdir()
     (out / "textures/0.png").write_bytes(png)
     write_model(out / "model.nkm", dict(schema=6, model=model(icons)))
-    document = dict(schema="nekomote.session", version=1, session=session)
+    document = dict(schema="nekomote.session", version=2, session=session)
     (out / "session.nks.json").write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 

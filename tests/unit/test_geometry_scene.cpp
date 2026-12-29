@@ -3150,11 +3150,10 @@ TEST_CASE("Application gaze, reaction and lip scheduling reuse storage in normal
     }
     SessionAsset definition;
     definition.interaction.eye = 0;
-    definition.interaction.regions[static_cast<std::size_t>(TouchZone::Head)] =
-        TouchEllipse{{0, 0}, {20, 20}};
+    definition.interaction.regions.push_back({"head", TouchEllipse{{0, 0}, {20, 20}}});
     ReactionAsset reaction;
     reaction.label = "touch";
-    reaction.zones = {TouchZone::Head};
+    reaction.zones = {0};
     reaction.action.variables = {{"pick", 1, 5, 0}};
     reaction.recovery.variables = {{"pick", 0, 5, 0}};
     reaction.duration_ticks = 15;
@@ -4264,13 +4263,19 @@ TEST_CASE("Indexed shape weights interpolate, seek and invalidate topology on br
     mesh.deltas = {1, 0, 0, 1, 1, 0, 0, 2, 1, 0, 0, 3};
     mesh.times = {2, 6};
     mesh.rank = 2;
-    mesh.weights = {-3, 1, 5, 3};
+    mesh.weight_bits = {4, 3};
+    mesh.weights = {0x1d, 0x35, 0, 0}; // (-3, 1), (5, 3)
     left.type = right.type = kMorphLayer;
     left.mesh_division = right.mesh_division = 0;
     left.parameterize = field(0);
     left.parameter = {{"phase", 0, 8, 8, 0, true}};
     left.morph = std::make_shared<const MorphMesh>(mesh);
     mesh.indices = {2, 1, 0};
+    right.parameter = left.parameter;
+    right.parameterize = left.parameterize;
+    // The second signed column spans three bytes, starting at bit seven.
+    mesh.weight_bits = {7, 16};
+    mesh.weights = {0xfd, 0, 0, 0x85, 1, 0, 0, 0};
     right.morph = std::make_shared<const MorphMesh>(mesh);
     auto compiled = runtime::compile_geometry_scene(input);
     REQUIRE(compiled.scene);
@@ -4303,6 +4308,10 @@ TEST_CASE("Indexed shape weights interpolate, seek and invalidate topology on br
     REQUIRE(instance.build_frame());
     REQUIRE(instance.frame().index_revision != frame.index_revision);
     REQUIRE(instance.frame().indices[0] == 2);
+    REQUIRE(instance.set_parameter(phase, 4));
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.build_frame());
+    near({instance.frame().vertices[1].x, instance.frame().vertices[1].y}, {14, 18});
     measured_allocations = 0;
     measure_allocations = true;
     bool ok = true;

@@ -61,21 +61,15 @@ struct Fixture
                                 {30, 0, {}, {}}}});
         native.timelines.push_back(idle);
         REQUIRE(nekomote::asset_io::write_bundle(imported, root, path / "model").empty());
-        const nlohmann::json document{{"schema", "nekomote.session"},
-                                      {"version", 1},
-                                      {"session",
-                                       {{"model", "synthetic"},
-                                        {"idle_timeline", "idle"},
-                                        {"talk_max", 5},
-                                        {"interaction",
-                                         {{"eye", nullptr},
-                                          {"regions",
-                                           {{"bust", nullptr},
-                                            {"eye", nullptr},
-                                            {"face", nullptr},
-                                            {"head", nullptr},
-                                            {"pant", nullptr}}}}},
-                                        {"reactions", nlohmann::json::array()}}}};
+        const nlohmann::json document{
+            {"schema", "nekomote.session"},
+            {"version", 2},
+            {"session",
+             {{"model", "synthetic"},
+              {"idle_timeline", "idle"},
+              {"talk_max", 5},
+              {"interaction", {{"eye", nullptr}, {"regions", nlohmann::json::array()}}},
+              {"reactions", nlohmann::json::array()}}}};
         {
             std::ofstream out(path / "session.nks.json");
             out << document;

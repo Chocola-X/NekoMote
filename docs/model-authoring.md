@@ -109,7 +109,7 @@ from model_container import write_model
 
 write_model(out / "model.nkm", {"schema": 6, "model": model})
 (out / "session.nks.json").write_text(json.dumps({
-    "schema": "nekomote.session", "version": 1, "session": session
+    "schema": "nekomote.session", "version": 2, "session": session
 }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 ```
 
@@ -205,7 +205,7 @@ triangles = 2 * nx * ny
 
 会话动作使用六个差分槽。动作的 `difference_slots` 为 `[动作名, "", "", "idle", "", ""]`，恢复为 `["", "", "", "idle", "", ""]`。这样在清除触摸动作时仍保留待机。新模型按自己的时间线排布槽位，检查恢复后手、眉、嘴和视线有没有停在动作末帧。
 
-当前会话读取固定的五个区域键 `head`、`eye`、`face`、`bust`、`pant`。在 `interaction.regions` 中按模型坐标填写椭圆中心和正半径，未启用的键保留为 `null`。给猫耳或龙角做触摸反应时，可将 `head` 覆盖耳根或角根，在反应中驱动对应变量。自定义变量名不会新增命中区域。用 `--show-touch-regions` 检查头顶、眼、脸、上身和裙部的命中范围。直接指定动作可以检查演出，随后还要从区域实际触发。一个区域绑定多个动作时，记录能覆盖各分支的种子。自动化可用 `nekomote_session_probe MODEL SESSION INPUT_JSON OUTPUT_JSON` 输入指针移动、离开和触摸事件。禁止向系统窗口注入键鼠。
+按[交互会话 v2](asset-format.md#交互会话-v2)在 `interaction.regions` 中按顺序定义具名椭圆或三角网格。耳朵、龙角等可单独命名，用反应的 `zones` 绑定一个或多个区域。小区域和大区域重叠时把需要优先响应的放在前面。用 `--show-touch-regions` 检查头顶、眼、脸、上身和裙部的命中范围。直接指定动作可以检查演出，随后还要从区域实际触发。一个区域绑定多个动作时，记录能覆盖各分支的种子。自动化可用 `nekomote_session_probe MODEL SESSION INPUT_JSON OUTPUT_JSON` 输入指针移动、离开和触摸事件。禁止向系统窗口注入键鼠。
 
 ## 8. 固定条件验收和交付
 

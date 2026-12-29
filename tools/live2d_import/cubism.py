@@ -5,6 +5,8 @@ import json
 import live2d
 import numpy as np
 
+from .author import constant_curve
+
 Int, Float, Ptr = ct.c_int, ct.c_float, ct.c_void_p
 pointer = ct.POINTER
 
@@ -106,6 +108,10 @@ def blocks(core, model_path, motion, scratch, warnings):
             if target == 'Parameter':
                 if name not in core.parameters:
                     warnings.add(f'{motion.name}: unbound parameter {name}')
+            elif target == 'PartOpacity' or (target == 'Model' and name == 'Opacity'):
+                # Only parameter values are transferred to the sampling Core.
+                if constant_curve(curve['Segments']) != 1:
+                    raise ValueError(f'{motion}: unsupported non-unit opacity {target}/{name}')
             elif target != 'Model' or name not in ('EyeBlink', 'LipSync'):
                 raise ValueError(f'{motion}: unsupported curve {target}/{name}')
         frames = max(2, round(meta['Duration'] * 30) + 1)

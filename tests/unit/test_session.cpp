@@ -46,8 +46,9 @@ struct Reference
             control.kind = model::VariableControlKind::Linear;
             model.variable_controls.push_back(control);
         }
-        const auto field = [](float value)
-        { return model::Field<float>{model::FieldState::Value, value}; };
+        const auto field = [](float value) {
+            return model::Field<float>{model::FieldState::Value, value};
+        };
         model::Timeline idle;
         idle.label = "idle";
         idle.loop_begin = 0;
@@ -64,11 +65,11 @@ struct Reference
         session.model = "test";
         session.idle_timeline = "idle";
         session.interaction.eye = -100;
-        for (auto& region : session.interaction.regions)
-            region = model::TouchEllipse{{0, 0}, {20, 20}};
+        for (auto name : {"bust", "eye"})
+            session.interaction.regions.push_back({name, model::TouchEllipse{{0, 0}, {20, 20}}});
         model::ReactionAsset reaction;
         reaction.label = "reaction";
-        reaction.zones = {model::TouchZone::Bust};
+        reaction.zones = {0};
         reaction.action.main_timeline = "pose";
         reaction.action.difference_slots[3] = "idle";
         reaction.audio_path = "audio/voice.flac";
@@ -80,7 +81,7 @@ struct Reference
         reaction.recovery.variables = {{"head_LR", 0, 2, 0}};
         session.reactions.push_back(reaction);
         reaction.label = "eye";
-        reaction.zones = {model::TouchZone::Eye};
+        reaction.zones = {1};
         reaction.audio_path = "";
         session.reactions.push_back(reaction);
         compile();
@@ -178,9 +179,8 @@ TEST_CASE("Presented touch coordinates follow mirrored placement and authored sc
         Reference reference;
         reference.model.mirror = mirror;
         reference.model.author_scale = {model::FieldState::Value, 2};
-        for (auto& region : reference.session.interaction.regions)
-            region.reset();
-        reference.session.interaction.regions[0] = model::TouchEllipse{{30, -40}, {10, 15}};
+        reference.session.reactions[1].zones.clear();
+        reference.session.interaction.regions[0].shape = model::TouchEllipse{{30, -40}, {10, 15}};
         reference.compile();
         SessionInstance session(*reference.program,
                                 {{1}, 1, PointerScope::LocalSurface, AudioMode::Disabled});
@@ -188,13 +188,11 @@ TEST_CASE("Presented touch coordinates follow mirrored placement and authored sc
         REQUIRE(session.set_scale(.75f));
         const float center_x = mirror ? 5.0f : 95.0f;
         const auto regions = session.touch_regions();
-        REQUIRE(regions[0]);
-        REQUIRE(regions[0]->center.x == center_x);
-        REQUIRE(regions[0]->center.y == 20.0f);
-        REQUIRE(regions[0]->radius.x == 15.0f);
-        REQUIRE(regions[0]->radius.y == 22.5f);
-        for (std::size_t i = 1; i < regions.size(); ++i)
-            REQUIRE_FALSE(regions[i]);
+        REQUIRE(regions.size() == 1);
+        REQUIRE(regions[0].ellipse.center.x == center_x);
+        REQUIRE(regions[0].ellipse.center.y == 20.0f);
+        REQUIRE(regions[0].ellipse.radius.x == 15.0f);
+        REQUIRE(regions[0].ellipse.radius.y == 22.5f);
         for (const float offset : {-15.0f, 0.0f, 15.0f})
         {
             REQUIRE(session.reset());
@@ -212,8 +210,8 @@ TEST_CASE("Presented touch coordinates follow mirrored placement and authored sc
         REQUIRE_FALSE(session.active_reaction().valid());
         REQUIRE(session.set_origin({-50, -80}));
         REQUIRE(session.set_scale(1));
-        REQUIRE(session.touch_regions()[0]->center.x == (mirror ? -110.0f : 10.0f));
-        REQUIRE(session.touch_regions()[0]->center.y == -160.0f);
+        REQUIRE(session.touch_regions()[0].ellipse.center.x == (mirror ? -110.0f : 10.0f));
+        REQUIRE(session.touch_regions()[0].ellipse.center.y == -160.0f);
     }
 }
 TEST_CASE("Mirrored gaze keeps the presented input direction on enter and move",
@@ -332,8 +330,9 @@ TEST_CASE("touch_available is false when no regions are defined", "[application]
 {
     Reference reference;
     REQUIRE(reference.program->touch_available());
-    for (auto& region : reference.session.interaction.regions)
-        region.reset();
+    reference.session.interaction.regions.clear();
+    for (auto& r : reference.session.reactions)
+        r.zones.clear();
     reference.compile();
     REQUIRE_FALSE(reference.program->touch_available());
     SessionInstance session(*reference.program,
@@ -513,4 +512,75 @@ TEST_CASE("Background and model share the bounded clock across stalls", "[applic
     REQUIRE(stalled.playback().tick_count() == ticks);
     REQUIRE_THAT(stalled.background_frame().vertices[4].color[3],
                  Catch::Matchers::WithinAbs(0.5, 1e-6));
+}
+
+TEST_CASE("Touch meshes share events, follow parameters and honor authored priority",
+          "[application]")
+{
+    Reference reference;
+    auto& regions = reference.session.interaction.regions;
+    reference.model.mirror = true;
+    for (int i = 0; i < 4; ++i)
+        regions.push_back({"ear" + std::to_string(i), model::TouchEllipse{{100, 100}, {5, 5}}});
+    model::TouchMesh mesh{
+        {{30, 0}, {40, 0}, {30, 10}}, {0, 1, 2}, "body_UD", {{20, {{50, 0}, {60, 0}, {50, 10}}}}};
+    regions.push_back({"tail", mesh});
+    reference.session.reactions[0].zones = {0, 5, 6};
+    reference.session.reactions[1].zones = {1, 2, 3, 4};
+    reference.compile();
+    SessionInstance session(*reference.program,
+                            {{1}, 1, PointerScope::LocalSurface, AudioMode::Disabled});
+    REQUIRE(session.set_origin({0, 0}));
+    REQUIRE(session.start());
+    REQUIRE(session.advance(1.0 / 60));
+    const float t = reference.value(session, "body_UD");
+    REQUIRE(t > 0.0f);
+    const auto projected = session.touch_regions();
+    REQUIRE(projected.size() == 7);
+    REQUIRE(projected.back().name == "tail");
+    REQUIRE(std::abs(projected.back().vertices[0].x + 30 + t) < .001f);
+    REQUIRE(session.touch({-39 - t, 9}));
+    REQUIRE_FALSE(session.active_reaction().valid());
+    REQUIRE(session.touch({-32 - t, 2}));
+    REQUIRE(session.active_reaction() == reference.program->find_reaction("reaction"));
+    REQUIRE(session.reset());
+    REQUIRE(session.touch({0, 0}));
+    REQUIRE(session.active_reaction() == reference.program->find_reaction("reaction"));
+    mesh.variable = "missing";
+    regions.back().shape = mesh;
+    REQUIRE_FALSE(compile_session(reference.model, reference.session).program);
+}
+
+TEST_CASE("Attached touch ellipses track the rendered pose and use it for hits", "[application]")
+{
+    Reference reference;
+    reference.session.reactions[1].zones.clear();
+    auto& shape = reference.session.interaction.regions[0].shape;
+    shape = model::TouchEllipse{{10, 25}, {0.3f, 0.3f}, {"missing"}};
+    REQUIRE_FALSE(compile_session(reference.model, reference.session).program);
+    std::get<model::TouchEllipse>(shape).follow.push_back("base");
+    for (auto& timeline : reference.model.timelines)
+        if (timeline.label == "idle")
+            timeline.tracks.front().label = "move_UD";
+    reference.model.mirror = true;
+    reference.compile();
+    SessionInstance session(*reference.program,
+                            {{1}, 1, PointerScope::LocalSurface, AudioMode::Disabled});
+    REQUIRE(session.set_origin({80, 40}));
+    REQUIRE(session.set_scale(2));
+    REQUIRE(session.start());
+    REQUIRE(session.prepare_frame());
+    const auto initial = session.touch_regions()[0].ellipse.center;
+    REQUIRE(initial.x == 60.0f);
+    for (int i = 0; i < 15; ++i)
+        REQUIRE(session.advance(1.0 / 60));
+    REQUIRE(session.prepare_frame());
+    CAPTURE(initial.y, reference.value(session, "move_UD"),
+            session.touch_regions()[0].ellipse.center.y);
+    REQUIRE(session.touch(initial));
+    REQUIRE_FALSE(session.active_reaction().valid());
+    const auto moved = session.touch_regions()[0].ellipse.center;
+    REQUIRE(moved.y < initial.y - 1);
+    REQUIRE(session.touch(moved));
+    REQUIRE(session.active_reaction() == reference.program->find_reaction("reaction"));
 }

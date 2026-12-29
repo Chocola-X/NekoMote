@@ -57,6 +57,10 @@ class Tile:
     sheet: str = ''
 
 
+_PAGE_SIZE = 4096
+_TILE_LIMIT = _PAGE_SIZE - 4
+
+
 def make_tiles(core, paths):
     tiles = {}
     for index, path in enumerate(paths):
@@ -66,13 +70,22 @@ def make_tiles(core, paths):
             if not len(core.faces[i]):
                 continue
             uv = (core.uv[i] * [1, -1] + [0, 1]) * source.size
-            if not np.isfinite(uv).all() or uv.min() < -1 or (uv - source.size).max() > 1:
+            # Preserve modest UV overshoot with clamp-to-edge texels. Clamping
+            # vertices instead would stretch the texture across whole triangles.
+            if not np.isfinite(uv).all() or uv.min() < -_TILE_LIMIT or (uv - source.size).max() > _TILE_LIMIT:
                 raise ValueError(f'{core.names[i]}: UV outside texture')
             if np.ptp(uv, axis=0).min() < 0.5:
                 continue  # subpixel UVs used by non-drawing hit areas
             lo = np.floor(uv.min(0)).astype(int) - 1
             hi = np.ceil(uv.max(0)).astype(int) + 1
-            tile = source.crop((*lo, *hi))
+            if (hi - lo).max() > _TILE_LIMIT:
+                raise ValueError(f'drawable {i} exceeds atlas page size')
+            if (lo < 0).any() or (hi > source.size).any():
+                xs, ys = (np.arange(a, b).clip(0, limit-1)
+                          for a, b, limit in zip(lo, hi, source.size))
+                tile = Image.fromarray(np.asarray(source)[np.ix_(ys, xs)])
+            else:
+                tile = source.crop((*lo, *hi))
             if np.max(core.faces[i]) >= len(uv):
                 raise ValueError(f'{core.names[i]}: triangle index outside UV array')
             coverage = Image.new('L', tile.size)
@@ -89,7 +102,7 @@ def make_tiles(core, paths):
 
 def atlas(tiles, output):
     textures, icons = [], {}
-    side = 4096
+    side = _PAGE_SIZE
     page = Image.new('RGBA', (side, side))
 
     def flush(width, height):
@@ -103,8 +116,6 @@ def atlas(tiles, output):
     for i in sorted(tiles, key=lambda i: -tiles[i].image.height):
         tile = tiles[i]
         w, h = tile.image.size
-        if max(w, h) > side - 4:
-            raise ValueError(f'drawable {i} exceeds atlas page size')
         if x + w + 2 > side:
             x, y = 2, bottom + 2
         if y + h + 2 > side:
@@ -126,6 +137,30 @@ def atlas(tiles, output):
 # per coordinate. A linear blend of vertex errors also bounds points inside
 # a triangle. Neither step involves the output resolution or a target FPS.
 _MAX_RANK = 64
+
+
+def pack_weights(values):
+    """Losslessly pack signed int16 columns, byte-aligning each sample."""
+    if values.dtype != np.int16 or values.ndim != 2 or not len(values):
+        raise ValueError('expected signed 16-bit weight rows')
+    # Drop redundant sign bits. For negative x the magnitude to fit is ~x.
+    peaks = np.max(values ^ (values >> 15), axis=0)
+    widths = [int(x).bit_length() + 1 for x in peaks]
+    stride = (sum(widths) + 7) // 8
+    rows = np.zeros((len(values), stride), dtype=np.uint8)
+    bit = 0
+    for column, width in enumerate(widths):
+        offset, shift = divmod(bit, 8)
+        packed = (values[:, column].astype(np.int32) & ((1 << width) - 1)) << shift
+        for byte in range((width + shift + 7) // 8):
+            rows[:, offset + byte] |= (packed >> (8 * byte)).astype(np.uint8)
+        bit += width
+    # A final column can start at the last byte. The player reads three.
+    return widths, rows.tobytes() + bytes(2)
+
+
+class RankLimit(ValueError):
+    """The next take needs a separate set of deformation targets."""
 
 
 class ShapeBasis:
@@ -156,7 +191,7 @@ class ShapeBasis:
             if abs(residual.flat[peak]) <= self.tolerance / 2:
                 break
             if len(self.basis) == _MAX_RANK:
-                raise ValueError('shape rank exceeds 64; split the motion set')
+                raise RankLimit('shape rank exceeds 64; split the motion set')
             axis = residual[peak // rows.shape[1]].copy()
             axis -= (axis @ self.basis.T) @ self.basis
             norm = np.linalg.norm(axis)
@@ -171,8 +206,16 @@ class ShapeBasis:
             weights = np.column_stack([weights, *columns])
         self.keys.append((start + keep, weights))
 
+    def truncate(self, start):
+        """Discard blocks of an incomplete take, including any new directions."""
+        while self.keys and self.keys[-1][0][0] >= start:
+            self.keys.pop()
+        if self.keys:
+            self.basis = self.basis[:self.keys[-1][1].shape[1]]
+
     def encode(self, uv, indices):
         rank = len(self.basis)
+        widths = []
         times, weights, deltas = b"", b"", b""
         if rank:
             # New directions are orthogonal to the old span. Earlier keys
@@ -194,7 +237,8 @@ class ShapeBasis:
             if np.max(np.sum(np.abs(scaled), axis=0)) * .5 > .1:
                 raise ValueError('weight rounding error exceeds 0.1 model pixel')
             deltas = scaled.reshape(rank, -1, 2).transpose(1, 0, 2).astype("<f4").tobytes()
-            weights = packed.astype("<i2").tobytes()
-        return dict(positions=self.origin.tolist(), uv=uv.ravel().tolist(),
-                    indices=indices.ravel().tolist(), rank=rank,
-                    times=times, weights=weights, deltas=deltas)
+            widths, weights = pack_weights(packed.astype(np.int16))
+        return dict(positions=self.origin.astype("<f4", copy=False).tobytes(),
+                    uv=uv.astype("<f4", copy=False).tobytes(),
+                    indices=indices.astype("<u4", copy=False).tobytes(), rank=rank,
+                    times=times, weight_bits=widths, weights=weights, deltas=deltas)

@@ -62,10 +62,20 @@ const char* morph_error(const Layer& layer) noexcept
         return "invalid triangle topology";
     if (m.rank > kMaxMorphRank || m.deltas.size() != n * m.rank ||
         (m.rank == 0) != m.times.empty() || m.times.size() > 1000000 ||
-        m.weights.size() != m.times.size() * m.rank ||
-        (!m.times.empty() && m.times.back() > (1u << 24)) ||
+        m.weight_bits.size() != m.rank || (!m.times.empty() && m.times.back() > (1u << 24)) ||
         std::adjacent_find(m.times.begin(), m.times.end(), std::greater_equal<>()) != m.times.end())
         return "invalid morph dimensions or times";
+    std::size_t bits = 0;
+    for (const auto width : m.weight_bits)
+    {
+        if (!width || width > 16)
+            return "invalid morph column width";
+        bits += width;
+    }
+    const auto bytes = ((bits + 7) / 8) * m.times.size();
+    if (m.weights.size() != (bytes ? bytes + 2 : 0) ||
+        (bytes && (m.weights[bytes] || m.weights[bytes + 1])))
+        return "invalid packed morph weights";
     const auto invalid = [](float x) { return !std::isfinite(x) || std::abs(x) > 1e8f; };
     if (std::any_of(m.positions.begin(), m.positions.end(), invalid) ||
         std::any_of(m.deltas.begin(), m.deltas.end(), invalid) ||

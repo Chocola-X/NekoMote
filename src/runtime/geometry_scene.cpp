@@ -423,10 +423,26 @@ struct MorphPose
         const float t = a == b ? 0.f
                                : (time - static_cast<float>(m.times[a])) /
                                      static_cast<float>(m.times[b] - m.times[a]);
+        const auto stride = (m.weights.size() - 2) / m.times.size();
+        const auto* first = m.weights.data() + a * stride;
+        const auto* last = m.weights.data() + b * stride;
+        unsigned bit = 0;
         for (std::size_t k = 0; k < m.rank; ++k)
         {
-            const float left = m.weights[a * m.rank + k];
-            weights[k] = left + (m.weights[b * m.rank + k] - left) * t;
+            const auto width = m.weight_bits[k];
+            // A signed column spans at most three bytes, including the
+            // validated tail padding. Decode only the two adjacent rows.
+            const auto column = [bit, width](const std::uint8_t* row)
+            {
+                const auto* p = row + bit / 8;
+                const int word = p[0] | (p[1] << 8) | (p[2] << 16);
+                const int sign = 1 << (width - 1);
+                const int value = (word >> (bit % 8)) & (2 * sign - 1);
+                return static_cast<float>((value ^ sign) - sign);
+            };
+            const float left = column(first);
+            weights[k] = left + (column(last) - left) * t;
+            bit += width;
         }
     }
     Vec2 point(std::size_t vertex) const noexcept

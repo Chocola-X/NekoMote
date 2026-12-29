@@ -22,6 +22,7 @@ class SessionImportTest(unittest.TestCase):
                 'model': {'character': 'character', 'config': 'character.js'}}))
             (root / 'config/model-presentation.json').write_text('{}')
             (root / 'model_conversion/character/model/model.json').write_text(json.dumps({
+                'object': {'head': {'motion': {'idle': {'layer': [{'label': '■輪郭'}]}}}},
                 'metadata': {'charaProfile': {'pixelMarker': {'eye': -100, 'mouth': -40}},
                              'timelineControl': [{'label': 'idle'}, {'label': '差分用_waiting_loop'}],
                              'variableList': [{'label': 'head_LR'}]}}))
@@ -71,7 +72,8 @@ class SessionImportTest(unittest.TestCase):
             self.assertEqual(reaction['action']['main_timeline'], '')
             self.assertAlmostEqual(reaction['action']['variables'][0]['author_frames'], 7.2)
             self.assertEqual(reaction['action']['variables'][0]['easing'], -1)
-            self.assertEqual(data['interaction']['regions']['face']['center'], [0, -70])
+            self.assertEqual(next(r for r in data['interaction']['regions'] if r['name'] == 'face')['center'], [0, -70])
+            self.assertEqual(next(r for r in data['interaction']['regions'] if r['name'] == 'head')['follow'], ['■輪郭'])
             self.assertEqual((output.parent / reaction['audio_path']).read_bytes(),
                              b'fLaC' + audio_source.read_bytes())
             self.assertEqual(reaction['audio_path'], 'audio/voice.flac')

@@ -2,8 +2,11 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 
@@ -63,8 +66,96 @@ model::SessionAction action(const Json& j, const std::string& path)
     }
     return result;
 }
-constexpr std::array<std::string_view, model::kTouchZoneCount> kZones{"bust", "eye", "face", "head",
-                                                                      "pant"};
+Vec2 point(const Json& value, const std::string& path)
+{
+    require(value.is_array() && value.size() == 2, path + ": expected coordinate pair");
+    return {finite(value[0], path), finite(value[1], path)};
+}
+std::vector<Vec2> vertices(const Json& values, const std::string& name)
+{
+    require(values.is_array() && values.size() >= 3, name + ": invalid vertices");
+    std::vector<Vec2> result;
+    result.reserve(values.size());
+    for (const auto& v : values)
+        result.push_back(point(v, name));
+    return result;
+}
+// Each sample is a parameter followed by all XY pairs as IEEE binary32
+// words. Read directly from the JSON string without per-coordinate DOM nodes.
+float sample_value(std::string_view& data, const std::string& name)
+{
+    std::uint32_t word{};
+    const auto* end = data.data() + 8;
+    const auto result = std::from_chars(data.data(), end, word, 16);
+    static_assert(sizeof(float) == sizeof(word) && std::numeric_limits<float>::is_iec559);
+    float value;
+    std::memcpy(&value, &word, sizeof(value));
+    if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(value))
+        throw std::runtime_error(name + ": invalid sample value");
+    data.remove_prefix(8);
+    return value;
+}
+
+model::TouchRegion region(const Json& j)
+{
+    auto name = label(j.at("name"), "region/name");
+    require(!name.empty(), "empty region name");
+    if (j.contains("center") || j.contains("radius"))
+    {
+        require(!j.contains("vertices") && !j.contains("indices") && !j.contains("keys") &&
+                    !j.contains("variable"),
+                name + ": mixed region shapes");
+        model::TouchEllipse circle{point(j.at("center"), name), point(j.at("radius"), name)};
+        require(circle.radius.x > 0 && circle.radius.y > 0, name + ": radius must be positive");
+        if (j.contains("follow"))
+        {
+            const auto& labels = j.at("follow");
+            require(labels.is_array() && !labels.empty(), name + ": expected follow labels");
+            for (const auto& item : labels)
+            {
+                auto candidate = label(item, name + "/follow");
+                require(!candidate.empty(), name + ": empty follow label");
+                circle.follow.push_back(std::move(candidate));
+            }
+        }
+        return {name, std::move(circle)};
+    }
+    require(!j.contains("follow"), name + ": follow requires an ellipse");
+    model::TouchMesh mesh;
+    mesh.vertices = vertices(j.at("vertices"), name);
+    const auto& indices = j.at("indices");
+    require(indices.is_array() && !indices.empty() && indices.size() % 3 == 0,
+            name + ": expected triangle indices");
+    for (const auto& i : indices)
+    {
+        require(i.is_number_unsigned() && i.get<std::uint64_t>() < mesh.vertices.size(),
+                name + ": invalid triangle index");
+        mesh.indices.push_back(i.get<std::uint32_t>());
+    }
+    if (j.contains("variable") || j.contains("keys"))
+    {
+        mesh.variable = label(j.at("variable"), name);
+        const auto& keys = j.at("keys");
+        require(!mesh.variable.empty() && keys.is_string(),
+                name + ": expected packed keys; rebuild the session");
+        std::string_view data = keys.get_ref<const std::string&>();
+        const auto stride = 8 * (1 + 2 * mesh.vertices.size());
+        require(!data.empty() && data.size() % stride == 0, name + ": invalid key length");
+        mesh.keys.reserve(data.size() / stride);
+        while (!data.empty())
+        {
+            const auto time = sample_value(data, name);
+            require(time > (mesh.keys.empty() ? 0 : mesh.keys.back().time),
+                    name + ": invalid deformation key time");
+            auto& key = mesh.keys.emplace_back();
+            key.time = time;
+            key.vertices.resize(mesh.vertices.size());
+            for (auto& v : key.vertices)
+                v = {sample_value(data, name), sample_value(data, name)};
+        }
+    }
+    return {name, std::move(mesh)};
+}
 } // namespace
 SessionLoadResult load_session_asset(const std::filesystem::path& path)
 {
@@ -78,9 +169,10 @@ SessionLoadResult load_session_asset(const std::filesystem::path& path)
         require(size >= 0 && size <= 4 * 1024 * 1024, "session asset exceeds 4 MiB");
         input.seekg(0);
         const auto document = Json::parse(input);
-        require(document.at("schema") == "nekomote.session" &&
-                    document.at("version") == model::kSessionAssetVersion,
-                "unsupported session schema; rebuild with tools/import_session/import_session.py");
+        require(
+            document.at("schema") == "nekomote.session" &&
+                document.at("version") == model::kSessionAssetVersion,
+            "expected nekomote.session v2; migrate with tools/migrate_session_v2.py or rebuild");
         const auto& j = document.at("session");
         auto& asset = result.asset;
         asset.model = label(j.at("model"), "session/model");
@@ -90,21 +182,16 @@ SessionLoadResult load_session_asset(const std::filesystem::path& path)
         const auto& interaction = j.at("interaction");
         if (!interaction.at("eye").is_null())
             asset.interaction.eye = finite(interaction.at("eye"), "session/interaction/eye");
-        for (std::size_t i = 0; i < kZones.size(); ++i)
+        const auto& regions = interaction.at("regions");
+        require(regions.is_array(), "session/interaction/regions: expected ordered array");
+        auto& entries = asset.interaction.regions;
+        for (const auto& item : regions)
         {
-            const auto& region = interaction.at("regions").at(kZones[i]);
-            if (region.is_null())
-                continue;
-            const auto& center = region.at("center");
-            const auto& radius = region.at("radius");
-            require(center.is_array() && center.size() == 2 && radius.is_array() &&
-                        radius.size() == 2,
-                    "session/interaction: region requires two center/radius coordinates");
-            model::TouchEllipse ellipse{
-                {finite(center[0], "region/center/x"), finite(center[1], "region/center/y")},
-                {finite(radius[0], "region/radius/x"), finite(radius[1], "region/radius/y")}};
-            require(ellipse.radius.x > 0 && ellipse.radius.y > 0, "region radius must be positive");
-            asset.interaction.regions[i] = ellipse;
+            auto next = region(item);
+            require(std::none_of(entries.begin(), entries.end(),
+                                 [&](const auto& r) { return r.name == next.name; }),
+                    next.name + ": duplicate region");
+            entries.push_back(std::move(next));
         }
         const auto& reactions = j.at("reactions");
         require(reactions.is_array() && reactions.size() <= 4096, "invalid reaction count");
@@ -118,14 +205,15 @@ SessionLoadResult load_session_asset(const std::filesystem::path& path)
                                  { return previous.label == reaction.label; }),
                     reaction.label + ": duplicate reaction label");
             const auto& zones = r.at("zones");
-            require(zones.is_array() && !zones.empty() && zones.size() <= kZones.size(),
+            require(zones.is_array() && zones.size() <= entries.size(),
                     reaction.label + ": invalid zones");
             for (const auto& zone : zones)
             {
                 const auto z = label(zone, reaction.label + "/zone");
-                const auto found = std::find(kZones.begin(), kZones.end(), z);
-                require(found != kZones.end(), reaction.label + ": unknown zone");
-                const auto id = static_cast<model::TouchZone>(found - kZones.begin());
+                const auto found = std::find_if(entries.begin(), entries.end(),
+                                                [&](const auto& entry) { return entry.name == z; });
+                require(found != entries.end(), reaction.label + ": unknown zone");
+                const auto id = static_cast<std::size_t>(found - entries.begin());
                 require(std::find(reaction.zones.begin(), reaction.zones.end(), id) ==
                             reaction.zones.end(),
                         reaction.label + ": duplicate zone");

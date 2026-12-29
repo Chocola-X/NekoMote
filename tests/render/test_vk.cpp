@@ -773,10 +773,9 @@ TEST_CASE("Vulkan wallpaper ABI validates borrowed targets and retains model aft
     const auto session = path / "session.nks.json";
     {
         std::ofstream out(session);
-        out << R"({"schema":"nekomote.session","version":1,"session":{
+        out << R"({"schema":"nekomote.session","version":2,"session":{
             "model":"synthetic","idle_timeline":"idle","talk_max":5,
-            "interaction":{"eye":null,"regions":{"bust":null,"eye":null,
-            "face":null,"head":null,"pant":null}},"reactions":[]}})";
+            "interaction":{"eye":null,"regions":[]},"reactions":[]}})";
     }
     auto ctx = f.host.context();
     nekomote_vk_device_context cctx{

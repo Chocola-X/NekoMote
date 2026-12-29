@@ -27,7 +27,7 @@ build/release/bin/nekomote_player --model assets/characters/chocola/date-a/model
   --session assets/characters/chocola/date-a/session.nks.json --fit
 ```
 
-正式播放只依赖当前资产/背景和设备服务，不需要原仓库、Python、Node、浏览器或asm核心。只接受当前模型schema 6和会话version 1，不自动回退；旧资产重建入口见 C5交接（已归档）。
+正式播放只依赖当前资产/背景和设备服务，不需要原仓库、Python、Node、浏览器或asm核心。当前使用 schema 6 模型和 version 2 会话。旧版会话请按[迁移说明](asset-format.md#交互会话-v2)处理。
 
 ## 操作与配置
 
@@ -50,12 +50,12 @@ build/release/bin/nekomote_player --model assets/characters/chocola/date-a/model
 触摸区域目视检查：
 
 ```sh
-build/release/bin/nekomote_player --assets assets --character fraise-france-maid-b \
+build/release/bin/nekomote_player --assets assets --character fraise/france-maid-b \
   --show-touch-regions --no-save
 ```
 
-胸部红、眼部黄、脸部绿、头部青、下身紫；半透明填充与边界随位置、缩放和呈现镜像变化。
-只显示配置了反应的静态作者椭圆，不随网格变形。区域重叠时优先级为胸/眼/脸/头/下身；
+按会话有效区域的顺序循环使用红、黄、绿、青、紫五色。椭圆和网格均按实际位置、缩放、镜像和参数显示。
+只显示绑定了反应的区域，重叠时优先命中列表中靠前的区域。
 暂停、反应Busy或UI拦截仍可能阻止触发。宿主输入使用呈现方向的中心framebuffer像素，
 Y向下，不再自行镜像。该诊断与 `--measure-frames` 互斥。
 确定步截图、判定数据与逐模型核查入口见 C6交接（已归档）。

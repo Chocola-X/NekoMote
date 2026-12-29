@@ -5,7 +5,7 @@ import msgpack
 import numpy as np
 
 from model_container import write_payload
-from .geometry import ShapeBasis
+from .geometry import RankLimit, ShapeBasis
 from .tracking import GAZE, Tracking
 
 
@@ -75,7 +75,10 @@ class MotionBank:
                 try:
                     self.shapes[i].append(self.end, points)
                 except ValueError as exc:
-                    raise ValueError(f'{self.core.names[i]} at {self.end}: {exc}') from exc
+                    sample = self.end
+                    if isinstance(exc, RankLimit):
+                        self._truncate(start)
+                    raise type(exc)(f'{self.core.names[i]} at {sample}: {exc}') from exc
                 # Animate coverage and depth independently of shape. Retain
                 # both sides of every change so short occlusions survive.
                 a, z = alpha[:, i], order[:, i]
@@ -94,6 +97,20 @@ class MotionBank:
         if self.end - start < 2:
             raise ValueError('motion must contain at least two samples')
         return start, self.end - start - 1
+
+    def _truncate(self, start):
+        # Blocks never straddle takes. Keep the completed prefix in place.
+        for i in list(self.shapes):
+            shape = self.shapes[i]
+            shape.truncate(start)
+            if not shape.keys:
+                del self.shapes[i]
+                self.states.pop(i, None)
+                continue
+            states = self.states[i]
+            while states and states[-1][0] >= start:
+                states.pop()
+        self.end = start
 
     def finish(self, name='base', variable='phase'):
         if not self.shapes:
@@ -148,6 +165,25 @@ def timeline(label, phase, length, start=0):
                 tracks=[dict(label=phase, keys=keys)])
 
 
+def constant_curve(segments):
+    """Return a constant value or None. Cubic control points also count."""
+    if not isinstance(segments, list) or len(segments) < 2:
+        raise ValueError('missing initial curve point')
+    value = segments[1]
+    i = 2
+    while i < len(segments):
+        kind = segments[i]
+        if kind not in (0, 1, 2, 3):
+            raise ValueError(f'unknown curve segment type {kind}')
+        end = i + (7 if kind == 1 else 3)
+        if end > len(segments):
+            raise ValueError('truncated curve segment')
+        if any(y != segments[1] for y in segments[i+2:end:2]):
+            value = None
+        i = end
+    return value
+
+
 def recorded_lips(path):
     """Keep recorded mouth animation independent of device audio."""
     if not path:
@@ -155,16 +191,8 @@ def recorded_lips(path):
     for curve in json.loads(path.read_text(encoding='utf-8-sig'))['Curves']:
         if curve['Id'] == 'LipSync':
             return True
-        if curve['Id'] == 'ParamMouthOpenY':
-            segments = curve['Segments']
-            i = 2
-            while i < len(segments):
-                end = i + (7 if segments[i] == 1 else 3)
-                if end > len(segments):
-                    raise ValueError(f'{path}: truncated mouth segment')
-                if any(v != segments[1] for v in segments[i+2:end:2]):
-                    return True
-                i = end
+        if curve['Id'] == 'ParamMouthOpenY' and constant_curve(curve['Segments']) is None:
+            return True
     return False
 
 
@@ -290,11 +318,10 @@ def save(path, canvas, sheets, base, *, rig=None, recorded_lips=False,
     return dict(layers=model['total_layers'], frames=model['total_frames'],
                 shapes=sum(m['rank'] for m in meshes),
                 mesh_keys=sum(len(m['times'])//4 for m in meshes),
-                weights=sum(len(m['weights'])//2 for m in meshes), bytes=path.stat().st_size)
+                weights=sum(len(m['times'])//4 * m['rank'] for m in meshes), bytes=path.stat().st_size)
 
 
 def session(name, eye, clip='play'):
-    regions = dict(head=None, eye=None, face=None, bust=None, pant=None)
-    return dict(schema='nekomote.session', version=1,
-                session=dict(model=name, interaction=dict(eye=eye, regions=regions),
+    return dict(schema='nekomote.session', version=2,
+                session=dict(model=name, interaction=dict(eye=eye, regions=[]),
                              idle_timeline=clip, talk_max=5, reactions=[]))
