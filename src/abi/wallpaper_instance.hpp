@@ -126,8 +126,7 @@ class WallpaperInstance
     void finish_candidate_gpu(const application::CandidateCpu& candidate);
     void create_audio_device(const application::CandidateCpu& candidate);
     void apply_background(const std::filesystem::path& path, double fade_duration, int bg_index);
-    void draw_ui(float dt);
-    ui::Painter* painter();
+    void draw_ui(ui::Painter& painter, float dt);
     bool ui_captures_mouse();
     void handle_switch_poll();
     void handle_background_poll();

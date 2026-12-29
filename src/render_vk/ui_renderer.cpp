@@ -405,9 +405,10 @@ struct UiRenderer::Impl
     {
         if (required <= vbo.size)
             return;
-        vbo = create_mapped_buffer(ctx.device, ctx.physical_device,
-                                   std::max(required, std::size_t{1 << 20}),
-                                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        vbo = create_mapped_buffer(
+            ctx.device, ctx.physical_device,
+            std::max(required, std::min(vertices.capacity(), std::size_t{65536}) * sizeof(Vertex)),
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     }
 };
 
@@ -459,12 +460,15 @@ bool UiRenderer::init(const DeviceContext& ctx, int viewport_width, int viewport
             create_ui_pipeline(ctx.device, p.render_pass, p.layout, p.shaders[0], p.shaders[i + 1],
                                true, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_BLEND_FACTOR_SRC_ALPHA,
                                VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
-    p.vertices.reserve(65536);
-    p.draws.reserve(8192);
+    // Size the initial buffer for an open panel. Larger layouts grow
+    // with the CPU vertex array and reuse the high-water mark.
+    constexpr std::size_t kPanelVertices = 4096;
+    p.vertices.reserve(kPanelVertices);
+    p.draws.reserve(512);
     p.clips.reserve(16);
     p.text_vertices.reserve(8192);
     p.text_uvs.reserve(8192);
-    p.ensure_vertex_buffer(65536 * sizeof(Impl::Vertex));
+    p.ensure_vertex_buffer(kPanelVertices * sizeof(Impl::Vertex));
     p.initialized = true;
     impl_ = std::move(candidate);
     return true;

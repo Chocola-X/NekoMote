@@ -724,11 +724,6 @@ nekomote_error WallpaperInstance::render_frame()
 #if defined(NEKOMOTE_HAS_VULKAN)
     else
     {
-        if (!vk_target_set_)
-        {
-            set_error(NEKOMOTE_ERROR_RENDERER, "Vulkan target not set before render_frame");
-            return NEKOMOTE_ERROR_RENDERER;
-        }
         vk_renderer_->prepare_centered(controller_.current_instance()->frame(), w, h);
         if (in_crossfade)
             vk_previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
@@ -792,72 +787,45 @@ nekomote_error WallpaperInstance::render_ui(float dt)
         const auto icon_path = assets_dir_ / "icons" / "toggle.png";
         auto icon_image = std::filesystem::exists(icon_path) ? asset_io::load_png(icon_path)
                                                              : asset_io::ImageResult{};
-        if (icon_image.ok)
+        const auto init = [&](auto& renderer, const auto&... context) -> nekomote_error
         {
-            // hold until upload below
-        }
-        if (backend_ == WallpaperBackend::OpenGL)
-        {
-            ui_renderer_.reset();
-            if (!ui_renderer_.init(output_width_, output_height_))
+            renderer.reset();
+            if (!renderer.init(context..., output_width_, output_height_))
             {
-                ui_renderer_.reset();
+                renderer.reset();
                 set_error(NEKOMOTE_ERROR_RENDERER, "wallpaper UI renderer initialization failed");
                 return NEKOMOTE_ERROR_RENDERER;
             }
-            if (!ui_renderer_.init_font("", 36))
+            if (!renderer.init_font("", 36))
             {
-                auto detail = ui_renderer_.font()->last_error();
+                auto detail = renderer.font()->last_error();
                 if (detail.empty())
                     detail = "GPU font atlas creation failed";
-                ui_renderer_.reset();
+                renderer.reset();
                 set_error(NEKOMOTE_ERROR_RENDERER,
                           ("wallpaper UI font/atlas initialization failed: " + detail).c_str());
                 return NEKOMOTE_ERROR_RENDERER;
             }
-            ui_context_.init(&ui_renderer_);
+            ui_context_.init(&renderer);
             if (icon_image.ok)
             {
-                panel_.icon_texture = ui_renderer_.upload_icon(icon_image.image);
+                panel_.icon_texture = renderer.upload_icon(icon_image.image);
                 if (!panel_.icon_texture)
                 {
                     set_error(NEKOMOTE_ERROR_RENDERER, "wallpaper UI icon upload failed");
                     return NEKOMOTE_ERROR_RENDERER;
                 }
             }
-        }
+            return NEKOMOTE_OK;
+        };
 #if defined(NEKOMOTE_HAS_VULKAN)
-        else
-        {
-            vk_ui_renderer_.reset();
-            if (!vk_ui_renderer_.init(vk_ctx_, output_width_, output_height_))
-            {
-                vk_ui_renderer_.reset();
-                set_error(NEKOMOTE_ERROR_RENDERER, "wallpaper UI renderer initialization failed");
-                return NEKOMOTE_ERROR_RENDERER;
-            }
-            if (!vk_ui_renderer_.init_font("", 36))
-            {
-                auto detail = vk_ui_renderer_.font()->last_error();
-                if (detail.empty())
-                    detail = "GPU font atlas creation failed";
-                vk_ui_renderer_.reset();
-                set_error(NEKOMOTE_ERROR_RENDERER,
-                          ("wallpaper UI font/atlas initialization failed: " + detail).c_str());
-                return NEKOMOTE_ERROR_RENDERER;
-            }
-            ui_context_.init(&vk_ui_renderer_);
-            if (icon_image.ok)
-            {
-                panel_.icon_texture = vk_ui_renderer_.upload_icon(icon_image.image);
-                if (!panel_.icon_texture)
-                {
-                    set_error(NEKOMOTE_ERROR_RENDERER, "wallpaper UI icon upload failed");
-                    return NEKOMOTE_ERROR_RENDERER;
-                }
-            }
-        }
+        const auto status = backend_ == WallpaperBackend::Vulkan ? init(vk_ui_renderer_, vk_ctx_)
+                                                                 : init(ui_renderer_);
+#else
+        const auto status = init(ui_renderer_);
 #endif
+        if (status != NEKOMOTE_OK)
+            return status;
         if (!icon_image.ok && std::filesystem::exists(icon_path))
         {
             set_error(NEKOMOTE_ERROR_RENDERER, icon_image.error.c_str());
@@ -865,26 +833,23 @@ nekomote_error WallpaperInstance::render_ui(float dt)
         }
         panel_.ui_ready = true;
     }
-    if (backend_ == WallpaperBackend::OpenGL)
+    ui::Painter* painter = &ui_renderer_;
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (backend_ == WallpaperBackend::Vulkan)
+    {
+        vk_ui_renderer_.resize(output_width_, output_height_);
+        vk_ui_renderer_.set_render_target(vk_target_);
+        painter = &vk_ui_renderer_;
+    }
+    else
+#endif
     {
         ui_renderer_.resize(output_width_, output_height_);
         ui_renderer_.set_render_target(render_target_fbo_);
     }
-#if defined(NEKOMOTE_HAS_VULKAN)
-    else
-    {
-        if (!vk_target_set_)
-        {
-            set_error(NEKOMOTE_ERROR_RENDERER, "Vulkan target not set before render_ui");
-            return NEKOMOTE_ERROR_RENDERER;
-        }
-        vk_ui_renderer_.resize(output_width_, output_height_);
-        vk_ui_renderer_.set_render_target(vk_target_);
-    }
-#endif
     if (!panel_.text_ready)
     {
-        auto* font = painter()->font();
+        auto* font = painter->font();
         if (!ui::prepare_menu_text(*font, controller_.catalog()))
         {
             set_error(NEKOMOTE_ERROR_RENDERER,
@@ -894,22 +859,11 @@ nekomote_error WallpaperInstance::render_ui(float dt)
         panel_.text_ready = true;
     }
     const auto revision = controller_.current_instance()->frame().revision;
-    draw_ui(std::min(dt, .25f));
+    draw_ui(*painter, std::min(dt, .25f));
     presentation_dirty_ = presentation_dirty_ ||
                           ui::has_pending_animation(panel_.icon, panel_.sidebar) ||
                           controller_.current_instance()->frame().revision != revision;
     return NEKOMOTE_OK;
-}
-
-ui::Painter* WallpaperInstance::painter()
-{
-    if (backend_ == WallpaperBackend::OpenGL)
-        return &ui_renderer_;
-#if defined(NEKOMOTE_HAS_VULKAN)
-    if (backend_ == WallpaperBackend::Vulkan)
-        return &vk_ui_renderer_;
-#endif
-    return nullptr;
 }
 
 bool WallpaperInstance::ui_captures_mouse()
@@ -927,14 +881,12 @@ bool WallpaperInstance::ui_captures_mouse()
     return captured;
 }
 
-void WallpaperInstance::draw_ui(float dt)
+void WallpaperInstance::draw_ui(ui::Painter& painter, float dt)
 {
-    if (!panel_.ui_ready)
-        return;
     if (!panel_.sidebar.open)
         panel_.volume_dragging = false;
     ui_context_.begin_frame();
-    fps_overlay_.render(*painter(), controller_.config());
+    fps_overlay_.render(painter, controller_.config());
     if (ui_context_.toggle_icon(panel_.icon, panel_.icon_texture))
         panel_.sidebar.open = !panel_.sidebar.open;
     ui_context_.sidebar(panel_.sidebar, dt);
@@ -954,9 +906,8 @@ void WallpaperInstance::draw_ui(float dt)
         menu.muted = panel_.muted;
         menu.volume = panel_.volume;
         menu.volume_dragging = panel_.volume_dragging;
-        if (auto* p = painter())
-            ui::build_sidebar(ui_context_, *p, controller_.catalog(), controller_, menu,
-                              output_height_);
+        ui::build_sidebar(ui_context_, painter, controller_.catalog(), controller_, menu,
+                          output_height_);
         panel_.sidebar = menu.sidebar;
         panel_.fps_limit = menu.fps_limit;
         const bool muted_changed = panel_.muted != menu.muted;
@@ -978,7 +929,7 @@ void WallpaperInstance::draw_ui(float dt)
     }
     panel_.icon.position_reset = panel_.sidebar.position_reset = false;
     ui_context_.end_frame();
-    painter()->end_frame();
+    painter.end_frame();
 }
 
 nekomote_error WallpaperInstance::pointer_move(double x, double y,

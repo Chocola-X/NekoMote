@@ -1063,6 +1063,10 @@ TEST_CASE("Vulkan warmed model and UI frame paths reuse CPU allocations", "[gpu]
         f.vk->render(target, {});
         ui.set_render_target(target);
         ui.begin_frame();
+        // Exceed the initial vertex and draw capacities, then verify that
+        // both the grown buffers and the original font are reused.
+        for (int i = 0; i < 720; ++i)
+            ui.draw_solid_rect(2, 60, 4, 2, {i % 2 ? 1.f : 0.f, 0, 0, 1});
         ui.draw_text(0, 0, "Frame 123", 14, {1, 1, 1, 1});
         ui.push_clip_rect(0, 0, 64, 64);
         ui.draw_circle(32, 32, 12, {1, 0, 0, .5f}, {0, 0, 0, 0}, 0);
@@ -1092,6 +1096,7 @@ TEST_CASE("Vulkan warmed model and UI frame paths reuse CPU allocations", "[gpu]
     }
     REQUIRE(allocation_count == 0);
     const auto image = f.host.capture(64, 64);
+    REQUIRE(pixel(image, 3, 61)[0] == 255);
     REQUIRE(pixel(image, 32, 32)[3] > 0);
 }
 
