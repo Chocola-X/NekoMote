@@ -358,6 +358,7 @@ struct UiRenderer::Impl
         RectPC pc{};
         pc.params0[0] = static_cast<float>(width);
         pc.params0[1] = static_cast<float>(height);
+        pc.params3[3] = target.origin == TargetOrigin::TopLeft ? 1.f : -1.f;
         pc.params1[0] = fill.r;
         pc.params1[1] = fill.g;
         pc.params1[2] = fill.b;
@@ -579,6 +580,30 @@ void UiRenderer::end_frame()
         p.write_set(p.font_set, p.font_image.view);
         p.atlas_dirty = false;
     }
+    if (p.target.history)
+    {
+        // UI positions are already top-left output pixels. Include the actual
+        // glyph and shape vertices even when the active scissor is full-screen.
+        float l = static_cast<float>(p.width), t = static_cast<float>(p.height);
+        float r = 0, b = 0;
+        for (const auto& vertex : p.vertices)
+        {
+            l = std::min(l, vertex.x);
+            t = std::min(t, vertex.y);
+            r = std::max(r, vertex.x);
+            b = std::max(b, vertex.y);
+        }
+        const auto x = static_cast<int>(std::max(0.f, std::floor(l) - 1));
+        const auto y = static_cast<int>(std::max(0.f, std::floor(t) - 1));
+        const auto right =
+            static_cast<int>(std::min(static_cast<float>(p.width), std::ceil(r) + 1));
+        const auto bottom =
+            static_cast<int>(std::min(static_cast<float>(p.height), std::ceil(b) + 1));
+        if (right > x && bottom > y)
+            p.target.history->cover_ui(
+                {{x, y},
+                 {static_cast<std::uint32_t>(right - x), static_cast<std::uint32_t>(bottom - y)}});
+    }
     p.ensure_vertex_buffer(p.vertices.size() * sizeof(Impl::Vertex));
     std::memcpy(p.vbo.mapped_data, p.vertices.data(), p.vertices.size() * sizeof(Impl::Vertex));
     VkRenderPassBeginInfo begin{};
@@ -600,7 +625,9 @@ void UiRenderer::end_frame()
         if (!draw.clip.extent.width || !draw.clip.extent.height)
             continue;
         auto clip = draw.clip;
-        clip.offset.y = p.height - clip.offset.y - static_cast<std::int32_t>(clip.extent.height);
+        if (p.target.origin == TargetOrigin::BottomLeft)
+            clip.offset.y =
+                p.height - clip.offset.y - static_cast<std::int32_t>(clip.extent.height);
         vkCmdSetScissor(commands, 0, 1, &clip);
         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           p.pipelines[static_cast<std::size_t>(draw.kind)]);

@@ -32,7 +32,8 @@ Vulkan 分支创建原生 Xlib / Wayland `VkSurfaceKHR`，不初始化 GLX / EGL
 销毁之前释放。输入、resize、advance 都可能触发资源替换，因此先等待上一帧完成。
 退出或部分初始化失败时先停止设备工作，再依次销毁 wallpaper、Vulkan 宿主和原生输出。
 
-正常帧先绘制 RGBA8 中间图像，再经 GPU blit 呈现，没有 GPU→CPU 读回。
+本次历史验证先绘制 RGBA8 中间图像，再经 GPU blit 呈现，没有 GPU→CPU 读回。
+现行实现优先直绘交换链，见 [Vulkan 后端](vulkan-backend.md)。
 PPM/PNG 只在显式诊断中读回。X11 `--capture` 仅验离屏输出，另外用无 capture 的长驻
 进程和测试窗口像素验证真实 swapchain；layer-shell 即使 capture 也持续 present，
 以维持 Wayland 帧回调。两个壳均支持 `--ui-open`。

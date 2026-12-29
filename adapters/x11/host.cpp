@@ -534,7 +534,7 @@ void Host::Impl::initialize_wallpaper()
         context.device = vk_host_.device;
         context.graphics_queue = vk_host_.graphics_queue;
         context.graphics_queue_family = vk_host_.graphics_family;
-        context.color_format = VK_FORMAT_R8G8B8A8_UNORM;
+        context.color_format = vk_host_.color_format;
         wallpaper_ = nekomote_wallpaper_create_vk(context);
     }
     else
@@ -896,7 +896,7 @@ void Host::Impl::render()
         if (vk_host_c_begin_frame(&vk_host_, width_, height_, options_.capture.empty(), &target) !=
             0)
             throw std::runtime_error("cannot begin Vulkan frame");
-        check(nekomote_wallpaper_set_vk_target(wallpaper_, target), "set Vulkan target");
+        check(vk_host_c_bind_target(&vk_host_, wallpaper_, target), "set Vulkan target");
     }
 #endif
     check(nekomote_wallpaper_render_frame(wallpaper_), "render wallpaper");

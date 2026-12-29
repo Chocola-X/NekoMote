@@ -187,7 +187,8 @@ build/layer-shell/bin/nekomote_layer_shell --model /path/model.nkm \
 ```
 
 `--frames` 固定随机种子和 1/60 秒步长，强制静音与不保存；`--capture` 仅在该模式
-最后一帧执行一次诊断读回。PPM 统一为左上原点 RGB，Vulkan 的 straight RGBA
+最后一帧请求诊断读回。Vulkan 在提交呈现前读取，呈现成功后写入文件，
+交换链失效时丢弃读回结果并重试同一帧。PPM 统一为左上原点 RGB，Vulkan 的 straight RGBA
 按黑底合成，保持与 OpenGL RGB 读回相同的输出约定。不同初始尺寸的重启不代替
 运行中 resize/热插拔测试。Vulkan 可用 `NEKOMOTE_VK_VALIDATION=1` 显式启用
 Khronos validation layer；缺少该层时明确失败，不作为普通运行依赖。

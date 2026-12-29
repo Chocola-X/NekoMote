@@ -36,7 +36,9 @@ void main() {
     col.a *= pc.global_alpha;
     if (pc.use_mask != 0)
     {
-        vec3 m = texture(alpha_mask, gl_FragCoord.xy / pc.mask_output_size).rgb;
+        vec2 pixel = gl_FragCoord.xy;
+        if (pc.projection.y > 0.0) pixel.y = pc.mask_output_size.y - pixel.y;
+        vec3 m = texture(alpha_mask, pixel / pc.mask_output_size).rgb;
         int channel = abs(pc.use_mask);
         float coverage = channel == 1 ? m.g : (channel == 2 ? m.r : m.b);
         col.a *= pc.use_mask < 0 ? 1.0 - coverage : coverage;

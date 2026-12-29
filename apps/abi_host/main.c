@@ -33,7 +33,8 @@
 #include <vulkan/vulkan.h>
 #endif
 
-// clang-format off: glad must precede GLFW
+// glad must precede GLFW
+// clang-format off
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
 // clang-format on
@@ -680,7 +681,7 @@ int main(int argc, char** argv)
         ctx.device = vk_host.device;
         ctx.graphics_queue = vk_host.graphics_queue;
         ctx.graphics_queue_family = vk_host.graphics_family;
-        ctx.color_format = (int32_t)VK_FORMAT_R8G8B8A8_UNORM;
+        ctx.color_format = (int32_t)vk_host.color_format;
         wp = nekomote_wallpaper_create_vk(ctx);
     }
     else
@@ -788,7 +789,7 @@ int main(int argc, char** argv)
                 exit_code = 1;
                 break;
             }
-            if (!check("set_vk_target", nekomote_wallpaper_set_vk_target(wp, target)))
+            if (!check("set_vk_target", vk_host_c_bind_target(&vk_host, wp, target)))
             {
                 exit_code = 1;
                 break;

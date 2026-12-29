@@ -64,7 +64,7 @@ WallpaperInstance::WallpaperInstance(const render_vk::DeviceContext& ctx)
     controller_cfg_.audio = application::AudioMode::Disabled;
 }
 
-nekomote_error WallpaperInstance::set_vk_target(render_vk::Target target)
+nekomote_error WallpaperInstance::set_vk_target(render_vk::Target target, std::uint32_t image_age)
 {
     vk_target_set_ = false;
     if (backend_ != WallpaperBackend::Vulkan)
@@ -78,9 +78,9 @@ nekomote_error WallpaperInstance::set_vk_target(render_vk::Target target)
         set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid Vulkan target handles or output size");
         return NEKOMOTE_ERROR_INVALID_INPUT;
     }
-    if (!vk_target_set_ || vk_target_.framebuffer != target.framebuffer ||
-        vk_target_.width != target.width || vk_target_.height != target.height)
-        presentation_dirty_ = true;
+    if (target.origin == render_vk::TargetOrigin::TopLeft)
+        vk_history_.attach(target, image_age);
+    presentation_dirty_ = true;
     vk_target_ = target;
     vk_target_set_ = true;
     return NEKOMOTE_OK;

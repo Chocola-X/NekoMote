@@ -43,6 +43,7 @@ struct BlitConstants
 {
     float alpha;
     std::int32_t premultiplied;
+    std::int32_t top_left;
 };
 
 enum PipelineIndex
@@ -705,7 +706,8 @@ void Renderer::prepare(RenderFrame frame)
         frame.mask_commands.size() > p.mask_command_capacity ||
         frame.masks.size() > p.mask_capacity)
         throw std::runtime_error("frame exceeds reserved capacity");
-    p.coverage = render::validate_geometry(frame);
+    p.coverage = render::validate_geometry(frame, std::numeric_limits<std::uint32_t>::max(),
+                                           render::GeometryBounds::All);
     const auto validate = [&p, &frame](const DrawCommand& command)
     {
         if (!p.find_texture(command.texture) || command.first_index > frame.indices.size() ||
@@ -899,8 +901,46 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     if ((straight || grouped) && (!p.color_target.handle || p.output_width != target.width ||
                                   p.output_height != target.height))
         throw std::runtime_error("group composition requires explicit output resize");
+    const bool top_left = target.origin == TargetOrigin::TopLeft;
+    const auto target_clip = [&](Clip rect)
+    {
+        if (top_left)
+            rect.y = target.height - rect.y - rect.height;
+        return rect;
+    };
     const auto cmd = target.commands;
     const Clip full{0, 0, target.width, target.height};
+    const auto coverage = target_clip(clip(p.coverage, target, view));
+    const auto rect = [](Clip c)
+    {
+        return VkRect2D{
+            {c.x, c.y},
+            {static_cast<std::uint32_t>(c.width), static_cast<std::uint32_t>(c.height)}};
+    };
+    // A single revisioned, unmasked first layer can be replayed only where
+    // this image was covered. Other layers always draw in full and in order.
+    const bool restore_base = target.history && contents == TargetContents::Clear &&
+                              p.composition == ColorComposition::PremultipliedOver &&
+                              p.commands.size() == 1 && !p.commands.front().mask.valid() &&
+                              p.prepared_revision && p.prepared_producer;
+    SurfaceHistory::Regions restore{};
+    if (target.history)
+    {
+        if (restore_base)
+        {
+            const auto* texture = p.find_texture(p.commands.front().texture);
+            if (!texture)
+                throw std::runtime_error("prepared base texture is unavailable");
+            restore = target.history->restore(target, view, p.prepared_revision,
+                                              p.prepared_producer, texture->image);
+        }
+        else
+        {
+            if (contents == TargetContents::Clear)
+                restore = target.history->restore(target, {0, 0, 1, view.clear}, 0, {}, {});
+            target.history->cover_model(rect(coverage));
+        }
+    }
     Clip scissor{-1, -1, 0, 0};
     const auto set_scissor = [&](Clip clip)
     {
@@ -908,10 +948,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             clip.height == scissor.height)
             return;
         scissor = clip;
-        VkRect2D rect{
-            {clip.x, clip.y},
-            {static_cast<std::uint32_t>(clip.width), static_cast<std::uint32_t>(clip.height)}};
-        vkCmdSetScissor(cmd, 0, 1, &rect);
+        const auto area = rect(clip);
+        vkCmdSetScissor(cmd, 0, 1, &area);
     };
     const auto begin = [&](VkRenderPass pass, VkFramebuffer fb, int width, int height, Clip area,
                            bool clear, std::array<float, 4> rgba)
@@ -936,10 +974,30 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             VkClearAttachment attachment{};
             attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             std::copy(rgba.begin(), rgba.end(), attachment.clearValue.color.float32);
-            VkClearRect rect{};
-            rect.rect = info.renderArea;
-            rect.layerCount = 1;
-            vkCmdClearAttachments(cmd, 1, &attachment, 1, &rect);
+            VkClearRect rects[2]{{info.renderArea, 0, 1}, {info.renderArea, 0, 1}};
+            std::uint32_t count = 1;
+            if (target.history && fb == target.framebuffer)
+            {
+                count = 0;
+                for (auto region : restore)
+                    if (region.extent.width && region.extent.height)
+                        rects[count++] = {region, 0, 1};
+                if (!count)
+                    return;
+            }
+            // A single full-surface clear on RADV/Raven 22.3 leaves isolated
+            // bright edge pixels after blending on presentable BGRA images.
+            // Two disjoint rectangles still clear every pixel in one command.
+            if (top_left && fb == target.framebuffer && height > 1 && count == 1 &&
+                rects[0].rect.extent.width == info.renderArea.extent.width &&
+                rects[0].rect.extent.height == info.renderArea.extent.height)
+            {
+                rects[0].rect.extent.height /= 2;
+                rects[1].rect.extent.height -= rects[0].rect.extent.height;
+                rects[1].rect.offset.y += static_cast<std::int32_t>(rects[0].rect.extent.height);
+                count = 2;
+            }
+            vkCmdClearAttachments(cmd, 1, &attachment, count, rects);
         }
     };
     if (isolated)
@@ -968,7 +1026,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     pc.scale = view.scale;
     pc.flip_x = view.flip_x ? 1 : 0;
     pc.projection[0] = 2 / static_cast<float>(target.width);
-    pc.projection[1] = -2 / static_cast<float>(target.height);
+    const float y_scale = 2 / static_cast<float>(target.height);
+    const float color_y = top_left && !isolated ? y_scale : -y_scale;
+    pc.projection[1] = color_y;
     pc.mask_output_size[0] = static_cast<float>(target.width);
     pc.mask_output_size[1] = static_cast<float>(target.height);
     pc.global_alpha = isolated ? 1 : view.alpha;
@@ -1032,6 +1092,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 p.mask_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 begin(p.shared->mask_pass, p.mask_framebuffer, p.mask_target.width,
                       p.mask_target.height, mask_area(batch, p.mask_target), true, {});
+                // Reuse the same bottom-up mask and guard texels on both outputs.
+                pc.projection[1] = -y_scale;
                 pc.use_mask = 0;
                 for (const auto& entry : batch.slots())
                 {
@@ -1055,17 +1117,19 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 p.mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                pc.projection[1] = color_y;
                 begin(isolated ? p.shared->color_pass : p.shared->target_pass,
                       isolated ? p.color_framebuffer : target.framebuffer, target.width,
                       target.height, full, false, {});
             }
-            set_scissor(slot->content);
+            set_scissor(isolated ? slot->content : target_clip(slot->content));
             pc.mask_write = 0;
             pc.use_mask = p.masks[command.mask.value - 1].inverted ? -slot->channel : slot->channel;
         }
         else
         {
-            set_scissor(full);
+            if (!restore_base)
+                set_scissor(full);
             pc.use_mask = 0;
         }
         const auto* texture = p.find_texture(command.texture);
@@ -1081,7 +1145,21 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             pc.protection_pass = 0;
         }
         pc.premultiply = command.blend == BlendMode::Multiply || !straight ? 1 : 0;
-        draw_indexed(command, command.blend == BlendMode::Multiply ? multiply : over, set);
+        const auto pipeline = command.blend == BlendMode::Multiply ? multiply : over;
+        if (restore_base)
+        {
+            for (auto region : restore)
+            {
+                if (!region.extent.width || !region.extent.height)
+                    continue;
+                set_scissor({region.offset.x, region.offset.y,
+                             static_cast<int>(region.extent.width),
+                             static_cast<int>(region.extent.height)});
+                draw_indexed(command, pipeline, set);
+            }
+        }
+        else
+            draw_indexed(command, pipeline, set);
     }
     vkCmdEndRenderPass(cmd);
     if (isolated)
@@ -1091,13 +1169,13 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         p.color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         begin(p.shared->target_pass, target.framebuffer, target.width, target.height, full,
               contents == TargetContents::Clear, view.clear);
-        // Only the final composite can be cropped. Clear the requested target
-        // completely and keep two guard pixels around filtered edge texels.
-        set_scissor(straight ? clip(p.coverage, target, view) : full);
+        // Only the final composite can be cropped. Include two guard pixels
+        // around filtered edge texels in both the draw and the next restore.
+        set_scissor(coverage);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[kBlit]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 p.shared->blit_pipeline_layout, 0, 1, &p.blit_set, 0, nullptr);
-        const BlitConstants blit{view.alpha, grouped ? 1 : 0};
+        const BlitConstants blit{view.alpha, grouped ? 1 : 0, top_left ? 1 : 0};
         vkCmdPushConstants(cmd, p.shared->blit_pipeline_layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(blit), &blit);

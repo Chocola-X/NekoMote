@@ -23,6 +23,7 @@ static unsigned live_allocations;
 static void* allocations[16];
 static VkResult present_result;
 static unsigned present_calls;
+static unsigned destroyed_framebuffers, destroyed_views;
 static unsigned destroyed_surfaces, destroyed_swapchains, destroyed_semaphores;
 static int failures;
 static int multiple_devices;
@@ -58,6 +59,10 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroySwapchainKHR(VkDevice device, VkSwapc
                                                         const VkAllocationCallbacks* allocator);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroySemaphore(VkDevice device, VkSemaphore semaphore,
                                                      const VkAllocationCallbacks* allocator);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyImageView(VkDevice device, VkImageView view,
+                                                     const VkAllocationCallbacks* allocator);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer,
+                                                       const VkAllocationCallbacks* allocator);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     VkPhysicalDevice device, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* capabilities);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceSurfaceFormatsKHR(
@@ -208,6 +213,22 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroySemaphore(VkDevice device, VkSemaphor
     (void)allocator;
     ++destroyed_semaphores;
 }
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyImageView(VkDevice device, VkImageView view,
+                                                     const VkAllocationCallbacks* allocator)
+{
+    (void)device;
+    (void)view;
+    (void)allocator;
+    ++destroyed_views;
+}
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer,
+                                                       const VkAllocationCallbacks* allocator)
+{
+    (void)device;
+    (void)framebuffer;
+    (void)allocator;
+    ++destroyed_framebuffers;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     VkPhysicalDevice device, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* capabilities)
@@ -312,8 +333,8 @@ static void presentation_case(VkResult injected, int expected, int recreate)
 {
     reset(FAIL_NONE, 0);
     VkHostC host = {0};
-    VkSemaphore finished = VK_NULL_HANDLE;
-    host.swap_finished = &finished;
+    VkHostSwapImage image = {0};
+    host.swap_images = &image;
     host.present_frame = 1;
     present_result = injected;
     present_calls = 0;
@@ -345,6 +366,7 @@ static void pci_selection_case(const char* selector, uintptr_t expected)
 static void surface_replacement_case(enum Failure selected, int recording, int unsupported)
 {
     reset(selected, 0);
+    destroyed_framebuffers = destroyed_views = 0;
     destroyed_surfaces = destroyed_swapchains = destroyed_semaphores = 0;
     cannot_present = unsupported;
     VkHostC host = {0};
@@ -356,10 +378,14 @@ static void surface_replacement_case(enum Failure selected, int recording, int u
     host.output_image = (VkImage)(uintptr_t)6;
     host.recording = recording;
     host.pending = 1;
-    host.swap_finished = __wrap_calloc(1, sizeof(VkSemaphore));
-    host.swap_images = __wrap_calloc(1, sizeof(VkImage));
-    host.swap_finished[0] = (VkSemaphore)(uintptr_t)7;
-    host.swap_image_count = 1;
+    host.swap_images = __wrap_calloc(2, sizeof(VkHostSwapImage));
+    host.swap_images[0].finished = (VkSemaphore)(uintptr_t)7;
+    host.swap_images[0].view = (VkImageView)(uintptr_t)9;
+    host.swap_images[0].framebuffer = (VkFramebuffer)(uintptr_t)10;
+    // A partial second image has a semaphore and view but no framebuffer.
+    host.swap_images[1].finished = (VkSemaphore)(uintptr_t)11;
+    host.swap_images[1].view = (VkImageView)(uintptr_t)12;
+    host.swap_image_count = 2;
     const int success = selected == FAIL_NONE && !recording && !unsupported;
     expect(vk_host_c_replace_surface(&host, (VkSurfaceKHR)(uintptr_t)8) == (success ? 0 : -1),
            "replacement reports queue/idle/recording failures");
@@ -369,7 +395,9 @@ static void surface_replacement_case(enum Failure selected, int recording, int u
     expect(host.device == (VkDevice)(uintptr_t)2 && host.output_image == (VkImage)(uintptr_t)6,
            "replacement retains wallpaper device and target");
     expect(destroyed_swapchains == (success ? 1U : 0U) &&
-               destroyed_semaphores == (success ? 1U : 0U),
+               destroyed_semaphores == (success ? 2U : 0U) &&
+               destroyed_framebuffers == (success ? 1U : 0U) &&
+               destroyed_views == (success ? 2U : 0U),
            "only successful replacement retires presentation resources");
     if (success)
     {
@@ -384,7 +412,6 @@ static void surface_replacement_case(enum Failure selected, int recording, int u
     }
     else
     {
-        __wrap_free(host.swap_finished);
         __wrap_free(host.swap_images);
     }
     cannot_present = 0;

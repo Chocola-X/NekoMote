@@ -1,0 +1,102 @@
+#include <nekomote/render_vk/renderer.hpp>
+
+#include <algorithm>
+
+namespace nekomote::render_vk
+{
+namespace
+{
+bool empty(VkRect2D rect) noexcept
+{
+    return rect.extent.width == 0 || rect.extent.height == 0;
+}
+
+// All inputs are clipped to the framebuffer and have non-negative offsets.
+std::uint32_t right(VkRect2D rect) noexcept
+{
+    return static_cast<std::uint32_t>(rect.offset.x) + rect.extent.width;
+}
+std::uint32_t bottom(VkRect2D rect) noexcept
+{
+    return static_cast<std::uint32_t>(rect.offset.y) + rect.extent.height;
+}
+
+void include(VkRect2D& area, VkRect2D rect) noexcept
+{
+    if (empty(rect))
+        return;
+    if (empty(area))
+    {
+        area = rect;
+        return;
+    }
+    const auto x = std::min(area.offset.x, rect.offset.x);
+    const auto y = std::min(area.offset.y, rect.offset.y);
+    area = {{x, y},
+            {std::max(right(area), right(rect)) - static_cast<std::uint32_t>(x),
+             std::max(bottom(area), bottom(rect)) - static_cast<std::uint32_t>(y)}};
+}
+} // namespace
+
+void SurfaceHistory::attach(Target& target, std::uint32_t image_age) noexcept
+{
+    current_ = (current_ + 1) % frames_.size();
+    previous_ = image_age && image_age <= frames_.size()
+                    ? frames_[(current_ + frames_.size() - image_age) % frames_.size()]
+                    : Entry{};
+    // Without an initial Clear we cannot account for every pixel in this frame.
+    frames_[current_] = {};
+    target.history = this;
+}
+
+SurfaceHistory::Regions
+SurfaceHistory::restore(const Target& target, const View& base, std::uint64_t revision,
+                        const std::shared_ptr<const FrameProducer>& producer,
+                        const std::shared_ptr<const void>& image) noexcept
+{
+    const bool same = width_ == target.width && height_ == target.height && base_ == base &&
+                      revision_ == revision &&
+                      (!revision || (producer_.lock() == producer && image_.lock() == image));
+    if (!same)
+    {
+        width_ = target.width;
+        height_ = target.height;
+        base_ = base;
+        revision_ = revision;
+        producer_ = producer;
+        image_ = image;
+        // A changed base invalidates every image, including the ones that
+        // were not reacquired during a fade. Never keep old textures alive.
+        frames_ = {};
+    }
+    frames_[current_] = {target.framebuffer, {}};
+    auto previous = previous_;
+    previous_ = {};
+    if (!same || previous.framebuffer != target.framebuffer)
+        return {VkRect2D{{0, 0},
+                         {static_cast<std::uint32_t>(target.width),
+                          static_cast<std::uint32_t>(target.height)}},
+                VkRect2D{}};
+    auto& model = previous.regions[0];
+    auto& ui = previous.regions[1];
+    // A translucent base must not be drawn twice at the intersection.
+    if (static_cast<std::uint32_t>(model.offset.x) < right(ui) &&
+        static_cast<std::uint32_t>(ui.offset.x) < right(model) &&
+        static_cast<std::uint32_t>(model.offset.y) < bottom(ui) &&
+        static_cast<std::uint32_t>(ui.offset.y) < bottom(model))
+    {
+        include(model, ui);
+        ui = {};
+    }
+    return previous.regions;
+}
+
+void SurfaceHistory::cover_model(VkRect2D rect) noexcept
+{
+    include(frames_[current_].regions[0], rect);
+}
+void SurfaceHistory::cover_ui(VkRect2D rect) noexcept
+{
+    include(frames_[current_].regions[1], rect);
+}
+} // namespace nekomote::render_vk

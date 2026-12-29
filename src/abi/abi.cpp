@@ -1471,9 +1471,10 @@ extern "C"
             set_error(NEKOMOTE_ERROR_INVALID_INPUT, "null Vulkan device context member");
             return nullptr;
         }
-        if (ctx.color_format != 37)
+        if (ctx.color_format != 37 && ctx.color_format != 44)
         {
-            set_error(NEKOMOTE_ERROR_INVALID_INPUT, "Vulkan target requires RGBA8 UNORM (37)");
+            set_error(NEKOMOTE_ERROR_INVALID_INPUT,
+                      "Vulkan target requires RGBA8 (37) or BGRA8 (44) UNORM");
             return nullptr;
         }
         try
@@ -1512,8 +1513,14 @@ extern "C"
         }
     }
 
-    nekomote_error nekomote_wallpaper_set_vk_target(nekomote_wallpaper* wp,
-                                                    nekomote_vk_target target)
+    enum class TargetRows
+    {
+        BottomFirst,
+        TopFirst
+    };
+
+    static nekomote_error bind_vk_target(nekomote_wallpaper* wp, nekomote_vk_target target,
+                                         TargetRows rows, uint32_t image_age)
     {
         if (!wp || !wp->instance)
         {
@@ -1526,12 +1533,30 @@ extern "C"
         vk_target.framebuffer = static_cast<VkFramebuffer>(target.framebuffer);
         vk_target.width = target.width;
         vk_target.height = target.height;
-        return wallpaper_call([&] { return wp->instance->set_vk_target(vk_target); });
+        vk_target.origin = rows == TargetRows::TopFirst
+                               ? nekomote::render_vk::TargetOrigin::TopLeft
+                               : nekomote::render_vk::TargetOrigin::BottomLeft;
+        return wallpaper_call([&] { return wp->instance->set_vk_target(vk_target, image_age); });
 #else
         (void)target;
+        (void)rows;
+        (void)image_age;
         set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan backend not built");
         return NEKOMOTE_ERROR_UNSUPPORTED;
 #endif
+    }
+
+    nekomote_error nekomote_wallpaper_set_vk_target(nekomote_wallpaper* wp,
+                                                    nekomote_vk_target target)
+    {
+        return bind_vk_target(wp, target, TargetRows::BottomFirst, 0);
+    }
+
+    nekomote_error nekomote_wallpaper_set_vk_surface_target(nekomote_wallpaper* wp,
+                                                            nekomote_vk_target target,
+                                                            uint32_t image_age)
+    {
+        return bind_vk_target(wp, target, TargetRows::TopFirst, image_age);
     }
 
     nekomote_error nekomote_wallpaper_set_config_path(nekomote_wallpaper* wp, const char* path)

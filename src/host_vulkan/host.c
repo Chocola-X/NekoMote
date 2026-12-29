@@ -50,7 +50,8 @@ static void record_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old
             src_access = VK_ACCESS_TRANSFER_WRITE_BIT;
             break;
         case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
-            src_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+            /* The acquire semaphore covers the layout transition. */
+            src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
             break;
         default:
             break;
@@ -89,7 +90,33 @@ static void record_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old
     vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-static int create_output_image(VkHostC* h, int w, int hgt)
+static int create_framebuffer(VkHostC* h, VkImage image, uint32_t width, uint32_t height,
+                              VkImageView* output_view, VkFramebuffer* framebuffer)
+{
+    VkImageViewCreateInfo view = {0};
+    view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view.image = image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = h->color_format;
+    view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view.subresourceRange.levelCount = 1;
+    view.subresourceRange.layerCount = 1;
+    VK_CHECK(vkCreateImageView(h->device, &view, NULL, output_view), "create output view");
+
+    VkFramebufferCreateInfo fb = {0};
+    fb.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fb.renderPass = h->render_pass;
+    fb.attachmentCount = 1;
+    fb.pAttachments = output_view;
+    fb.width = width;
+    fb.height = height;
+    fb.layers = 1;
+    VK_CHECK(vkCreateFramebuffer(h->device, &fb, NULL, framebuffer), "create framebuffer");
+
+    return 0;
+}
+
+static void destroy_output(VkHostC* h)
 {
     if (h->framebuffer)
         vkDestroyFramebuffer(h->device, h->framebuffer, NULL);
@@ -105,10 +132,16 @@ static int create_output_image(VkHostC* h, int w, int hgt)
     h->output_image = VK_NULL_HANDLE;
     h->output_memory = VK_NULL_HANDLE;
 
+    h->output_w = h->output_h = 0;
+}
+
+static int create_output_image(VkHostC* h, int w, int hgt)
+{
+    destroy_output(h);
     VkImageCreateInfo img = {0};
     img.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     img.imageType = VK_IMAGE_TYPE_2D;
-    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.format = h->color_format;
     img.extent.width = (uint32_t)w;
     img.extent.height = (uint32_t)hgt;
     img.extent.depth = 1;
@@ -134,26 +167,9 @@ static int create_output_image(VkHostC* h, int w, int hgt)
     VK_CHECK(vkAllocateMemory(h->device, &alloc, NULL, &h->output_memory), "alloc output memory");
     VK_CHECK(vkBindImageMemory(h->device, h->output_image, h->output_memory, 0), "bind output");
 
-    VkImageViewCreateInfo view = {0};
-    view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    view.image = h->output_image;
-    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view.format = VK_FORMAT_R8G8B8A8_UNORM;
-    view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    view.subresourceRange.levelCount = 1;
-    view.subresourceRange.layerCount = 1;
-    VK_CHECK(vkCreateImageView(h->device, &view, NULL, &h->output_view), "create output view");
-
-    VkFramebufferCreateInfo fb = {0};
-    fb.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fb.renderPass = h->render_pass;
-    fb.attachmentCount = 1;
-    fb.pAttachments = &h->output_view;
-    fb.width = (uint32_t)w;
-    fb.height = (uint32_t)hgt;
-    fb.layers = 1;
-    VK_CHECK(vkCreateFramebuffer(h->device, &fb, NULL, &h->framebuffer), "create framebuffer");
-
+    if (create_framebuffer(h, h->output_image, (uint32_t)w, (uint32_t)hgt, &h->output_view,
+                           &h->framebuffer) != 0)
+        return -1;
     h->output_w = w;
     h->output_h = hgt;
     h->output_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -163,16 +179,95 @@ static int create_output_image(VkHostC* h, int w, int hgt)
 static void destroy_swapchain(VkHostC* h)
 {
     for (uint32_t i = 0; i < h->swap_image_count; ++i)
-        if (h->swap_finished[i])
-            vkDestroySemaphore(h->device, h->swap_finished[i], NULL);
-    free(h->swap_finished);
-    h->swap_finished = NULL;
+    {
+        VkHostSwapImage* image = &h->swap_images[i];
+        if (image->framebuffer)
+            vkDestroyFramebuffer(h->device, image->framebuffer, NULL);
+        if (image->view)
+            vkDestroyImageView(h->device, image->view, NULL);
+        if (image->finished)
+            vkDestroySemaphore(h->device, image->finished, NULL);
+    }
     free(h->swap_images);
     h->swap_images = NULL;
     h->swap_image_count = 0;
+    h->present_count = 0;
+    h->image_age = 0;
+    h->direct = h->readable = h->direct_frame = 0;
     if (h->swapchain)
         vkDestroySwapchainKHR(h->device, h->swapchain, NULL);
     h->swapchain = VK_NULL_HANDLE;
+}
+
+static int surface_format(VkHostC* h, VkSurfaceFormatKHR* result)
+{
+    uint32_t n = 0;
+    VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(h->physical_device, h->surface, &n, NULL),
+             "query surface formats");
+    if (!n)
+    {
+        fprintf(stderr, "[host_vulkan] no surface formats\n");
+        return -1;
+    }
+    VkSurfaceFormatKHR* formats = malloc(sizeof(VkSurfaceFormatKHR) * n);
+    if (!formats)
+    {
+        fprintf(stderr, "[host_vulkan] alloc failed: surface formats\n");
+        return -1;
+    }
+    const VkResult read_formats =
+        vkGetPhysicalDeviceSurfaceFormatsKHR(h->physical_device, h->surface, &n, formats);
+    if (read_formats != VK_SUCCESS || !n)
+    {
+        free(formats);
+        fprintf(stderr, "[host_vulkan] read surface formats: VkResult %d\n", (int)read_formats);
+        return -1;
+    }
+    VkSurfaceFormatKHR selected = formats[0];
+    for (uint32_t i = 0; i < n; ++i)
+        if (formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
+            formats[i].format == VK_FORMAT_R8G8B8A8_UNORM)
+        {
+            selected = formats[i];
+            if (!h->color_format || selected.format == h->color_format)
+                break;
+        }
+    free(formats);
+    if (selected.format == VK_FORMAT_UNDEFINED)
+        selected.format = h->color_format ? h->color_format : VK_FORMAT_B8G8R8A8_UNORM;
+    if (selected.format != VK_FORMAT_B8G8R8A8_UNORM && selected.format != VK_FORMAT_R8G8B8A8_UNORM)
+    {
+        fprintf(stderr, "[host_vulkan] no UNORM presentation format\n");
+        return -1;
+    }
+    *result = selected;
+    return 0;
+}
+
+static int supports_immediate(VkHostC* h)
+{
+    uint32_t count = 0;
+    VK_CHECK(
+        vkGetPhysicalDeviceSurfacePresentModesKHR(h->physical_device, h->surface, &count, NULL),
+        "query measurement present modes");
+    VkPresentModeKHR* modes = calloc(count, sizeof(*modes));
+    if (!modes)
+        return -1;
+    const VkResult r =
+        vkGetPhysicalDeviceSurfacePresentModesKHR(h->physical_device, h->surface, &count, modes);
+    int found = 0;
+    if (r == VK_SUCCESS)
+        for (uint32_t i = 0; i < count; ++i)
+            if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
+                found = 1;
+    free(modes);
+    if (!found)
+    {
+        fprintf(stderr, "[host_vulkan] measurement requires IMMEDIATE presentation (VkResult %d)\n",
+                (int)r);
+        return -1;
+    }
+    return 0;
 }
 
 static int create_swapchain(VkHostC* h, int w, int hgt)
@@ -185,11 +280,6 @@ static int create_swapchain(VkHostC* h, int w, int hgt)
     VkSurfaceCapabilitiesKHR caps;
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(h->physical_device, h->surface, &caps),
              "query surface caps");
-    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
-    {
-        fprintf(stderr, "[host_vulkan] surface cannot accept blit\n");
-        return -1;
-    }
     h->extent = caps.currentExtent;
     if (h->extent.width == 0xFFFFFFFF || h->extent.height == 0xFFFFFFFF)
     {
@@ -210,56 +300,29 @@ static int create_swapchain(VkHostC* h, int w, int hgt)
         return -1;
     }
 
-    uint32_t n = 0;
-    VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(h->physical_device, h->surface, &n, NULL),
-             "query surface formats");
-    if (!n)
-    {
-        fprintf(stderr, "[host_vulkan] no surface formats\n");
+    VkSurfaceFormatKHR selected;
+    if (surface_format(h, &selected) != 0)
         return -1;
-    }
-    VkSurfaceFormatKHR* formats = malloc(sizeof(VkSurfaceFormatKHR) * n);
-    if (!formats)
-    {
-        fprintf(stderr, "[host_vulkan] alloc failed: surface formats\n");
-        return -1;
-    }
-    const VkResult read_formats =
-        vkGetPhysicalDeviceSurfaceFormatsKHR(h->physical_device, h->surface, &n, formats);
-    if (read_formats != VK_SUCCESS)
-    {
-        free(formats);
-        fprintf(stderr, "[host_vulkan] read surface formats: VkResult %d\n", (int)read_formats);
-        return -1;
-    }
-    VkSurfaceFormatKHR selected = formats[0];
-    for (uint32_t i = 0; i < n; ++i)
-        if (formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
-            formats[i].format == VK_FORMAT_R8G8B8A8_UNORM)
-        {
-            selected = formats[i];
-            break;
-        }
-    free(formats);
-    if (selected.format == VK_FORMAT_UNDEFINED)
-        selected.format = VK_FORMAT_B8G8R8A8_UNORM;
-    if (selected.format != VK_FORMAT_B8G8R8A8_UNORM && selected.format != VK_FORMAT_R8G8B8A8_UNORM)
-    {
-        fprintf(stderr, "[host_vulkan] no UNORM presentation format\n");
-        return -1;
-    }
-    VkFormatProperties source_props, dest_props;
-    vkGetPhysicalDeviceFormatProperties(h->physical_device, VK_FORMAT_R8G8B8A8_UNORM,
-                                        &source_props);
-    vkGetPhysicalDeviceFormatProperties(h->physical_device, selected.format, &dest_props);
-    if (!(source_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
-        !(dest_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
-    {
-        fprintf(stderr, "[host_vulkan] no GPU presentation blit support\n");
-        return -1;
-    }
-    h->surface_format = selected.format;
 
+    /* Keep the renderer's attachment format across resize and surface
+     * replacement. Only a mismatched surface or extent needs a scaled blit. */
+    h->readable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    h->direct = (!h->capture_presentation || h->readable) && selected.format == h->color_format &&
+                h->extent.width == (uint32_t)w && h->extent.height == (uint32_t)hgt &&
+                (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if (!h->direct)
+    {
+        VkFormatProperties src, dst;
+        vkGetPhysicalDeviceFormatProperties(h->physical_device, h->color_format, &src);
+        vkGetPhysicalDeviceFormatProperties(h->physical_device, selected.format, &dst);
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+            !(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+            !(dst.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+        {
+            fprintf(stderr, "[host_vulkan] cannot scale or convert presentation image\n");
+            return -1;
+        }
+    }
     uint32_t image_count = caps.minImageCount < 2 ? 2 : caps.minImageCount;
     if (caps.maxImageCount)
         image_count = image_count > caps.maxImageCount ? caps.maxImageCount : image_count;
@@ -272,7 +335,10 @@ static int create_swapchain(VkHostC* h, int w, int hgt)
     info.imageColorSpace = selected.colorSpace;
     info.imageExtent = h->extent;
     info.imageArrayLayers = 1;
-    info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.imageUsage =
+        h->direct ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (h->direct && h->readable)
+        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
     const VkCompositeAlphaFlagBitsKHR alpha_modes[] = {
@@ -284,34 +350,41 @@ static int create_swapchain(VkHostC* h, int w, int hgt)
             info.compositeAlpha = alpha_modes[i];
             break;
         }
-    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    info.clipped = VK_TRUE;
+    if (h->measure_immediate && supports_immediate(h) != 0)
+        return -1;
+    info.presentMode =
+        h->measure_immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    /* Preserve even occluded pixels for the next acquisition and diagnostics. */
+    info.clipped = VK_FALSE;
     VK_CHECK(vkCreateSwapchainKHR(h->device, &info, NULL, &h->swapchain), "create swapchain");
 
+    uint32_t n = 0;
     VK_CHECK(vkGetSwapchainImagesKHR(h->device, h->swapchain, &n, NULL), "query swap images");
-    h->swap_images = malloc(sizeof(VkImage) * n);
+    if (!n)
+        return -1;
+    h->swap_images = calloc(n, sizeof(*h->swap_images));
     if (!h->swap_images)
-    {
-        fprintf(stderr, "[host_vulkan] alloc failed: swapchain images\n");
         return -1;
-    }
-    VK_CHECK(vkGetSwapchainImagesKHR(h->device, h->swapchain, &n, h->swap_images),
-             "read swap images");
-    h->swap_finished = calloc(n, sizeof(VkSemaphore));
-    if (!h->swap_finished)
-    {
-        fprintf(stderr, "[host_vulkan] alloc failed: swap semaphores\n");
-        free(h->swap_images);
-        h->swap_images = NULL;
+    VkImage* handles = calloc(n, sizeof(*handles));
+    if (!handles)
         return -1;
-    }
+    const VkResult read = vkGetSwapchainImagesKHR(h->device, h->swapchain, &n, handles);
+    if (read == VK_SUCCESS)
+        for (uint32_t i = 0; i < n; ++i)
+            h->swap_images[i].image = handles[i];
+    free(handles);
+    VK_CHECK(read, "read swap images");
     h->swap_image_count = n;
     for (uint32_t i = 0; i < n; ++i)
     {
+        VkHostSwapImage* image = &h->swap_images[i];
         VkSemaphoreCreateInfo sem = {0};
         sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        VK_CHECK(vkCreateSemaphore(h->device, &sem, NULL, &h->swap_finished[i]),
+        VK_CHECK(vkCreateSemaphore(h->device, &sem, NULL, &image->finished),
                  "create swap semaphore");
+        if (h->direct && create_framebuffer(h, image->image, h->extent.width, h->extent.height,
+                                            &image->view, &image->framebuffer) != 0)
+            return -1;
     }
     h->requested_w = w;
     h->requested_h = hgt;
@@ -397,10 +470,13 @@ static int valid_pci(const char* selector)
 
 int vk_host_c_create_instance(VkHostC* h, const char** extensions, uint32_t ext_count)
 {
-    const char* validation = getenv("NEKOMOTE_VK_VALIDATION");
-    const int enable_validation = validation && strcmp(validation, "1") == 0;
+    const char* validation = h && h->validation == VK_HOST_VALIDATION_ENVIRONMENT
+                                 ? getenv("NEKOMOTE_VK_VALIDATION")
+                                 : NULL;
+    const int enable_validation = (h && h->validation == VK_HOST_VALIDATION_REQUIRED) ||
+                                  (validation && strcmp(validation, "1") == 0);
     if (!h || h->instance || (ext_count && !extensions) || ext_count > UINT32_MAX - 2 ||
-        (validation && *validation && strcmp(validation, "0") && !enable_validation))
+        (validation && *validation && strcmp(validation, "0") && strcmp(validation, "1")))
     {
         fprintf(stderr, "[host_vulkan] invalid instance input or NEKOMOTE_VK_VALIDATION (0|1)\n");
         return -1;
@@ -588,6 +664,10 @@ cleanup:
 
 int vk_host_c_create_device(VkHostC* h)
 {
+    VkSurfaceFormatKHR selected;
+    if (surface_format(h, &selected) != 0)
+        return -1;
+    h->color_format = selected.format;
     float priority = 1;
     VkDeviceQueueCreateInfo queue = {0};
     queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -626,9 +706,9 @@ int vk_host_c_create_device(VkHostC* h)
     sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     VK_CHECK(vkCreateSemaphore(h->device, &sem, NULL, &h->acquired), "create acquire semaphore");
 
-    /* Render pass for RGBA8 UNORM, LOAD/STORE, compatible with render_vk::Renderer */
+    /* Single LOAD/STORE attachment compatible with render_vk::Renderer. */
     VkAttachmentDescription attachment = {0};
-    attachment.format = VK_FORMAT_R8G8B8A8_UNORM;
+    attachment.format = h->color_format;
     attachment.samples = VK_SAMPLE_COUNT_1_BIT;
     attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -669,7 +749,8 @@ int vk_host_c_create_device(VkHostC* h)
 
 int vk_host_c_replace_surface(VkHostC* h, VkSurfaceKHR replacement)
 {
-    if (h->recording || !h->device || (replacement && replacement == h->surface))
+    if (h->recording || h->present_frame || !h->device ||
+        (replacement && replacement == h->surface))
     {
         fprintf(stderr, "[host_vulkan] replace surface requires an initialized, idle host\n");
         if (replacement && replacement != h->surface)
@@ -717,13 +798,24 @@ int vk_host_c_wait_ready(VkHostC* h)
     return 0;
 }
 
+static int begin_commands(VkHostC* h)
+{
+    VK_CHECK(vkResetCommandBuffer(h->commands, 0), "reset commands");
+    VkCommandBufferBeginInfo begin = {0};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(h->commands, &begin), "begin commands");
+    h->recording = 1;
+    return 0;
+}
+
 int vk_host_c_begin_frame(VkHostC* h, int w, int hgt, int present, nekomote_vk_target* out_target)
 {
     if (vk_host_c_wait_ready(h) != 0)
         return -1;
-    if (h->recording)
+    if (h->recording || h->present_frame)
     {
-        fprintf(stderr, "[host_vulkan] frame already recording\n");
+        fprintf(stderr, "[host_vulkan] frame already recording or awaiting presentation\n");
         return -1;
     }
     if (!out_target || w <= 0 || hgt <= 0 || (present && !h->surface))
@@ -734,11 +826,6 @@ int vk_host_c_begin_frame(VkHostC* h, int w, int hgt, int present, nekomote_vk_t
     if (present && (h->recreate || !h->swapchain || w != h->requested_w || hgt != h->requested_h))
     {
         if (create_swapchain(h, w, hgt) != 0)
-            return -1;
-    }
-    if (h->output_w != w || h->output_h != hgt)
-    {
-        if (create_output_image(h, w, hgt) != 0)
             return -1;
     }
     h->present_frame = present;
@@ -761,21 +848,66 @@ int vk_host_c_begin_frame(VkHostC* h, int w, int hgt, int present, nekomote_vk_t
             return -1;
         }
     }
-    VK_CHECK(vkResetCommandBuffer(h->commands, 0), "reset commands");
-    VkCommandBufferBeginInfo begin = {0};
-    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    VK_CHECK(vkBeginCommandBuffer(h->commands, &begin), "begin commands");
-    record_barrier(h->commands, h->output_image, h->output_layout,
-                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    h->output_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    h->recording = 1;
+    h->direct_frame = present && h->direct;
+    if (h->direct_frame)
+    {
+        if (h->output_image)
+            destroy_output(h);
+    }
+    else if ((h->output_w != w || h->output_h != hgt) && create_output_image(h, w, hgt) != 0)
+        return -1;
+    if (begin_commands(h) != 0)
+        return -1;
 
     out_target->commands = h->commands;
-    out_target->framebuffer = h->framebuffer;
+    if (h->direct_frame)
+    {
+        const VkHostSwapImage* image = &h->swap_images[h->image_index];
+        const uint64_t age = h->present_count + 1 - image->last_present;
+        h->image_age = image->last_present && age <= UINT32_MAX ? (uint32_t)age : 0;
+        record_barrier(h->commands, image->image,
+                       h->image_age ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        out_target->framebuffer = image->framebuffer;
+    }
+    else
+    {
+        record_barrier(h->commands, h->output_image, h->output_layout,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        h->output_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        out_target->framebuffer = h->framebuffer;
+    }
     out_target->width = w;
     out_target->height = hgt;
     return 0;
+}
+
+static void blit_to_surface(VkHostC* h, VkImage swap_image)
+{
+    record_barrier(h->commands, h->output_image, h->output_layout,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+    record_barrier(h->commands, swap_image, VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit blit = {0};
+    blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.srcSubresource.layerCount = 1;
+    blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.dstSubresource.layerCount = 1;
+    blit.srcOffsets[0].x = 0;
+    blit.srcOffsets[0].y = h->output_h;
+    blit.srcOffsets[1].x = h->output_w;
+    blit.srcOffsets[1].y = 0;
+    blit.srcOffsets[1].z = 1;
+    blit.dstOffsets[1].x = (int32_t)h->extent.width;
+    blit.dstOffsets[1].y = (int32_t)h->extent.height;
+    blit.dstOffsets[1].z = 1;
+    vkCmdBlitImage(h->commands, h->output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    record_barrier(h->commands, swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    record_barrier(h->commands, h->output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
 static int submit(VkHostC* h)
@@ -785,34 +917,16 @@ static int submit(VkHostC* h)
     VkSemaphore finished = VK_NULL_HANDLE;
     if (h->present_frame)
     {
-        finished = h->swap_finished[h->image_index];
-        record_barrier(h->commands, h->output_image, h->output_layout,
-                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        VkImage swap_image = h->swap_images[h->image_index];
-        record_barrier(h->commands, swap_image, VK_IMAGE_LAYOUT_UNDEFINED,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkImageBlit blit = {0};
-        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        blit.srcSubresource.layerCount = 1;
-        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        blit.dstSubresource.layerCount = 1;
-        blit.srcOffsets[0].x = 0;
-        blit.srcOffsets[0].y = h->output_h;
-        blit.srcOffsets[1].x = h->output_w;
-        blit.srcOffsets[1].y = 0;
-        blit.srcOffsets[1].z = 1;
-        blit.dstOffsets[1].x = (int32_t)h->extent.width;
-        blit.dstOffsets[1].y = (int32_t)h->extent.height;
-        blit.dstOffsets[1].z = 1;
-        vkCmdBlitImage(h->commands, h->output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                       VK_FILTER_NEAREST);
-        record_barrier(h->commands, swap_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        record_barrier(h->commands, h->output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const VkHostSwapImage* image = &h->swap_images[h->image_index];
+        finished = image->finished;
+        if (h->direct_frame)
+            record_barrier(h->commands, image->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        else
+            blit_to_surface(h, image->image);
     }
     VK_CHECK(vkEndCommandBuffer(h->commands), "end commands");
+    /* The initial layout transition also waits for acquisition. */
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     VkSubmitInfo si = {0};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -839,7 +953,7 @@ int vk_host_c_present(VkHostC* h)
         return -1;
     if (!h->present_frame)
         return 0;
-    VkSemaphore finished = h->swap_finished[h->image_index];
+    VkSemaphore finished = h->swap_images[h->image_index].finished;
     VkPresentInfoKHR pi = {0};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pi.waitSemaphoreCount = 1;
@@ -861,27 +975,32 @@ int vk_host_c_present(VkHostC* h)
         fprintf(stderr, "[host_vulkan] present: VkResult %d\n", (int)r);
         return -1;
     }
+    if (h->direct_frame)
+        h->swap_images[h->image_index].last_present = ++h->present_count;
     h->present_frame = 0;
     return 0;
 }
 
 int vk_host_c_capture(VkHostC* h, int w, int hgt, uint8_t* pixels)
 {
-    if (!pixels || w <= 0 || hgt <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)hgt ||
-        w != h->output_w || hgt != h->output_h)
+    const int width = h->direct_frame ? h->requested_w : h->output_w;
+    const int height = h->direct_frame ? h->requested_h : h->output_h;
+    if (!pixels || w <= 0 || hgt <= 0 || (size_t)w > SIZE_MAX / 4 / (size_t)hgt || w != width ||
+        hgt != height)
     {
         fprintf(stderr, "[host_vulkan] capture size mismatch\n");
         return -1;
     }
-    if (submit(h) != 0)
+    if (h->direct_frame && (!h->recording || !h->readable))
+    {
+        fprintf(stderr, "[host_vulkan] need a recording, readable swapchain for capture\n");
         return -1;
+    }
     if (vk_host_c_wait_ready(h) != 0)
         return -1;
-
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
+
     int submitted = 0;
     int result = -1;
 #define CAPTURE_CHECK(op, msg)                                                                     \
@@ -915,52 +1034,50 @@ int vk_host_c_capture(VkHostC* h, int w, int hgt, uint8_t* pixels)
     CAPTURE_CHECK(vkAllocateMemory(h->device, &ai, NULL, &mem), "alloc capture memory");
     CAPTURE_CHECK(vkBindBufferMemory(h->device, buffer, mem, 0), "bind capture buffer");
 
-    VkCommandBufferAllocateInfo ca = {0};
-    ca.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ca.commandPool = h->command_pool;
-    ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ca.commandBufferCount = 1;
-    CAPTURE_CHECK(vkAllocateCommandBuffers(h->device, &ca, &cmd), "alloc capture commands");
-    VkCommandBufferBeginInfo cb = {0};
-    cb.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    CAPTURE_CHECK(vkBeginCommandBuffer(cmd, &cb), "begin capture commands");
-    record_barrier(cmd, h->output_image, h->output_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    /* Append before the presentation transition, or use the idle frame
+     * command buffer when reading an already submitted offscreen frame. */
+    if (!h->recording && begin_commands(h) != 0)
+        goto cleanup;
+    const VkImage image = h->direct_frame ? h->swap_images[h->image_index].image : h->output_image;
+    record_barrier(h->commands, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy copy = {0};
     copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     copy.imageSubresource.layerCount = 1;
     copy.imageExtent.width = (uint32_t)w;
     copy.imageExtent.height = (uint32_t)hgt;
     copy.imageExtent.depth = 1;
-    vkCmdCopyImageToBuffer(cmd, h->output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
+    vkCmdCopyImageToBuffer(h->commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1,
                            &copy);
-    record_barrier(cmd, h->output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    record_barrier(h->commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    CAPTURE_CHECK(vkEndCommandBuffer(cmd), "end capture commands");
-    VkSubmitInfo si = {0};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    VkFenceCreateInfo fi = {0};
-    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    CAPTURE_CHECK(vkCreateFence(h->device, &fi, NULL, &fence), "create capture fence");
-    CAPTURE_CHECK(vkQueueSubmit(h->graphics_queue, 1, &si, fence), "submit capture");
+    if (submit(h) != 0)
+        goto cleanup;
     submitted = 1;
-    CAPTURE_CHECK(vkWaitForFences(h->device, 1, &fence, VK_TRUE, GPU_WAIT_NS), "wait capture");
+    if (vk_host_c_wait_ready(h) != 0)
+        goto cleanup;
     submitted = 0;
 
     void* mapped = NULL;
     CAPTURE_CHECK(vkMapMemory(h->device, mem, 0, size, 0, &mapped), "map capture");
     size_t stride = (size_t)w * 4;
     for (int y = 0; y < hgt; ++y)
-        memcpy(pixels + (size_t)y * stride, (const uint8_t*)mapped + (size_t)(hgt - 1 - y) * stride,
+    {
+        const int source = h->direct_frame ? y : (hgt - 1 - y);
+        memcpy(pixels + (size_t)y * stride, (const uint8_t*)mapped + (size_t)source * stride,
                stride);
+    }
     vkUnmapMemory(h->device, mem);
-    h->output_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
     /* Unpremultiply alpha to match GL's PNG contract */
     for (size_t i = 0; i < size; i += 4)
     {
+        if (h->color_format == VK_FORMAT_B8G8R8A8_UNORM)
+        {
+            const uint8_t blue = pixels[i];
+            pixels[i] = pixels[i + 2];
+            pixels[i + 2] = blue;
+        }
         uint8_t a = pixels[i + 3];
         if (a)
             for (size_t c = 0; c < 3; ++c)
@@ -977,10 +1094,6 @@ cleanup:
     // work before freeing them; do not treat timeout as completed submission.
     if (submitted)
         vkDeviceWaitIdle(h->device);
-    if (fence)
-        vkDestroyFence(h->device, fence, NULL);
-    if (cmd)
-        vkFreeCommandBuffers(h->device, h->command_pool, 1, &cmd);
     if (buffer)
         vkDestroyBuffer(h->device, buffer, NULL);
     if (mem)
@@ -994,14 +1107,7 @@ void vk_host_c_destroy(VkHostC* h)
     if (h->device)
         vkDeviceWaitIdle(h->device);
     h->pending = 0;
-    if (h->framebuffer)
-        vkDestroyFramebuffer(h->device, h->framebuffer, NULL);
-    if (h->output_view)
-        vkDestroyImageView(h->device, h->output_view, NULL);
-    if (h->output_image)
-        vkDestroyImage(h->device, h->output_image, NULL);
-    if (h->output_memory)
-        vkFreeMemory(h->device, h->output_memory, NULL);
+    destroy_output(h);
     destroy_swapchain(h);
     if (h->render_pass)
         vkDestroyRenderPass(h->device, h->render_pass, NULL);

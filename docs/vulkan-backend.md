@@ -26,11 +26,20 @@ cmake --build --preset release -j4
 
 ## 所有权和帧协议
 
-`VkHost` 创建实例、设备、输出、交换链、command buffer 和同步对象。它使用一个在途帧：在 GPU 资源修改/复用前等待上一提交完成；模型、背景、过渡角色、触摸覆盖和 UI 向同一个 command buffer 录制；宿主只提交一次并呈现。渲染器不独立提交、不持有呈现 semaphore、不决定业务切换。
+player 的 `VkHost` 和独立壁纸壳经 `src/host_vulkan` 共同创建实例、设备、输出、交换链、command buffer 和同步对象。它使用一个在途帧：在 GPU 资源修改/复用前等待上一提交完成；模型、背景、过渡角色、触摸覆盖和 UI 向同一个 command buffer 录制；宿主只提交一次并呈现。渲染器不独立提交、不持有呈现 semaphore、不决定业务切换。
 
 显示帧的提交在 TOP_OF_PIPE 等待 acquire semaphore，使 UNDEFINED 图像布局转换也在图像获取之后执行，发出当前交换链图像的完成 semaphore，并关联宿主 fence。完成 semaphore 按交换链图像持有，图像重新 acquire 后才能复用。fence 在对应提交之前才 reset。窗口 resize / out-of-date 时由宿主重建交换链。资源释放和替换需要此前提交完成；当前帧已录制的资源也不得提前销毁。模型候选先完整准备 CPU/GPU/背景/音频资源，再提交切换；失败保留当前角色资源。
 
-渲染目标使用 RGBA8 UNORM 中间图像，屏幕呈现由 GPU blit 完成。当前呈现明确要求 RGBA/BGRA8 UNORM 表面；仅有 sRGB 格式的宿主暂时拒绝，避免 blit 编码转换改变 GL 参照颜色。没有每帧 GPU→CPU readback。截图是独立诊断：真实 image→buffer 复制、完成等待、映射、将预乘 RGBA 转为直通 alpha PNG。内部目标采用与 GL 一致的逻辑行序和负 Y 投影，以保持浮点窗口坐标舍入、边界覆盖与遮罩整数裁剪一致；viewport 仍为 Vulkan 1.0 的正高度。最终呈现通过一次 GPU blit 翻转 Y；诊断截图翻转读回行，再转为 PNG。UI 的逻辑 clip 在后端转为目标行坐标，跨中间 pass 不再重复翻转。
+独立窗口按表面选择 RGBA8 或 BGRA8 UNORM。尺寸和格式匹配时，直接向交换链图像的
+framebuffer 录制，首行在上。中间遮罩和角色合成仍沿用 GL 行序。最终输出调整
+投影、遮罩读取、合成 UV 和 UI 裁剪，所有 viewport 高度为正。每张交换链图像
+[单独持有呈现信号量](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html)，
+随交换链重建。正常播放不读回像素。
+
+尺寸不同、替换 surface 后格式不匹配或显式诊断需要读回但表面不可读时，按需创建
+离屏图像，再经 GPU blit 翻转、缩放或转换通道。只有 sRGB 的表面仍明确拒绝。
+离屏和外部共享目标默认首行在下。诊断复制至 buffer，等待完成后统一转成左上原点的
+直通 alpha RGBA。详见 [ABI](abi-contract.md) 和[新旧路径实测](vulkan-efficiency.md)。
 
 后端消费公共 `RenderFrame` / `ui::Painter`，图形句柄只存在 render_vk 与 player 宿主边界。UI 图标采用后端本地 token，字体 CPU 度量与布局不依赖 Vulkan。字形/图标更新发生在显式内容变更边界；正常帧复用顶点缓冲、descriptor 和遮罩图像。
 

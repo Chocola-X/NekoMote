@@ -93,13 +93,14 @@ GPU 负例使用真正的 renderer：纹理长度/尺寸、非法 blend/protecti
 
 ## Vulkan 后端契约
 
-- `create_vk` 借用宿主的 instance、physical device、device 和 graphics queue；实例只拥有自己的 GPU 资源。当前颜色格式只接受 `VK_FORMAT_R8G8B8A8_UNORM`，其他格式明确失败。所有 native 句柄必须来自同一有效设备，非空检查不证明 native 句柄合法。
+- `create_vk` 借用宿主的 instance、physical device、device 和 graphics queue；实例只拥有自己的 GPU 资源。颜色格式接受 `VK_FORMAT_R8G8B8A8_UNORM`（37）和 `VK_FORMAT_B8G8R8A8_UNORM`（44），其他格式明确失败。所有 native 句柄必须来自同一有效设备，非空检查不证明 native 句柄合法。
 - 所有实例调用在同一求值/图形线程串行执行。宿主须在 `advance`、加载、resize、reset、输入引起资源变更和销毁前等待此前引用实例资源的全部 GPU 工作完成。设备线程共享 queue 时还须按 Vulkan 规则外部串行同步；仅同线程录制并不足以证明 GPU 完成。
 - 销毁顺序：停止录制/新提交 → 等待引用壁纸资源的 GPU 工作 → `nekomote_wallpaper_destroy(wp)` → 宿主释放设备/实例。不能先销毁实例后等待 fence。
 - 宿主在 `advance` 后设置本帧 `nekomote_vk_target`，检查 setter 的 `nekomote_error`，随后 `render_frame` + `render_ui` 可共享 target。`advance`、输出尺寸变化、GPU reset 使旧 target 失效；宿主提交以后也不得继续使用旧借用目标，下一帧重新设置。失败 setter 会使之前的 target 失效。
-- target 借用一个正在录制、处于 render pass 外的 primary command buffer，以及兼容的单颜色 framebuffer：RGBA8 UNORM、sample count 1、attachment 已处于 COLOR_ATTACHMENT_OPTIMAL，render pass 的 LOAD/STORE 和 initial/final layout 同为 COLOR_ATTACHMENT_OPTIMAL。target 正尺寸必须与 `set_output_size` 的当前尺寸一致。 framebuffer 创建使用一个 graphics subpass、color attachment 0，无 resolve/depth；依赖也必须兼容：EXTERNAL→0 为 ALL_COMMANDS/MEMORY_READ|MEMORY_WRITE → COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_READ|WRITE，0→EXTERNAL 为 COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_WRITE → ALL_COMMANDS/MEMORY_READ|MEMORY_WRITE，两项 dependencyFlags=0。只匹配格式不满足 render pass 兼容性。
+- target 借用一个正在录制、处于 render pass 外的 primary command buffer，以及与设备上下文颜色格式兼容的单颜色 framebuffer，sample count 1、attachment 已处于 COLOR_ATTACHMENT_OPTIMAL，render pass 的 LOAD/STORE 和 initial/final layout 同为 COLOR_ATTACHMENT_OPTIMAL。target 正尺寸必须与 `set_output_size` 的当前尺寸一致。 framebuffer 创建使用一个 graphics subpass、color attachment 0，无 resolve/depth；依赖也必须兼容：EXTERNAL→0 为 ALL_COMMANDS/MEMORY_READ|MEMORY_WRITE → COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_READ|WRITE，0→EXTERNAL 为 COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_WRITE → ALL_COMMANDS/MEMORY_READ|MEMORY_WRITE，两项 dependencyFlags=0。只匹配格式不满足 render pass 兼容性。
 - 壁纸绘制自行开始/结束兼容 render pass，仅录制命令。提交、帧完成 fence、输出采样与呈现属于宿主。加载、字形/图标内容变化可执行独立同步上传；不能把录制入口的约束解释为所有接口都不会提交上传。
-- 内部输出行方向沿用 OpenGL：底部逻辑行位于图像存储起始处。宿主用于屏幕呈现/上左原点截图时翻转一次；共享目标的外部采样必须采用对应 UV 约定，不能在模型投影重复翻转。
+- `nekomote_wallpaper_set_vk_target` 以底部逻辑行作为存储首行，适合离屏和 GL 共享目标。屏幕呈现或截图需要翻转一次。`nekomote_wallpaper_set_vk_surface_target` 的存储首行在上，可直接呈现，宿主不再翻转。两者借用期相同。独立壳使用 `vk_host_c_bind_target` 根据当前帧选择。
+- `set_vk_surface_target` 的 `image_age` 为 0 时完整重画。传 N > 0 表示图像完整保留了同一实例前 N 次表面绘制时的结果，1 代表上一帧。按表面帧计数，不计离屏。每帧绑定一次、`render_frame` 一次，按需追加 `render_ui`。外部绘制、遮挡部分内容不保留、重建或无法确认时，必须传 0。超过内部记录容量时自动完整重画。
 - 首次 `render_frame` 会清理目标或先绘背景，不要求宿主每帧另行清零。UI 在其后保留颜色；未设置有效 target 时绘制返回 RENDERER 错误。
 - 当前 result 型高层壁纸入口捕获 C++ 异常，OOM 返回 OUT_OF_MEMORY，其他后端异常返回可检查错误与固定 TLS 诊断。GPU 候选在上传、prepare、resize 成功后才替换当前 GPU owner；背景资源同样先准备后替换。宿主遇到绘制失败须放弃或明确处理本次未提交命令，不能作为成功帧呈现。
 - 没有 Vulkan 构建支持时 `create_vk` 返回 NULL + UNSUPPORTED；无效必需指针/颜色格式返回 INVALID_INPUT。setter 在有效 OpenGL 壁纸上返回 UNSUPPORTED。ABI 开发期签名已升级，所有调用者重建，不保留旧签名。

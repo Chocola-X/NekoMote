@@ -29,7 +29,7 @@ struct Bounds
 
 // Reduce each vertex component independently. This avoids a serial reduction
 // over all eight components and lets the compiler use packed comparisons.
-// Collect bounds only for the final straight-alpha composition.
+// Bounds are needed for straight-alpha composition and retained surfaces.
 template <bool CollectBounds>
 Bounds validate_vertices(std::span<const RenderVertex> vertices)
 {
@@ -52,15 +52,23 @@ Bounds validate_vertices(std::span<const RenderVertex> vertices)
     return bounds;
 }
 
+enum class GeometryBounds
+{
+    StraightOnly,
+    All
+};
+
 // Reduce the whole stream without a branch per component or index. Validate
 // even on index-buffer reuse, since the current vertex span can shrink.
 inline Bounds
 validate_geometry(const RenderFrame& frame,
-                  std::uint32_t index_limit = std::numeric_limits<std::uint32_t>::max())
+                  std::uint32_t index_limit = std::numeric_limits<std::uint32_t>::max(),
+                  GeometryBounds collect = GeometryBounds::StraightOnly)
 {
-    const auto bounds = frame.composition == ColorComposition::ProtectedStraight
-                            ? validate_vertices<true>(frame.vertices)
-                            : validate_vertices<false>(frame.vertices);
+    const auto bounds =
+        collect == GeometryBounds::All || frame.composition == ColorComposition::ProtectedStraight
+            ? validate_vertices<true>(frame.vertices)
+            : validate_vertices<false>(frame.vertices);
     if (frame.indices.empty())
         return bounds;
     if (frame.vertices.empty())

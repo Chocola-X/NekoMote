@@ -32,14 +32,25 @@ struct DeviceContext
 // waits for the preceding submission. render only records into commands; it
 // never submits or owns presentation synchronization. The target is already in
 // COLOR_ATTACHMENT_OPTIMAL; a compatible single-color LOAD/STORE pass is used.
-// Storage follows GL-compatible lower-left logical row order to preserve
-// raster rounding. The host flips rows once at presentation/diagnostic capture.
+// BottomLeft preserves GL raster rounding in shared/offscreen images. TopLeft
+// draws directly into a native display target. Scratch attachments always use
+// BottomLeft, independently of the target.
 // All renderer resources must be destroyed before the host device.
+enum class TargetOrigin
+{
+    BottomLeft,
+    TopLeft
+};
+
+class SurfaceHistory;
+
 struct Target
 {
     VkCommandBuffer commands{VK_NULL_HANDLE};
     VkFramebuffer framebuffer{VK_NULL_HANDLE};
     int width{0}, height{0};
+    TargetOrigin origin{TargetOrigin::BottomLeft};
+    SurfaceHistory* history{nullptr}; // Borrowed for this frame, see SurfaceHistory::attach.
 };
 
 struct View
@@ -48,6 +59,45 @@ struct View
     std::array<float, 4> clear{0, 0, 0, 0};
     float alpha{1};
     bool flip_x{false};
+    bool operator==(const View&) const = default;
+};
+
+// One per independently presented surface. The host attaches it once to a
+// top-left target, then uses the same target for Clear, Preserve and UI draws.
+// No images or GPU handles are owned. Ages outside the ring force full redraw.
+class SurfaceHistory
+{
+  public:
+    // Zero means unknown contents. N means the intact result from N surface
+    // frames ago. Do not count offscreen frames. Start each new image at zero.
+    void attach(Target& target, std::uint32_t image_age) noexcept;
+
+  private:
+    friend class Renderer;
+    friend class UiRenderer;
+
+    // The UI handle often occupies a remote corner. Keep it separate so a
+    // small overlay does not expand the model's restore rectangle across the screen.
+    using Regions = std::array<VkRect2D, 2>;
+    struct Entry
+    {
+        VkFramebuffer framebuffer{};
+        Regions regions{};
+    };
+    std::array<Entry, 8> frames_{};
+    std::size_t current_{0};
+    Entry previous_{};
+    int width_{0}, height_{0};
+    View base_{};
+    std::uint64_t revision_{0};
+    std::weak_ptr<const FrameProducer> producer_;
+    std::weak_ptr<const void> image_;
+
+    Regions restore(const Target& target, const View& base, std::uint64_t revision,
+                    const std::shared_ptr<const FrameProducer>& producer,
+                    const std::shared_ptr<const void>& image) noexcept;
+    void cover_model(VkRect2D rect) noexcept;
+    void cover_ui(VkRect2D rect) noexcept;
 };
 
 enum class TargetContents

@@ -137,7 +137,7 @@ struct Fixture
         host.create_instance({extensions, extensions + count}, validation);
         VkSurfaceKHR surface{VK_NULL_HANDLE};
         render_vk::check_vk(
-            glfwCreateWindowSurface(host.instance, vk_window.get(), nullptr, &surface),
+            glfwCreateWindowSurface(host.instance(), vk_window.get(), nullptr, &surface),
             "create Vulkan regression surface");
         host.select_physical_device(surface);
         host.create_device();
@@ -180,8 +180,14 @@ struct Fixture
         width = w;
         height = h;
     }
+    enum class Output
+    {
+        Offscreen,
+        Surface
+    };
     render_vk::Target draw(RenderFrame frame, render_vk::View view = {}, int w = 64, int h = 64,
-                           render_vk::TargetContents contents = render_vk::TargetContents::Clear)
+                           render_vk::TargetContents contents = render_vk::TargetContents::Clear,
+                           Output output = Output::Offscreen)
     {
         host.wait_ready();
         ensure_output(w, h);
@@ -194,7 +200,7 @@ struct Fixture
                        : render_gl::TargetContents::Preserve);
         vk->prepare(frame);
         vk->resize_output(w, h);
-        const auto target = host.begin_frame(w, h, false);
+        const auto target = host.begin_frame(w, h, output == Output::Surface);
         vk->render(target, view, contents);
         return target;
     }
@@ -203,7 +209,7 @@ struct Fixture
         auto actual = host.capture(width, height);
         auto reference = gl->capture({framebuffer, width, height});
         REQUIRE(glGetError() == GL_NO_ERROR);
-        REQUIRE(host.validation_errors == 0);
+        REQUIRE(host.validation_errors() == 0);
         return {std::move(reference), std::move(actual)};
     }
 };
@@ -531,7 +537,7 @@ TEST_CASE("Vulkan five-bit mask union reuses descriptors beyond original exhaust
     require_same_picture(images);
     REQUIRE(pixel(images.second, 64, 64)[3] >= 197);
     REQUIRE(pixel(images.second, 64, 64)[3] <= 198);
-    REQUIRE(f.host.validation_errors == 0);
+    REQUIRE(f.host.validation_errors() == 0);
 }
 
 TEST_CASE(
@@ -677,6 +683,148 @@ TEST_CASE("Vulkan UI preserves painter order glyphs icon UVs and nested clips ac
         vk_ui.destroy_icon(vk_icon);
         gl_ui.reset();
         vk_ui.reset();
+    }
+}
+
+TEST_CASE("Surface restores discarded foreground and UI over the right background",
+          "[gpu][vulkan][surface]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {200, 40, 10, 140}});
+    f.upload(TextureId{2}, {1, 1, {30, 170, 80, 135}});
+    f.upload(TextureId{3}, {1, 1, {0, 0, 255, 255}});
+    auto gl = f.gl->create_peer();
+    auto vk = f.vk->create_peer();
+    render_gl::UiRenderer gl_ui;
+    render_vk::UiRenderer vk_ui;
+    player::VkCompletionGuard completion{&f.host};
+    REQUIRE(gl_ui.init(64, 64));
+    REQUIRE(vk_ui.init(f.host.context(), 64, 64));
+    const auto vertices = quad();
+    std::array<DrawCommand, 2> background{{{TextureId{1}, 0, 6}, {TextureId{2}, 0, 6}}};
+    const auto producer = std::make_shared<FrameProducer>();
+    RenderFrame base{vertices,
+                     std::span(kIndices).first(6),
+                     std::span(background).first(1),
+                     ColorComposition::PremultipliedOver,
+                     {},
+                     {},
+                     1,
+                     producer};
+    const auto small = quad(0, 0, 13, 14);
+    const std::array<DrawCommand, 1> commands{{{TextureId{3}, 0, 6}}};
+    const RenderFrame model{small, std::span(kIndices).first(6), commands,
+                            ColorComposition::PremultipliedGroup};
+    gl.reserve({4, 6, 1, 1});
+    vk.reserve({4, 6, 1, 1});
+    gl.retain_texture(*f.gl, TextureId{3}, TextureId{3});
+    vk.retain_texture(*f.vk, TextureId{3}, TextureId{3});
+    gl.prepare(model);
+    vk.prepare(model);
+    gl.resize_output(64, 64);
+    vk.resize_output(64, 64);
+
+    for (int i = 0; i < 29; ++i)
+    {
+        CAPTURE(i);
+        if (i == 8)
+        {
+            base.commands = background;
+            ++base.revision;
+        }
+        if (i == 10)
+        {
+            base.commands = std::span(background).last(1);
+            ++base.revision;
+        }
+        if (i == 17)
+        {
+            base.producer = std::make_shared<FrameProducer>();
+            base.commands = std::span(background).first(1);
+        }
+        const std::array<float, 4> clear{0, 0, i >= 21 ? .6f : 0.f, 1};
+        const auto target = f.draw(base, {0, 0, 1, clear}, 64, 64, render_vk::TargetContents::Clear,
+                                   Fixture::Output::Surface);
+        if (!f.host.can_capture())
+            SKIP("swapchain transfer source is unavailable");
+        REQUIRE(target.history);
+        if (i < 24 && i % 5 != 3)
+        {
+            const float x = static_cast<float>((i * 15) % 52);
+            const float y = static_cast<float>((i * 7) % 50);
+            gl.render({f.framebuffer, 64, 64}, {x, y, 1, clear, .7f},
+                      render_gl::TargetContents::Preserve);
+            vk.render(target, {x, y, 1, clear, .7f}, render_vk::TargetContents::Preserve);
+        }
+        if (i < 24 && i % 3 != 2)
+        {
+            gl_ui.set_render_target(f.framebuffer);
+            vk_ui.set_render_target(target);
+            for (auto* painter :
+                 {static_cast<ui::Painter*>(&gl_ui), static_cast<ui::Painter*>(&vk_ui)})
+            {
+                painter->begin_frame();
+                painter->draw_solid_rect(1, 2, 10, 8, {0, 1, 0, 1});
+                painter->end_frame();
+            }
+        }
+        const auto images = f.capture();
+        f.host.present();
+        require_same_picture(images);
+    }
+    REQUIRE(f.host.validation_errors() == 0);
+}
+
+TEST_CASE("Vulkan surface preserves mask coordinates and clipped UI across presentation",
+          "[gpu][vulkan][surface]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {255, 0, 0, 255}});
+    const std::array<DrawCommand, 1> commands{
+        {{TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{1}}}};
+    const std::array<DrawCommand, 1> sources{{{TextureId{1}, 6, 6}}};
+    const std::array<MaskDefinition, 1> masks{{{0, 1}}};
+    std::array<RenderVertex, 8> vertices{};
+    const auto content = quad(2, 3, 46, 35);
+    const auto mask = quad(5, 6, 22, 20);
+    std::copy(content.begin(), content.end(), vertices.begin());
+    std::copy(mask.begin(), mask.end(), vertices.begin() + 4);
+    RenderFrame frame{vertices, std::span(kIndices).first(12),
+                      commands, ColorComposition::PremultipliedGroup,
+                      sources,  masks};
+    render_gl::UiRenderer gl_ui;
+    render_vk::UiRenderer vk_ui;
+    player::VkCompletionGuard completion{&f.host};
+    REQUIRE(gl_ui.init(64, 64));
+    REQUIRE(vk_ui.init(f.host.context(), 64, 64));
+    for (int i = 0; i < 10; ++i)
+    {
+        frame.composition =
+            i % 3 == 0 ? ColorComposition::ProtectedStraight : ColorComposition::PremultipliedGroup;
+        const int width = i == 7 ? 73 : 64;
+        const auto target =
+            f.draw(frame, {0, 0, 1, {0, 0, 1, 1}, i % 3 == 1 ? .5f : 1.f, i % 2 == 1}, width, 64,
+                   render_vk::TargetContents::Clear, Fixture::Output::Surface);
+        if (width == 64)
+            REQUIRE(target.origin == render_vk::TargetOrigin::TopLeft);
+        if (!f.host.can_capture())
+            SKIP("swapchain transfer source is unavailable");
+        gl_ui.resize(width, 64);
+        gl_ui.set_render_target(f.framebuffer);
+        vk_ui.set_render_target(target);
+        for (auto* painter : {static_cast<ui::Painter*>(&gl_ui), static_cast<ui::Painter*>(&vk_ui)})
+        {
+            painter->begin_frame();
+            painter->push_clip_rect(8, 41, 12, 10);
+            painter->draw_solid_rect(0, 35, 32, 28, {0, 1, 0, 1});
+            painter->pop_clip_rect();
+            painter->end_frame();
+        }
+        const auto images = f.capture();
+        f.host.present();
+        require_same_picture(images);
+        REQUIRE(pixel(images.second, 10, 45)[1] == 255);
+        REQUIRE(pixel(images.second, 10, 55)[2] == 255);
     }
 }
 
@@ -936,9 +1084,20 @@ TEST_CASE("Vulkan wallpaper ABI validates borrowed targets and retains model aft
                 wallpaper.get(), {next.commands, next.framebuffer, 64, 64}) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
     require_same_picture(actual, f.host.capture(64, 64));
+    const auto surface = f.host.begin_frame(64, 64, true);
+    REQUIRE(surface.origin == render_vk::TargetOrigin::TopLeft);
+    const nekomote_vk_target native{surface.commands, surface.framebuffer, 64, 64};
+    REQUIRE(nekomote_wallpaper_set_vk_surface_target(reference.get(), native, 0) ==
+            NEKOMOTE_ERROR_UNSUPPORTED);
+    REQUIRE(nekomote_wallpaper_set_vk_surface_target(wallpaper.get(), native, 0) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+    if (f.host.can_capture())
+        require_same_picture(actual, f.host.capture(64, 64));
+    f.host.present();
+    f.host.wait_ready();
     nekomote_wallpaper_reset_gl(wallpaper.get());
     REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_ERROR_RENDERER);
-    REQUIRE(f.host.validation_errors == 0);
+    REQUIRE(f.host.validation_errors() == 0);
 }
 
 #endif
@@ -1022,7 +1181,7 @@ TEST_CASE("Cropped atlases preserve original sampling and mask UVs on GL and Vul
                     require_same_picture(mixed_reference.second, mixed.second, 1);
                 }
             }
-    REQUIRE(f.host.validation_errors == 0);
+    REQUIRE(f.host.validation_errors() == 0);
 }
 
 TEST_CASE("Scratch masks survive ordinary draws and rebuild after another mask", "[gpu][mask]")
@@ -1143,7 +1302,7 @@ TEST_CASE("Vulkan peer background textures survive the source and retire their b
     f.vk->prepare({});
     REQUIRE(f.gl->release_unused_textures() == 1);
     REQUIRE(f.vk->release_unused_textures() == 1);
-    REQUIRE(f.host.validation_errors == 0);
+    REQUIRE(f.host.validation_errors() == 0);
 }
 
 TEST_CASE("Vulkan texture retirement retains textures referenced only by masks",
@@ -1167,7 +1326,7 @@ TEST_CASE("Vulkan texture retirement retains textures referenced only by masks",
     f.vk->prepare({});
     REQUIRE(f.gl->release_unused_textures() == 2);
     REQUIRE(f.vk->release_unused_textures() == 2);
-    REQUIRE(f.host.validation_errors == 0);
+    REQUIRE(f.host.validation_errors() == 0);
 }
 
 TEST_CASE("Vulkan peers isolate frame state and outlive their pipeline source",

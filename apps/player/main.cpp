@@ -842,9 +842,12 @@ int run(int argc, char** argv)
         window.reset(glfwCreateWindow(o.width, o.height, "NekoMote", nullptr, nullptr));
         if (!window)
             throw std::runtime_error("Vulkan window creation failed");
-        vk_host = std::make_unique<player::VkHost>(
-            o.measure != 0 ? player::PresentationPolicy::ApplicationPacedMeasurement
-                           : player::PresentationPolicy::Synchronized);
+        auto presentation = player::PresentationPolicy::Synchronized;
+        if (o.measure != 0)
+            presentation = player::PresentationPolicy::ApplicationPacedMeasurement;
+        else if (!o.check_window.empty())
+            presentation = player::PresentationPolicy::SynchronizedCapture;
+        vk_host = std::make_unique<player::VkHost>(presentation);
         std::uint32_t glfw_ext_count = 0;
         const char** glfw_exts = glfwGetRequiredInstanceExtensions(&glfw_ext_count);
         if (!glfw_exts || glfw_ext_count == 0)
@@ -855,7 +858,7 @@ int run(int argc, char** argv)
                                                     ? player::ValidationPolicy::Required
                                                     : player::kDefaultValidationPolicy);
         VkSurfaceKHR surface;
-        if (glfwCreateWindowSurface(vk_host->instance, window.get(), nullptr, &surface) !=
+        if (glfwCreateWindowSurface(vk_host->instance(), window.get(), nullptr, &surface) !=
             VK_SUCCESS)
             throw std::runtime_error("failed to create Vulkan surface");
         vk_host->select_physical_device(surface, o.gpu.empty() ? nullptr : o.gpu.c_str());
@@ -1688,9 +1691,9 @@ int run(int argc, char** argv)
     {
         vk_host->wait_ready();
         std::printf("Vulkan 1.0 validation: %s, errors=%u\n",
-                    vk_host->validation_enabled ? "enabled" : "disabled or unavailable",
-                    vk_host->validation_errors.load());
-        if (vk_host->validation_errors)
+                    vk_host->validation_enabled() ? "enabled" : "disabled or unavailable",
+                    vk_host->validation_errors());
+        if (vk_host->validation_errors())
             throw std::runtime_error("Vulkan validation errors detected");
     }
 #endif

@@ -47,7 +47,7 @@ class WallpaperInstance
     explicit WallpaperInstance(render_gl::GlLoader loader);
 #if defined(NEKOMOTE_HAS_VULKAN)
     explicit WallpaperInstance(const render_vk::DeviceContext& ctx);
-    nekomote_error set_vk_target(render_vk::Target target);
+    nekomote_error set_vk_target(render_vk::Target target, std::uint32_t image_age);
 #endif
     ~WallpaperInstance();
     WallpaperInstance(const WallpaperInstance&) = delete;
@@ -143,6 +143,7 @@ class WallpaperInstance
     render_gl::UiRenderer ui_renderer_;
 #if defined(NEKOMOTE_HAS_VULKAN)
     render_vk::DeviceContext vk_ctx_{};
+    render_vk::SurfaceHistory vk_history_;
     render_vk::Target vk_target_{};
     bool vk_target_set_{false};
     std::unique_ptr<render_vk::Renderer> vk_renderer_;

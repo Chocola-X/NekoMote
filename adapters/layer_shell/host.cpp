@@ -259,7 +259,8 @@ class Host::Impl
     void queue_desktop_input(std::string_view line);
     void update_desktop_gaze();
     void render();
-    void capture();
+    std::vector<uint8_t> read_capture();
+    void write_capture(const std::vector<uint8_t>& pixels) const;
     void wait_events(int timeout);
     void set_pointer(uint32_t capabilities);
     void initialize_cursor();
@@ -1104,6 +1105,7 @@ void Host::Impl::initialize_vulkan()
 {
     const char* extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME,
                                 VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+    vk_host_.capture_presentation = !options_.capture.empty();
     if (vk_host_c_create_instance(&vk_host_, extensions, 2) != 0)
         throw std::runtime_error("cannot create Vulkan instance");
     VkWaylandSurfaceCreateInfoKHR surface_info{};
@@ -1120,7 +1122,7 @@ void Host::Impl::initialize_vulkan()
         throw std::runtime_error("cannot initialize Vulkan device for Wayland surface");
     const nekomote_vk_device_context context{vk_host_.instance,        vk_host_.physical_device,
                                              vk_host_.device,          vk_host_.graphics_queue,
-                                             vk_host_.graphics_family, VK_FORMAT_R8G8B8A8_UNORM};
+                                             vk_host_.graphics_family, vk_host_.color_format};
     wallpaper_ = nekomote_wallpaper_create_vk(context);
 }
 #endif
@@ -1379,7 +1381,7 @@ void Host::Impl::update_desktop_gaze()
     gaze_applied_ = point.has_value();
 }
 
-void Host::Impl::capture()
+std::vector<uint8_t> Host::Impl::read_capture()
 {
     const auto row_bytes = static_cast<size_t>(pixel_width_) * 3;
     if (static_cast<size_t>(pixel_height_) > std::numeric_limits<size_t>::max() / row_bytes)
@@ -1434,6 +1436,12 @@ void Host::Impl::capture()
                              pixels.data() +
                                  static_cast<size_t>(pixel_height_ - 1 - row) * row_bytes);
     }
+    return pixels;
+}
+
+void Host::Impl::write_capture(const std::vector<uint8_t>& pixels) const
+{
+    const auto row_bytes = static_cast<size_t>(pixel_width_) * 3;
     const int descriptor =
         open(options_.capture.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (descriptor < 0)
@@ -1496,15 +1504,18 @@ void Host::Impl::render()
         nekomote_vk_target target{};
         if (vk_host_c_begin_frame(&vk_host_, pixel_width_, pixel_height_, 1, &target) != 0)
             throw std::runtime_error("begin Vulkan frame failed");
-        check(nekomote_wallpaper_set_vk_target(wallpaper_, target), "set Vulkan target");
+        check(vk_host_c_bind_target(&vk_host_, wallpaper_, target), "set Vulkan target");
     }
 #endif
     check(nekomote_wallpaper_render_frame(wallpaper_), "render wallpaper");
     if (options_.role == SurfaceRole::layer || options_.desktop_input)
         check(nekomote_wallpaper_render_ui(wallpaper_, static_cast<float>(dt)), "render controls");
     const bool capture_frame = !options_.capture.empty() && rendered_frames_ + 1 == options_.frames;
-    if (capture_frame && options_.backend != GraphicsBackend::Vulkan)
-        capture();
+    // Read while we still own the acquired image. Only publish pixels for a
+    // successful present. A failed commit retried below discards this copy.
+    std::vector<uint8_t> capture;
+    if (capture_frame)
+        capture = read_capture();
     frame_callback_ = wl_surface_frame(surface_);
     if (!frame_callback_)
         throw std::runtime_error("cannot allocate Wayland frame callback");
@@ -1532,11 +1543,8 @@ void Host::Impl::render()
     else
 #endif
         egl_check(eglSwapBuffers(egl_display_, egl_surface_), "present wallpaper");
-#if defined(NEKOMOTE_HAS_VULKAN)
-    // Capture only an accepted present, avoiding a stale file on WSI retry.
-    if (capture_frame && options_.backend == GraphicsBackend::Vulkan)
-        capture();
-#endif
+    if (capture_frame)
+        write_capture(capture);
     retry_frame_ = false;
     ++rendered_frames_;
     last_frame_ = now;

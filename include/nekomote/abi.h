@@ -483,13 +483,13 @@ extern "C"
         void* device;          /* VkDevice */
         void* graphics_queue;  /* VkQueue */
         uint32_t graphics_queue_family;
-        int32_t color_format; /* VkFormat (e.g. 37 = VK_FORMAT_R8G8B8A8_UNORM) */
+        int32_t color_format; /* VkFormat: 37 (RGBA8 UNORM) or 44 (BGRA8 UNORM) */
     } nekomote_vk_device_context;
 
     typedef struct
     {
         void* commands;    /* Recording primary VkCommandBuffer, outside a render pass */
-        void* framebuffer; /* VkFramebuffer (single RGBA8 color attachment) */
+        void* framebuffer; /* VkFramebuffer (single color attachment matching the context) */
         int width;
         int height;
     } nekomote_vk_target;
@@ -498,10 +498,19 @@ extern "C"
     /* Borrowed until advance, output-size change, reset or destruction. Set once
      * after advance for the current frame; render_frame and render_ui share it.
      * Host waits for ALL prior GPU work before any instance mutation, resource
-     * reset or destruction. Color attachment must be RGBA8 UNORM, sample count 1,
-     * COLOR_ATTACHMENT_OPTIMAL. This API cannot validate native handle identity. */
+     * reset or destruction. Color attachment must match the device context, sample count 1,
+     * COLOR_ATTACHMENT_OPTIMAL. This API cannot validate native handle identity.
+     * set_vk_target uses GL-compatible rows (bottom row stored first). */
     nekomote_error nekomote_wallpaper_set_vk_target(nekomote_wallpaper* wp,
                                                     nekomote_vk_target target);
+    /* Top row first, same lifetime and format. Use age 0 for a full redraw.
+     * Age N>0 guarantees the entire image still contains exactly the output of
+     * this wallpaper N surface frames ago (1 = preceding frame). Bind once and
+     * render_frame once per surface frame. After external writes, lost contents
+     * or a new swapchain pass 0 for each image on first use. */
+    nekomote_error nekomote_wallpaper_set_vk_surface_target(nekomote_wallpaper* wp,
+                                                            nekomote_vk_target target,
+                                                            uint32_t image_age);
 
     /* Setup */
     /* Optional per-instance panel configuration file. Copies an explicit path

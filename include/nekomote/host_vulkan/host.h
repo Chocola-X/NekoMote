@@ -5,6 +5,22 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+typedef struct
+{
+    VkImage image;
+    VkImageView view;
+    VkFramebuffer framebuffer;
+    VkSemaphore finished;
+    uint64_t last_present;
+} VkHostSwapImage;
+
+typedef enum
+{
+    VK_HOST_VALIDATION_ENVIRONMENT,
+    VK_HOST_VALIDATION_DISABLED,
+    VK_HOST_VALIDATION_REQUIRED
+} VkHostValidation;
+
 /* Shared Vulkan presentation host for standalone shells and the C ABI sample.
  * Zero-initialize before use. All calls belong to the shell's graphics thread.
  * Owns instance/device/surface/swapchain and one in-flight submission. Transfers
@@ -16,7 +32,13 @@
  * NEKOMOTE_VK_VALIDATION=1 requires Khronos validation (diagnostics only). */
 typedef struct
 {
-    /* Public after create_instance/select_device — pass to nekomote_wallpaper_create_vk */
+    /* Options set before create_instance. By default use FIFO and the
+     * NEKOMOTE_VK_VALIDATION environment setting. */
+    VkHostValidation validation;
+    int measure_immediate;
+    int capture_presentation;
+
+    /* Public after create_device. Pass these to nekomote_wallpaper_create_vk. */
     VkInstance instance;
     VkDebugReportCallbackEXT debug_callback;
     uint32_t validation_errors;
@@ -25,11 +47,14 @@ typedef struct
     VkDevice device;
     VkQueue graphics_queue;
     uint32_t graphics_family;
+    VkFormat color_format;
 
     /* Internal */
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
-    VkFormat surface_format;
+    int direct; /* Current swapchain supports rendering without scaling or conversion. */
+    int readable;
+    int direct_frame; /* This frame binds a swapchain image, not the offscreen image. */
     VkExtent2D extent;
     VkCommandPool command_pool;
     VkCommandBuffer commands;
@@ -42,10 +67,11 @@ typedef struct
     VkImageView output_view;
     int output_w, output_h;
     VkImageLayout output_layout;
-    VkSemaphore* swap_finished; /* per swapchain image */
-    VkImage* swap_images;       /* cached swapchain images */
+    VkHostSwapImage* swap_images;
     uint32_t swap_image_count;
     uint32_t image_index;
+    uint64_t present_count;
+    uint32_t image_age;
     int pending;
     int recording;
     int present_frame;
@@ -74,16 +100,26 @@ extern "C"
      * resources and the offscreen target; never silently switches GPUs. */
     int vk_host_c_replace_surface(VkHostC* host, VkSurfaceKHR replacement);
 
-    /* Per-frame: begin returns a target for nekomote_wallpaper_set_vk_target. */
+    /* Per-frame: begin returns a target for vk_host_c_bind_target. */
     int vk_host_c_wait_ready(VkHostC* host);
     int vk_host_c_begin_frame(VkHostC* host, int w, int h, int present,
                               nekomote_vk_target* out_target);
+    /* Match the borrowed target's row order to the current presentation path. */
+    static inline nekomote_error vk_host_c_bind_target(const VkHostC* host, nekomote_wallpaper* wp,
+                                                       nekomote_vk_target target)
+    {
+        return host->direct_frame
+                   ? nekomote_wallpaper_set_vk_surface_target(wp, target, host->image_age)
+                   : nekomote_wallpaper_set_vk_target(wp, target);
+    }
+
     /* 0: presented/offscreen complete, 1: out-of-date (no commit; retry), -1: error.
      * Wayland callers must cancel an uncommitted frame callback on retry. */
     int vk_host_c_present(VkHostC* host);
 
-    /* Diagnostic only: w*h*4 bytes, top-left straight RGBA. May submit the current
-     * recording; present must still follow if begin_frame requested presentation. */
+    /* Diagnostic only: w*h*4 bytes, top-left straight RGBA. A direct swapchain
+     * capture requires TRANSFER_SRC and a recording frame. Present must still
+     * follow if begin_frame requested presentation. */
     int vk_host_c_capture(VkHostC* host, int w, int h, uint8_t* pixels);
 
     void vk_host_c_destroy(VkHostC* host);
