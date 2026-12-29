@@ -570,7 +570,7 @@ class WallpaperTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'positive'):
             ellipses(config, {})
 
-    def test_sampler_ends_on_source_motion_without_baked_return(self):
+    def sampler_fixture(self):
         # Exercise the real sampler loop without installing or shipping the SDK.
         import importlib.util
         from unittest.mock import patch
@@ -619,6 +619,81 @@ class WallpaperTests(unittest.TestCase):
 
         with patch.dict(sys.modules, live2d=SimpleNamespace(Model=Actor)):
             spec.loader.exec_module(cubism)
+        return cubism, Actor, Core
+
+    def test_idle_overlap_respects_source_loop_and_reaction_boundaries(self):
+        cubism, _, Core = self.sampler_fixture()
+
+        class Rig(Core):
+            canvas = (1000, 1000)
+            scale = np.array([1, -1])
+            order = np.array([0])
+
+            def update(self):
+                self.xy = [np.array([[self.values[0], 0]], dtype='f')]
+                self.opacity = np.ones(1)
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder/'a.motion3.json'
+            doc = dict(Version=3, Meta=dict(Duration=8, CurveCount=2, TotalSegmentCount=2,
+                                            TotalPointCount=4, Loop=True),
+                       Curves=[dict(Target='Parameter', Id='x', Segments=[0, 0, 0, 8, 1]),
+                               dict(Target='PartOpacity', Id='arm', Segments=[0, 0, 0, 8, 0])])
+
+            def sample(idle):
+                path.write_text(json.dumps(doc))
+                warnings = set()
+                block, = cubism.blocks(Rig(), path, path, folder, warnings, idle=idle)
+                return block[0][:, 0, 0], warnings
+
+            raw, warnings = sample(False)
+            self.assertFalse(warnings)
+            self.assertEqual(len(raw), 241)
+            loop, warnings = sample(True)
+            self.assertTrue(any('blended over 45' in s for s in warnings))
+            np.testing.assert_array_equal(loop[:-45], raw[45:-45])
+            self.assertEqual(loop[-1], loop[0])
+            self.assertLess(np.max(np.abs(np.diff(loop))), 8)
+            doc['Meta']['Loop'] = False
+            np.testing.assert_array_equal(sample(True)[0], raw)
+            doc['Meta']['Loop'] = True
+            doc['Curves'][1]['Segments'][-1] = 1
+            unchanged, warnings = sample(True)
+            np.testing.assert_array_equal(unchanged, raw)
+            self.assertTrue(any('animated part opacity' in s for s in warnings))
+
+    def test_idle_detector_ignores_hidden_motion_and_preserves_discrete_switches(self):
+        cubism, _, Core = self.sampler_fixture()
+
+        class Rig(Core):
+            canvas = (1000, 1000)
+            scale = np.array([1, -1])
+            offsets = [0, 1, 2]
+            opacity = np.array([1, 0])
+
+            def update(self):
+                x = self.values[0]
+                self.xy = [np.array([[x, 0]]), np.array([[x*100, 0]])]
+                self.order = np.array([int(x > 10), 0])
+
+        rig = Rig()
+        # A normal one-step wrap is larger than one pixel but within local speed.
+        regular = np.zeros((25, 1), dtype='f')
+        regular[-2:] = [[6], [3]]
+        np.testing.assert_array_equal(
+            cubism.close_idle(rig, regular.copy(), Path('test'), set()), regular)
+        for delta in (0, .5, 30):
+            poses = np.zeros((25, 1), dtype='f')
+            poses[-2:] = delta
+            warnings = set()
+            result = cubism.close_idle(rig, poses.copy(), Path('test'), warnings)
+            np.testing.assert_array_equal(result, poses)
+            self.assertEqual(bool(warnings), delta == 30)
+
+    def test_sampler_ends_on_source_motion_without_baked_return(self):
+        from unittest.mock import patch
+        cubism, Actor, Core = self.sampler_fixture()
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             path = folder/'wave.motion3.json'

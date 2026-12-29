@@ -167,7 +167,7 @@ def convert(args, output, scratch):
 
     def append(bank, label, path):
         def sample():
-            return cubism.blocks(core, actor_path, path, scratch, warnings)
+            return cubism.blocks(core, actor_path, path, scratch, warnings, idle=label == idle)
 
         # Replaying a take for a mesh refit must not duplicate its hit tracks.
         blocks = touch.capture(sample()) if label == idle else sample()

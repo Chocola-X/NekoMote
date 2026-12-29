@@ -112,6 +112,7 @@ def start_motion(actor, core, motion, scratch, warnings):
     document = json.loads(motion.read_text(encoding='utf-8-sig'))
     try:
         version = document['Version']
+        loop = document['Meta'].get('Loop') is True
         constants = normalize(document)
         if version == 0:
             warnings.add(f'{motion.name}: normalized motion3 Version 0 and point count')
@@ -132,7 +133,9 @@ def start_motion(actor, core, motion, scratch, warnings):
             index = core.parts.get(name)
             if index is None:
                 warnings.add(f'{motion.name}: unbound part {name}')
-            elif constant != 1:
+            elif constant is not None:
+                core.part_opacity[index] = min(1., max(0., constant))
+            else:
                 parts[index] = opacity_samples(
                     curve['Segments'], meta.get('AreBeziersRestricted', False), frames)
         elif target == 'Model' and name == 'Opacity':
@@ -145,22 +148,91 @@ def start_motion(actor, core, motion, scratch, warnings):
     if actor.LoadExtraMotion('take', str(path)) != 0:
         raise ValueError(f'{motion}: SDK rejected motion')
     actor.StartMotion('take', 0)
-    return frames, parts, watched
+    return frames, parts, watched, loop
 
 
-def blocks(core, model_path, motion, scratch, warnings):
+def close_idle(core, poses, motion, warnings):
+    """Join a discontinuous loop after physics, before geometry and hit testing."""
+    # Ignore sub-pixel drift at a 1000 px canvas height and normal endpoint motion.
+    # Compare each visible vertex with its own local speed, not a fast-moving tail.
+    samples = []
+    for index in (0, 1, -2, -1):
+        core.values[:] = poses[index]
+        core.update()
+        samples.append(np.concatenate(core.xy))
+        if index == 0:
+            order, opacity = core.order.copy(), core.opacity.copy()
+    if not np.array_equal(order, core.order) or not np.array_equal(
+            opacity > 0, core.opacity > 0):
+        warnings.add(f'{motion.name}: idle loop unchanged (draw order or visibility switch)')
+        return poses
+    visible = np.repeat(opacity > 0, np.diff(core.offsets))
+    first, second, penultimate, last = samples
+    step = np.maximum(np.abs(second-first), np.abs(last-penultimate))
+    threshold = core.canvas[1] / 1000 / abs(core.scale[1])
+    if not np.any((np.abs(last-first) > np.maximum(threshold, 2*step))[visible]):
+        return poses
+
+    # Keep the original cadence. Replace the overlapping ends with one smooth
+    # interval and repeat its exact final pose as the new first sample.
+    overlap = min(45, (len(poses)-1)//4)
+    t = np.linspace(0, 1, overlap+1, dtype='f')[:, None]
+    tail = poses[-overlap-1:]
+    tail += (poses[:overlap+1] - tail) * (t*t*(3-2*t))
+    tail[-1] = poses[overlap]
+    warnings.add(f'{motion.name}: idle loop blended over {overlap} samples at 30 Hz')
+    return poses[overlap:]
+
+
+def blocks(core, model_path, motion, scratch, warnings, *, idle=False):
     """One fresh physics state per take. Sample at 30 Hz for a 60 Hz NekoMote clock."""
     actor = live2d.Model()
     actor.LoadModelJson(str(model_path), False)
     if actor.GetParamIds() != core.parameters:
         raise ValueError(f'{model_path}: SDK parameter order mismatch')
     core.part_opacity.fill(1)
-    frames, parts, watched = 2, {}, []
+    frames, parts, watched, loop = 2, {}, [], False
     if motion:
-        frames, parts, watched = start_motion(actor, core, motion, scratch, warnings)
+        frames, parts, watched, loop = start_motion(actor, core, motion, scratch, warnings)
     initial = None
-    # Retain a bounded window, even for long clips. The same SDK actor and
-    # physics state advance continuously across block boundaries.
+
+    def advance():
+        nonlocal initial
+        if motion:
+            actor.UpdateMotion(1 / 30)
+            # LoadExtraMotion may return success even on a JSON parse error.
+            # Check before physics, which can animate a rejected take on its own.
+            if initial is None:
+                if actor.IsMotionFinished():
+                    raise ValueError(f'{motion}: SDK failed to start motion')
+                initial = [actor.GetParamValueByIndex(i) for i in watched]
+            elif watched and any(actor.GetParamValueByIndex(i) != x
+                                 for i, x in zip(watched, initial)):
+                watched.clear()
+            for index, samples in parts.items():
+                value = next(samples)
+                core.part_opacity[index] = min(1., max(0., value))
+            actor.UpdatePhysics(1 / 30)
+        return [actor.GetParamValueByIndex(i) for i in range(len(core.parameters))]
+
+    # Buffer only post-physics parameters, never the full vertex stream.
+    poses = None
+    if idle and loop:
+        if parts:
+            warnings.add(f'{motion.name}: idle loop unchanged (animated part opacity)')
+        elif frames < 13:
+            warnings.add(f'{motion.name}: idle loop unchanged (less than 12 intervals)')
+        elif frames * len(core.parameters) * 4 > (16 << 20):
+            warnings.add(f'{motion.name}: idle loop unchanged (parameters exceed 16 MiB)')
+        else:
+            poses = np.empty((frames, len(core.parameters)), dtype='f')
+            for row in poses:
+                row[:] = advance()
+            if not np.isfinite(poses).all():
+                raise ValueError(f'{motion}: nonfinite Cubism parameters')
+            poses = close_idle(core, poses, motion, warnings)
+            frames = len(poses)
+    # Keep the geometry workspace bounded independently of clip duration.
     stride = int(core.offsets[-1] + core.count) * 8
     capacity = min(256, (16 << 20) // max(1, stride))
     if capacity < 2:
@@ -171,22 +243,7 @@ def blocks(core, model_path, motion, scratch, warnings):
         opacity = np.empty((count, core.count), dtype='f')
         order = np.empty((count, core.count), dtype='i')
         for frame in range(count):
-            if motion:
-                actor.UpdateMotion(1 / 30)
-                # LoadExtraMotion may return success even on a JSON parse error.
-                # Check before physics, which can animate a rejected take on its own.
-                if initial is None:
-                    if actor.IsMotionFinished():
-                        raise ValueError(f'{motion}: SDK failed to start motion')
-                    initial = [actor.GetParamValueByIndex(i) for i in watched]
-                elif watched and any(actor.GetParamValueByIndex(i) != x
-                                     for i, x in zip(watched, initial)):
-                    watched.clear()
-                for index, samples in parts.items():
-                    value = next(samples)
-                    core.part_opacity[index] = min(1., max(0., value))
-                actor.UpdatePhysics(1 / 30)
-            core.values[:] = [actor.GetParamValueByIndex(i) for i in range(len(core.parameters))]
+            core.values[:] = advance() if poses is None else poses[start+frame]
             core.update()
             np.concatenate(core.xy, out=xy[frame])
             xy[frame] *= core.scale
