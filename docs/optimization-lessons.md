@@ -5,6 +5,26 @@
 不能把某台机器的结果写成跨平台定律。用户允许整体收益成立时接受局部轻微退步，
 这不等于允许画面或行为正确性下降。
 
+## 交换链压缩与黑底对照（2026-12-30）
+
+Vega 3，KDE 5 / X11，Mesa 22.3.6，`8b04f85`。在独立诊断进程拦截
+`amdgpu_bo_export` 并查询导出对象元数据。1600×900 的 GL 窗口颜色对象有 DCC
+元数据偏移，VK 的三张交换链图像均为零。`xcb_dri3_query_version(1,4)` 返回 1.0。
+本机对应的 [Mesa 源码](https://deb.debian.org/debian/pool/main/m/mesa/mesa_22.3.6.orig.tar.gz)
+中，`src/vulkan/wsi/wsi_common_x11.c` 要求 DRI3 和 Present 均达到 1.2 才走显式
+modifier 协商，`src/amd/vulkan/radv_image.c` 的 `radv_use_dcc_for_image_early`
+会排除没有 DRM modifier 的共享图像。这与本机结果相符。不能从元数据推算压缩率，
+也不能由此推断其他驱动、桌面或离屏附件。
+
+另起无拦截的 player，香草冬季女仆、黑子新年装和 Yui 蕾丝，1600×900 黑底，
+60 FPS，预热 120 帧再测 143 帧，正反各一轮。GL 关闭交换等待，VK 用 IMMEDIATE。
+`experiments/vk30/dcclocal.tsv` 的 GL 默认、仅本进程设 `AMD_DEBUG=nodisplaydcc`、
+`noexporteddcc` 分别为 2.067、3.211、3.476 ms GFX/帧，两项开关在另测中都令
+GL 导出对象 DCC 偏移归零。VK 默认为 2.446。两种开关也可能影响其他资源或驱动策略。
+`dccestimate.tsv` 的全局禁用 DCC 会连图集和中间目标一起改变，GL 窗口 2.187 →
+6.664，GL 离屏 2.020 → 5.533，更不能用作交换链单项收益。后续应分开测量离屏、
+窗口、共享和有无背景的路径。正式代码不改驱动开关，不据此增加全屏复制。
+
 ## Qt 图像复制与交换链交错测试（2026-12-30）
 
 Vega 3，见 [Qt 复核](vulkan-efficiency.md#qt-quick-的-vulkan-共享图像与局部复制)，证据在
