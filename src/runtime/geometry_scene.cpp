@@ -464,12 +464,32 @@ struct MorphPose
     const model::MorphMesh& mesh;
     std::array<float, model::kMaxMorphRank> weights;
 
-    MorphPose(const model::MorphMesh& m, float time) noexcept : mesh(m)
+    // The node owns one immutable mesh. A cursor can survive a branch
+    // switch, but both time bounds must still agree on re-entry.
+    std::uint32_t upper{0};
+
+    MorphPose(const model::MorphMesh& m, float time, std::uint32_t hint) noexcept : mesh(m)
     {
         if (!m.rank)
             return;
-        const auto upper = std::upper_bound(m.times.begin(), m.times.end(), time);
-        const auto next = static_cast<std::size_t>(upper - m.times.begin());
+        upper = hint;
+        const auto& keys = m.times;
+        assert(upper <= keys.size());
+        if (upper && static_cast<float>(keys[upper - 1]) > time)
+        {
+            --upper;
+            if (upper && static_cast<float>(keys[upper - 1]) > time)
+                upper = static_cast<std::uint32_t>(
+                    std::upper_bound(keys.begin(), keys.begin() + upper, time) - keys.begin());
+        }
+        else if (upper < keys.size() && static_cast<float>(keys[upper]) <= time)
+        {
+            ++upper;
+            if (upper < keys.size() && static_cast<float>(keys[upper]) <= time)
+                upper = static_cast<std::uint32_t>(
+                    std::upper_bound(keys.begin() + upper, keys.end(), time) - keys.begin());
+        }
+        const std::size_t next = upper;
         const auto a = next == 0 ? 0 : next - 1;
         const auto b = next == m.times.size() ? a : next;
         const float t = a == b ? 0.f
@@ -515,27 +535,37 @@ struct MorphPose
         return result;
     }
 };
+struct PatchState
+{
+    Patch interpolated, combined;
+    detail::PreparedPatch world;
+    Vec2 corner{};
+    std::array<float, 4> inverse{};
+};
 struct State
 {
     Pose pose;
-    Pose transform;
+    // A combined helper inherits just the parent domain and rigid transform.
+    // Its surface replaces the parent's. Depth, alpha and blend stay with pose.
+    struct
+    {
+        Vec2 translation{};
+        float angle_degrees{};
+        ResourceId resource;
+        const Patch* mesh{};
+    } transform;
     NodeId transform_parent, curve_parent, excluded_curve;
     NodeId next_curve;
     int child_sync{0};
     RigidTransform world;
     // The patch and its domain are valid only when transform.mesh is present.
     // attachment_offset is valid only for an excluded curve.
-    const detail::PreparedPatch* world_patch{nullptr};
-    Vec2 domain_corner{}, attachment_offset{};
-    std::array<float, 4> domain_inverse{};
+    const PatchState* domain{};
+    Vec2 attachment_offset{};
     float depth{0}, opacity{0};
     bool mesh_path{false}, inherited_mesh_path{false};
     float density{0}, morph_time{0};
-};
-struct PatchState
-{
-    Patch interpolated, combined;
-    detail::PreparedPatch world;
+    std::uint32_t morph_upper{0};
 };
 Pose interpolate(const Key& a, const Key& b, double time, const Patch& neutral,
                  std::vector<PatchState>& patches, std::uint32_t slot) noexcept
@@ -1161,26 +1191,32 @@ struct GeometryInstance::Impl
     }
     static Vec2 local_uv(const State& s, Vec2 p) noexcept
     {
-        const double x = static_cast<double>(p.x) - static_cast<double>(s.domain_corner.x);
-        const double y = static_cast<double>(p.y) - static_cast<double>(s.domain_corner.y);
-        const Vec2 uv{static_cast<float>(x * static_cast<double>(s.domain_inverse[0]) +
-                                         y * static_cast<double>(s.domain_inverse[2])),
-                      static_cast<float>(x * static_cast<double>(s.domain_inverse[1]) +
-                                         y * static_cast<double>(s.domain_inverse[3]))};
+        const double x = static_cast<double>(p.x) - static_cast<double>(s.domain->corner.x);
+        const double y = static_cast<double>(p.y) - static_cast<double>(s.domain->corner.y);
+        const Vec2 uv{static_cast<float>(x * static_cast<double>(s.domain->inverse[0]) +
+                                         y * static_cast<double>(s.domain->inverse[2])),
+                      static_cast<float>(x * static_cast<double>(s.domain->inverse[1]) +
+                                         y * static_cast<double>(s.domain->inverse[3]))};
         return uv;
     }
     // Share the patch walk for adjacent grid vertices. Each still has its own
     // domain projection and Float32 rounding at every curve in the chain.
-    [[gnu::noinline]] static void warp_pair(const State& s, Vec2& p, Vec2& q) noexcept
+    template <std::size_t Count>
+    [[gnu::noinline]] static void warp_batch(const State& s,
+                                             std::array<Vec2, Count>& points) noexcept
     {
-        const auto a = local_uv(s, p), b = local_uv(s, q);
-        const auto points =
-            detail::evaluate_batch(*s.world_patch, std::array{detail::PatchControl{a.x, a.y},
-                                                              detail::PatchControl{b.x, b.y}});
-        p = {static_cast<float>(points[0][0]), static_cast<float>(points[0][1])};
-        q = {static_cast<float>(points[1][0]), static_cast<float>(points[1][1])};
+        std::array<detail::PatchControl, Count> uv;
+        for (std::size_t i = 0; i < Count; ++i)
+        {
+            const auto local = local_uv(s, points[i]);
+            uv[i] = {local.x, local.y};
+        }
+        const auto mapped = detail::evaluate_batch(s.domain->world, uv);
+        for (std::size_t i = 0; i < Count; ++i)
+            points[i] = {static_cast<float>(mapped[i][0]), static_cast<float>(mapped[i][1])};
     }
-    void deform_pair(NodeId id, Vec2& a, Vec2& b) const noexcept
+    template <std::size_t Count>
+    void deform_batch(NodeId id, std::array<Vec2, Count>& points) const noexcept
     {
         const auto& start = states[id.value];
         if (!start.transform.mesh)
@@ -1188,19 +1224,17 @@ struct GeometryInstance::Impl
         while (id.valid())
         {
             const auto& s = states[id.value];
-            warp_pair(s, a, b);
+            warp_batch(s, points);
             id = s.next_curve;
         }
         if (start.excluded_curve.valid())
-        {
-            a = a + start.attachment_offset;
-            b = b + start.attachment_offset;
-        }
+            for (auto& point : points)
+                point = point + start.attachment_offset;
     }
     static Vec2 warp(const State& s, Vec2 p) noexcept
     {
         const auto uv = local_uv(s, p);
-        const auto result = evaluate_prepared_patch(*s.world_patch, uv.x, uv.y);
+        const auto result = evaluate_prepared_patch(s.domain->world, uv.x, uv.y);
         return {static_cast<float>(result[0]), static_cast<float>(result[1])};
     }
 };
@@ -1356,7 +1390,8 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
         // first unsupported node/error source without retracing each ancestor.
         if (n.has_sprites && (n.unsupported || state.pose.unsupported))
             return {GeometryError::UnsupportedTransform, id, {}};
-        state.transform = state.pose;
+        state.transform = {state.pose.translation, state.pose.angle_degrees, state.pose.resource,
+                           state.pose.mesh};
         state.child_sync = n.child_sync;
         state.transform_parent = n.parent;
         state.depth = state.pose.depth + parent.depth;
@@ -1473,7 +1508,9 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
             const double d =
                 static_cast<double>(state.world.d) * static_cast<double>(domain.height);
             const double determinant = a * d - b * c;
-            state.domain_inverse = {
+            auto& patch = instance.patches[n.patch_slot];
+            state.domain = &patch;
+            patch.inverse = {
                 static_cast<float>(d / determinant), static_cast<float>(-b / determinant),
                 static_cast<float>(-c / determinant), static_cast<float>(a / determinant)};
             const auto world_point = [&](double x, double y) noexcept
@@ -1485,8 +1522,8 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
                                                static_cast<double>(state.world.d) * y +
                                                static_cast<double>(state.world.translation.y))};
             };
-            state.domain_corner = world_point(-static_cast<double>(domain.origin_x),
-                                              -static_cast<double>(domain.origin_y));
+            patch.corner = world_point(-static_cast<double>(domain.origin_x),
+                                       -static_cast<double>(domain.origin_y));
             const double offset_x =
                 -static_cast<double>(state.world.a) * static_cast<double>(domain.origin_x) -
                 static_cast<double>(state.world.c) * static_cast<double>(domain.origin_y) +
@@ -1499,8 +1536,7 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
             // its corner translation retains the transient double value.
             const double saved_a = static_cast<float>(a), saved_b = static_cast<float>(b);
             const double saved_c = static_cast<float>(c), saved_d = static_cast<float>(d);
-            auto& world_patch = instance.patches[n.patch_slot].world;
-            state.world_patch = &world_patch;
+            auto& world_patch = patch.world;
             // Preserve the Float32 control save before exact promotion to double;
             // every vertex then reuses it without float-to-double conversion.
             for (std::size_t j = 0; j < world_patch.size(); ++j)
@@ -1617,7 +1653,7 @@ Vec2 GeometryInstance::sample_atlas_point(NodeId node, Vec2 atlas_pixel) const n
     assert(state.pose.active && r.kind == ResourceKind::Sprite);
     if (const auto& mesh = impl_->scene.nodes[node.value].morph)
     {
-        const MorphPose pose(*mesh, state.morph_time);
+        const MorphPose pose(*mesh, state.morph_time, state.morph_upper);
         const auto uv = [&](std::size_t i) { return Vec2{mesh->uv[2 * i], mesh->uv[2 * i + 1]}; };
         const auto point = [&](std::size_t i)
         {
@@ -1710,11 +1746,11 @@ std::optional<GeometryNodeObservation> GeometryInstance::observe_node(NodeId id)
     result.unit_patch = result.mesh ? *s.transform.mesh : instance.scene.neutral;
     if (result.mesh)
     {
-        result.domain_corner = s.domain_corner;
-        result.domain_inverse = s.domain_inverse;
-        for (std::size_t i = 0; i < s.world_patch->size(); ++i)
-            result.world_patch[i] = {static_cast<float>((*s.world_patch)[i].x),
-                                     static_cast<float>((*s.world_patch)[i].y)};
+        result.domain_corner = s.domain->corner;
+        result.domain_inverse = s.domain->inverse;
+        for (std::size_t i = 0; i < s.domain->world.size(); ++i)
+            result.world_patch[i] = {static_cast<float>(s.domain->world[i].x),
+                                     static_cast<float>(s.domain->world[i].y)};
     }
     if (s.transform.resource.valid())
     {
@@ -1846,9 +1882,10 @@ GeometryStatus GeometryInstance::build_frame() noexcept
             instance.commands.push_back(command);
         if (mesh)
         {
-            const MorphPose pose(*mesh, instance.states[p.node.value].morph_time);
+            auto& state = instance.states[p.node.value];
+            const MorphPose pose(*mesh, state.morph_time, state.morph_upper);
+            state.morph_upper = pose.upper;
             const auto count = mesh->positions.size() / 2;
-            const auto& state = instance.states[p.node.value];
             const auto emit = [&]<bool Rigid>()
             {
                 const auto store = [&](std::size_t i, Vec2 local)
@@ -1965,13 +2002,20 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                 }
             };
             int x = 0;
-            for (; x < nx; x += 2)
+            const auto emit_batch = [&]<int Count>()
             {
-                auto a = project(x), b = project(x + 1);
-                instance.deform_pair(p.node, a, b);
-                store(x, a);
-                store(x + 1, b);
-            }
+                for (; x + Count <= nx + 1; x += Count)
+                {
+                    std::array<Vec2, static_cast<std::size_t>(Count)> points;
+                    for (int i = 0; i < Count; ++i)
+                        points[static_cast<std::size_t>(i)] = project(x + i);
+                    instance.deform_batch(p.node, points);
+                    for (int i = 0; i < Count; ++i)
+                        store(x + i, points[static_cast<std::size_t>(i)]);
+                }
+            };
+            emit_batch.template operator()<4>();
+            emit_batch.template operator()<2>();
             if (x == nx)
             {
                 store(x, instance.deform(p.node, project(x)));

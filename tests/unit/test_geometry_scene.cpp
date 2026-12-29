@@ -4350,6 +4350,65 @@ TEST_CASE("Geometry capacity covers changing atlas aspect ratios without frame a
     REQUIRE(varying_instance.frame().vertices.empty());
 }
 
+TEST_CASE("Morph weights follow exact keys, nearby frames and large seeks across branches",
+          "[runtime][scene]")
+{
+    auto input = rig();
+    MorphMesh mesh;
+    mesh.positions = {0, 0, 8, 0, 0, 4};
+    mesh.uv = {0, 0, 1, 0, 0, 1};
+    mesh.indices = {0, 1, 2};
+    mesh.deltas = {1, 0, 1, 0, 1, 0};
+    mesh.rank = 1;
+    mesh.weight_bits = {5};
+    mesh.times = {1, 2, 3, 5, 6, 7};
+    mesh.weights = {4, 0, 6, 2, 10, 12, 0, 0};
+    auto& left = input.parts[1].layers[0];
+    left.type = kMorphLayer;
+    left.mesh_division = 0;
+    left.parameterize = field(0);
+    left.parameter = {{"phase", 0, 8, 8, 0, true}};
+    left.morph = std::make_shared<const MorphMesh>(mesh);
+    auto& right = input.parts[2].layers[0];
+    right.type = kMorphLayer;
+    right.mesh_division = 0;
+    right.parameter = left.parameter;
+    right.parameterize = left.parameterize;
+    mesh.times = {2, 6};
+    mesh.weights = {0, 8, 0, 0};
+    right.morph = std::make_shared<const MorphMesh>(mesh);
+    auto compiled = runtime::compile_geometry_scene(input);
+    REQUIRE(compiled.scene);
+    runtime::GeometryInstance instance(*compiled.scene);
+    const auto phase = compiled.scene->find_variable("phase");
+    const auto pick = compiled.scene->find_variable("pick");
+    const auto check = [&](float time, float expected)
+    {
+        CAPTURE(time, expected);
+        REQUIRE(instance.set_parameter(phase, time));
+        REQUIRE(instance.evaluate());
+        const auto id = instance.primitives()[0].node;
+        REQUIRE(instance.sample_atlas_point(id, {0, 0}).x == expected);
+        REQUIRE(instance.build_frame());
+        REQUIRE(instance.frame().vertices.front().x == expected);
+    };
+    check(0, 16);
+    check(1, 16);
+    check(1.5f, 14);
+    check(2, 12);
+    check(8, 24);
+    REQUIRE(instance.set_parameter(pick, 1));
+    check(4, 9);
+    REQUIRE(instance.set_parameter(pick, 0));
+    check(4, 16);
+    check(5.75f, 20);
+    check(6, 22);
+    check(5, 14);
+    check(0, 16);
+    check(7, 24);
+    check(2.5f, 15);
+}
+
 TEST_CASE("Indexed shape weights interpolate, seek and invalidate topology on branch switches",
           "[runtime][scene]")
 {
