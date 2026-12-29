@@ -896,8 +896,13 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         throw std::runtime_error("group composition requires explicit output resize");
     const auto cmd = target.commands;
     const Clip full{0, 0, target.width, target.height};
-    const auto set_scissor = [cmd](Clip clip)
+    Clip scissor{};
+    const auto set_scissor = [&](Clip clip)
     {
+        if (clip.x == scissor.x && clip.y == scissor.y && clip.width == scissor.width &&
+            clip.height == scissor.height)
+            return;
+        scissor = clip;
         VkRect2D rect{
             {clip.x, clip.y},
             {static_cast<std::uint32_t>(clip.width), static_cast<std::uint32_t>(clip.height)}};
@@ -963,11 +968,34 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     pc.global_alpha = isolated ? 1 : view.alpha;
     const auto over = straight ? kStraightOver : (isolated ? kGroupOver : kPremultipliedOver);
     const auto multiply = isolated ? kMultiply : kTargetMultiply;
-    const auto push = [&]()
+    // The mask and colour pipelines use the same layout. Track only commands
+    // recorded by this render call. The final blit binds a different layout.
+    PipelineIndex bound_pipeline = kPipelineCount;
+    VkDescriptorSet bound_set = VK_NULL_HANDLE;
+    PushConstants previous{};
+    const auto draw_indexed =
+        [&](const DrawCommand& draw, PipelineIndex pipeline, VkDescriptorSet set)
     {
-        vkCmdPushConstants(cmd, p.shared->pipeline_layout,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc),
-                           &pc);
+        if (bound_pipeline != pipeline)
+        {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[pipeline]);
+            bound_pipeline = pipeline;
+        }
+        if (bound_set != set)
+        {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipeline_layout,
+                                    0, 1, &set, 0, nullptr);
+            bound_set = set;
+        }
+        // output_size is positive, so the first draw always pushes the block.
+        if (std::memcmp(&pc, &previous, sizeof(pc)) != 0)
+        {
+            vkCmdPushConstants(cmd, p.shared->pipeline_layout,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof(pc), &pc);
+            previous = pc;
+        }
+        vkCmdDrawIndexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
     };
     render::MaskBatch batch;
     const auto clip_for = [&](MaskId id)
@@ -998,8 +1026,6 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 p.mask_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 begin(p.shared->mask_pass, p.mask_framebuffer, p.mask_target.width,
                       p.mask_target.height, true, {});
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                  p.shared->pipelines[kMaskWrite]);
                 pc.use_mask = 0;
                 for (const auto& entry : batch.slots())
                 {
@@ -1015,12 +1041,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                         if (!texture)
                             throw std::runtime_error("prepared mask texture is unavailable");
                         pc.atlas_texels = texture->texel_transform;
-                        push();
-                        // Dummy mask prevents sampling an attachment currently being written.
-                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                p.shared->pipeline_layout, 0, 1, &texture->unmasked,
-                                                0, nullptr);
-                        vkCmdDrawIndexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
+                        // Never sample the mask while writing to it.
+                        draw_indexed(draw, kMaskWrite, texture->unmasked);
                     }
                 }
                 vkCmdEndRenderPass(cmd);
@@ -1045,23 +1067,15 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             throw std::runtime_error("prepared draw texture is unavailable");
         pc.atlas_texels = texture->texel_transform;
         const auto set = command.mask.valid() ? texture->masked : texture->unmasked;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipeline_layout, 0,
-                                1, &set, 0, nullptr);
         if (straight && command.protection == ColorProtection::PreserveTranslucent)
         {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              p.shared->pipelines[kProtectionPass]);
             pc.protection_pass = 1;
             pc.premultiply = 0;
-            push();
-            vkCmdDrawIndexed(cmd, command.index_count, 1, command.first_index, 0, 0);
+            draw_indexed(command, kProtectionPass, set);
             pc.protection_pass = 0;
         }
-        const auto pipe = command.blend == BlendMode::Multiply ? multiply : over;
         pc.premultiply = command.blend == BlendMode::Multiply || !straight ? 1 : 0;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[pipe]);
-        push();
-        vkCmdDrawIndexed(cmd, command.index_count, 1, command.first_index, 0, 0);
+        draw_indexed(command, command.blend == BlendMode::Multiply ? multiply : over, set);
     }
     vkCmdEndRenderPass(cmd);
     if (isolated)
