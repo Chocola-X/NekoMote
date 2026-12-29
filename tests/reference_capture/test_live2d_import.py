@@ -652,6 +652,33 @@ class WallpaperTests(unittest.TestCase):
             spec.loader.exec_module(cubism)
         return cubism, Actor, Core
 
+    def test_drawable_visibility_overrides_stale_opacity_across_blinks(self):
+        cubism, _, Core = self.sampler_fixture()
+
+        class Rig(Core):
+            opacity = cubism.Core.opacity
+            _opacity = np.array([.75], dtype='f')
+            _dynamic_flags = np.zeros(1, dtype='B')
+
+            def update(self):
+                self.xy = [np.array([[0, 0]], dtype='f')]
+                self.order = [0]
+                self._dynamic_flags[0] = next(self.flags)
+
+        rig = Rig()
+        # Hidden, visible, hidden with change bits set, then visible again.
+        rig.flags = iter([0, 3, 2, 1])
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder/'blink.motion3.json'
+            path.write_text(json.dumps(dict(
+                Version=3, Meta=dict(Duration=.1, CurveCount=1, TotalSegmentCount=1,
+                                     TotalPointCount=2),
+                Curves=[dict(Target='Parameter', Id='x', Segments=[0, 0, 0, .1, 1])])))
+            (_, opacity, _), = cubism.blocks(rig, path, path, folder, set())
+        np.testing.assert_array_equal(opacity[:, 0], [0, .75, 0, .75])
+        self.assertEqual(rig._opacity[0], .75)
+
     def test_idle_overlap_respects_source_loop_and_reaction_boundaries(self):
         cubism, _, Core = self.sampler_fixture()
 

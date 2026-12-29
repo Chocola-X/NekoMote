@@ -52,7 +52,8 @@ class Core:
         self.part_opacity = self.array('PartOpacities', Float, parts)
         self.names = self.ids('Drawable', self.count)
         self.order = self.array('RenderOrders', Int)
-        self.opacity = self.array('DrawableOpacities', Float)
+        self._opacity = self.array('DrawableOpacities', Float)
+        self._dynamic_flags = self.array('DrawableDynamicFlags', ct.c_ubyte)
         self.flags = self.array('DrawableConstantFlags', ct.c_ubyte)
         self.textures = self.array('DrawableTextureIndices', Int)
         counts = self.array('DrawableVertexCounts', Int)
@@ -65,6 +66,12 @@ class Core:
         self.call('ReadCanvasInfo', None, self.model, size, origin, ct.byref(scale))
         self.canvas = [round(d) for d in size]
         self.scale = np.array([scale.value, -scale.value], dtype='f')
+
+    @property
+    def opacity(self):
+        # Core may retain the last nonzero opacity after a drawable is hidden.
+        # Bit 0 is IsVisible. Never change Core's borrowed opacity buffer.
+        return np.where(self._dynamic_flags & 1, self._opacity, 0)
 
     def call(self, name, result, *args):
         fn = getattr(self.lib, 'csm' + name)
