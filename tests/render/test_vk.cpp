@@ -342,6 +342,28 @@ TEST_CASE("Vulkan target clear preserve and top-left atlas coordinates match Ope
     REQUIRE(pixel(images.second, 52, 16)[0] > 240);
 }
 
+TEST_CASE("Vulkan protected composition keeps translated and mirrored edges over a backdrop",
+          "[gpu][vulkan]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {255, 0, 0, 255}});
+    auto vertices = quad(-3, -5, 8, 4);
+    const std::array<DrawCommand, 1> commands{{{TextureId{1}, 0, 6}}};
+    RenderFrame frame{vertices, std::span(kIndices).first(6), commands,
+                      ColorComposition::ProtectedStraight};
+    for (bool flip : {false, true})
+    {
+        f.draw({{}, {}, {}, ColorComposition::ProtectedStraight}, {0, 0, 1, {0, 0, 1, 1}});
+        f.host.present();
+        f.draw(frame, {9, 49, 2, {}, .5f, flip}, 64, 64, render_vk::TargetContents::Preserve);
+        const auto images = f.capture();
+        require_same_picture(images);
+        REQUIRE(pixel(images.second, flip ? 60 : 3, 39)[0] >= 127);
+        REQUIRE(pixel(images.second, flip ? 39 : 24, 56)[0] >= 127);
+        REQUIRE(pixel(images.second, 32, 32)[2] == 255);
+    }
+}
+
 TEST_CASE("Vulkan transparent order protection multiply and whole-model fade match OpenGL",
           "[gpu][vulkan]")
 {

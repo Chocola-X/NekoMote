@@ -236,20 +236,7 @@ VkPipeline create_pipeline(VkDevice device, VkRenderPass render_pass, VkPipeline
     return pipeline;
 }
 
-struct Bounds
-{
-    float left{std::numeric_limits<float>::infinity()};
-    float top{std::numeric_limits<float>::infinity()};
-    float right{-std::numeric_limits<float>::infinity()};
-    float bottom{-std::numeric_limits<float>::infinity()};
-    void include(float x, float y) noexcept
-    {
-        left = std::min(left, x);
-        right = std::max(right, x);
-        top = std::min(top, y);
-        bottom = std::max(bottom, y);
-    }
-};
+using render::Bounds;
 
 using render::Clip;
 struct MaskBounds
@@ -357,6 +344,7 @@ struct Renderer::Impl
     std::vector<DrawCommand> commands, mask_commands;
     std::vector<MaskDefinition> masks;
     std::vector<MaskBounds> mask_bounds;
+    Bounds coverage;
     std::size_t vertex_capacity{0}, index_capacity{0}, command_capacity{0}, texture_capacity{0};
     std::size_t mask_command_capacity{0}, mask_capacity{0}, descriptor_texture_capacity{0};
     std::uint64_t prepared_revision{0};
@@ -717,7 +705,7 @@ void Renderer::prepare(RenderFrame frame)
         frame.mask_commands.size() > p.mask_command_capacity ||
         frame.masks.size() > p.mask_capacity)
         throw std::runtime_error("frame exceeds reserved capacity");
-    render::validate_geometry(frame);
+    p.coverage = render::validate_geometry(frame);
     const auto validate = [&p, &frame](const DrawCommand& command)
     {
         if (!p.find_texture(command.texture) || command.first_index > frame.indices.size() ||
@@ -1103,7 +1091,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         p.color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         begin(p.shared->target_pass, target.framebuffer, target.width, target.height, full,
               contents == TargetContents::Clear, view.clear);
-        set_scissor(full);
+        // Only the final composite can be cropped. Clear the requested target
+        // completely and keep two guard pixels around filtered edge texels.
+        set_scissor(straight ? clip(p.coverage, target, view) : full);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[kBlit]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 p.shared->blit_pipeline_layout, 0, 1, &p.blit_set, 0, nullptr);

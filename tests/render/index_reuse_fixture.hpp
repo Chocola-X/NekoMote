@@ -68,10 +68,27 @@ void check_index_reuse(Draw draw, Prepare prepare, Reserve reserve)
         index -= 4;
     REQUIRE(draw(frame).pixels == left); // Zero frame revision always uploads.
 
-    ++frame.revision;
-    vertices[0].x = std::numeric_limits<float>::quiet_NaN();
-    REQUIRE_THROWS(prepare(frame));
-    vertices[0].x = 0;
+    // Reject each component independently, including unreferenced vertices
+    // and the path that collects bounds while validating the stream.
+    auto& v = vertices.back();
+    for (const auto composition :
+         {ColorComposition::PremultipliedOver, ColorComposition::ProtectedStraight})
+    {
+        frame.composition = composition;
+        for (auto* component :
+             {&v.x, &v.y, &v.u, &v.v, &v.color[0], &v.color[1], &v.color[2], &v.color[3]})
+        {
+            const float saved = *component;
+            ++frame.revision;
+            *component = std::numeric_limits<float>::quiet_NaN();
+            REQUIRE_THROWS(prepare(frame));
+            ++frame.revision;
+            *component = -std::numeric_limits<float>::infinity();
+            REQUIRE_THROWS(prepare(frame));
+            *component = saved;
+        }
+    }
+    frame.composition = ColorComposition::PremultipliedOver;
     REQUIRE(render() == left);
     ++frame.revision;
     indices[0] = 99;

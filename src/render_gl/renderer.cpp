@@ -254,20 +254,7 @@ GLsizeiptr byte_size(std::size_t count, std::size_t element)
 } // namespace
 namespace
 {
-struct Bounds
-{
-    float left{std::numeric_limits<float>::infinity()};
-    float top{std::numeric_limits<float>::infinity()};
-    float right{-std::numeric_limits<float>::infinity()};
-    float bottom{-std::numeric_limits<float>::infinity()};
-    void include(float x, float y) noexcept
-    {
-        left = std::min(left, x);
-        right = std::max(right, x);
-        top = std::min(top, y);
-        bottom = std::max(bottom, y);
-    }
-};
+using render::Bounds;
 using render::Clip;
 struct MaskBounds
 {
@@ -682,14 +669,13 @@ void Renderer::prepare(RenderFrame frame)
         frame.mask_commands.size() > p.mask_command_capacity ||
         frame.masks.size() > p.mask_capacity)
         throw std::runtime_error("frame exceeds reserved capacity");
-    render::validate_geometry(frame, p.es2() ? std::numeric_limits<std::uint16_t>::max()
-                                             : std::numeric_limits<std::uint32_t>::max());
+    const auto coverage =
+        render::validate_geometry(frame, p.es2() ? std::numeric_limits<std::uint16_t>::max()
+                                                 : std::numeric_limits<std::uint32_t>::max());
     if (frame.composition == ColorComposition::ProtectedStraight &&
         p.shared->api == ShaderApi::Desktop)
     {
-        p.horizontal_extent = 0;
-        for (const auto& vertex : frame.vertices)
-            p.horizontal_extent = std::max(p.horizontal_extent, std::abs(vertex.x));
+        p.horizontal_extent = std::max({0.f, -coverage.left, coverage.right});
     }
     if (p.es2())
     {
