@@ -101,6 +101,8 @@ struct ParamBinding
 // consecutive XY deltas. Times use the layer's parameter domain like layer keys.
 // Weights are signed integers in key-major order; scale is folded into deltas.
 inline constexpr int kMorphLayer = 100;
+// Native type-12 stencil mode. Type 5 retains the covered region.
+inline constexpr int kInverseStencil = 100;
 inline constexpr std::size_t kMaxMorphRank = 64;
 struct MorphMesh
 {

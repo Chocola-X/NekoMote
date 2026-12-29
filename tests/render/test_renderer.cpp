@@ -621,7 +621,19 @@ TEST_CASE("GPU alpha masks union with observed five-bit precision and reuse resi
     INFO("mask alpha=" << static_cast<int>(sample[3]));
     REQUIRE(sample[3] >= 197);
     REQUIRE(sample[3] <= 198); // quantized union: 16/31 then 24/31; sampling rounds to RGBA8
+    // Complement the union once, not each source before blending.
+    masks[0].inverted = true;
+    renderer.prepare(frame);
+    renderer.render({output.framebuffer, 64, 64}, {});
+    sample = pixel(renderer.capture({output.framebuffer, 64, 64}), 32, 32);
+    REQUIRE(sample[3] >= 57);
+    REQUIRE(sample[3] <= 58);
     masks[0].command_count = 0;
+    renderer.prepare(frame);
+    renderer.render({output.framebuffer, 64, 64}, {});
+    sample = pixel(renderer.capture({output.framebuffer, 64, 64}), 32, 32);
+    REQUIRE(sample[3] == 255);
+    masks[0].inverted = false;
     renderer.prepare(frame);
     renderer.render({output.framebuffer, 64, 64}, {});
     REQUIRE(pixel(renderer.capture({output.framebuffer, 64, 64}), 32, 32)[3] == 0);
@@ -898,6 +910,24 @@ TEST_CASE("C renderer validates real handles and cannot reuse failed frames", "[
     }
     track_allocations = false;
     REQUIRE(allocation_count == 0);
+    // The C frame carries polarity without changing the mask definition's size.
+    REQUIRE(nekomote_renderer_reserve(renderer, {4, 6, 1, 1, 1, 1}) == NEKOMOTE_OK);
+    const auto source = command;
+    command.mask = 1;
+    nekomote_mask_definition mask{NEKOMOTE_MASK_INVERTED, 1};
+    frame.composition = NEKOMOTE_COMPOSITION_PROTECTED_STRAIGHT;
+    frame.mask_commands = &source;
+    frame.mask_command_count = 1;
+    frame.masks = &mask;
+    frame.mask_count = 1;
+    REQUIRE(nekomote_renderer_prepare(renderer, frame) == NEKOMOTE_OK);
+    REQUIRE(nekomote_renderer_resize_output(renderer, 64, 64) == NEKOMOTE_OK);
+    REQUIRE(nekomote_renderer_render(renderer, target, view, NEKOMOTE_TARGET_CLEAR) == NEKOMOTE_OK);
+    REQUIRE(pixel(inspector.capture({output.framebuffer, 64, 64}), 32, 32)[3] == 0);
+    mask.first_command = 0;
+    REQUIRE(nekomote_renderer_prepare(renderer, frame) == NEKOMOTE_OK);
+    REQUIRE(nekomote_renderer_render(renderer, target, view, NEKOMOTE_TARGET_CLEAR) == NEKOMOTE_OK);
+    REQUIRE(pixel(inspector.capture({output.framebuffer, 64, 64}), 32, 32) == red);
     REQUIRE(nekomote_renderer_prepare(renderer, {}) == NEKOMOTE_OK);
     REQUIRE(glGetError() == GL_NO_ERROR);
 }

@@ -84,6 +84,12 @@ python3 tools/migrate_session_v2.py path/to/copied/assets
 共享绘制协议。含该类型的文件需要支持此扩展的播放器。升级播放器后已有曲面模型
 可以直接使用，不必重建。
 
+## 遮罩方向
+
+`type=12` 图层通过 `stencil_composite_mask_layers` 指定同一作用域内的源图层。令 A 表示源纹理 alpha 合成并采样后的覆盖率。`stencil_type=5` 将目标 alpha 乘以 A，原生扩展 `stencil_type=100` 将其乘以 1 − A。反向遮罩的有效范围是整个目标区域。遮罩源未覆盖的像素仍需绘制。该扩展不改变 schema 6 容器布局，旧播放器会拒绝新的遮罩类型。
+
+C++ 绘制帧用 `MaskDefinition::inverted` 表示方向。C ABI 保持 `nekomote_mask_definition` 的大小和字段偏移，在 `first_command` 的最高位传递 `NEKOMOTE_MASK_INVERTED`。直接读取 C 帧的宿主须用 `first_command & NEKOMOTE_MASK_FIRST_INDEX` 取得首条命令的下标。将帧交回同版本渲染器时保留原值。
+
 ## 镜像与参数
 
 `mirror` 和 `mirrored_parameters` 都必须存在。后者保存需反向求值的**完整参数名**，不能重复、为空或引用未声明参数；mirror=false 时须为空。

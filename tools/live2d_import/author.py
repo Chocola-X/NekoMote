@@ -8,6 +8,8 @@ from .tracking import GAZE, Tracking
 
 
 _MORPH_LAYER = 100  # model::kMorphLayer
+_INVERSE_STENCIL = 100  # model::kInverseStencil
+_INVERTED_MASK = 8  # Cubism drawable constant flag
 
 
 def field(value=None):
@@ -53,10 +55,11 @@ class MotionBank:
         self.seams = seams or {}
         self.core, self.tiles, self.warnings = core, tiles, warnings
         # An empty ArtMesh contributes no coverage to a Cubism mask union.
-        # Never silently unmask a target if the entire union is empty.
+        # An empty union hides ordinary targets and leaves inverse targets intact.
         self.masks = {i: tuple(int(j) for j in core.masks[i].flat if len(core.faces[j]))
-                      for i in tiles if len(core.masks[i]) and not core.flags[i] & 8}
-        self.empty_masks = [i for i, mask in self.masks.items() if not mask]
+                      for i in tiles if len(core.masks[i])}
+        self.empty_masks = [i for i, mask in self.masks.items()
+                            if not mask and not core.flags[i] & _INVERTED_MASK]
         self.shapes = {}
         self.states = {}
         self.end = 0
@@ -206,14 +209,13 @@ class MotionBank:
             node.update(type=_MORPH_LAYER, morph=morph)
             if core.flags[i] & 1:
                 self.warnings.add(f'{core.names[i]}: additive highlight approximated with white coverage')
-            if len(core.masks[i]) and any(a for _, a, _ in states):
-                if core.flags[i] & 8:
-                    self.warnings.add(f'{core.names[i]}: inverted mask omitted')
-                else:
-                    mask = layer(core.count+i, f'clip{i}', [key(0, opa=255)])
-                    mask.update(type=12, stencil_type=5, children=[node],
-                                stencil_composite_mask_layers=[f'mesh{j}' for j in self.masks[i]])
-                    node = mask
+            sources = self.masks.get(i)
+            if sources and any(a for _, a, _ in states):
+                stencil = _INVERSE_STENCIL if core.flags[i] & _INVERTED_MASK else 5
+                mask = layer(core.count+i, f'clip{i}', [key(0, opa=255)])
+                mask.update(type=12, stencil_type=stencil, children=[node],
+                            stencil_composite_mask_layers=[f'mesh{j}' for j in sources])
+                node = mask
             layers.append(node)
         return part(name, layers, length)
 

@@ -225,9 +225,12 @@ extern "C"
 
     typedef struct
     {
+        /* Bit 31 complements the union. Lower bits index mask_commands. */
         uint32_t first_command;
         uint32_t command_count;
     } nekomote_mask_definition;
+#define NEKOMOTE_MASK_INVERTED UINT32_C(0x80000000)
+#define NEKOMOTE_MASK_FIRST_INDEX UINT32_C(0x7fffffff)
 
     typedef struct
     {

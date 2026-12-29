@@ -37,7 +37,9 @@ void main() {
     if (pc.use_mask != 0)
     {
         vec3 m = texture(alpha_mask, gl_FragCoord.xy / pc.mask_output_size).rgb;
-        col.a *= pc.use_mask == 1 ? m.g : (pc.use_mask == 2 ? m.r : m.b);
+        int channel = abs(pc.use_mask);
+        float coverage = channel == 1 ? m.g : (channel == 2 ? m.r : m.b);
+        col.a *= pc.use_mask < 0 ? 1.0 - coverage : coverage;
     }
     if (pc.protection_pass != 0 && col.a < 0.0000001) discard;
     output_color = vec4(pc.premultiply != 0 ? col.rgb * col.a : col.rgb, col.a);

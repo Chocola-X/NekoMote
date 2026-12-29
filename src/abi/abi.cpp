@@ -333,7 +333,8 @@ void copy_frame_to_c(const nekomote::RenderFrame& f, std::vector<nekomote_vertex
     c_masks.resize(f.masks.size());
     for (size_t i = 0; i < f.masks.size(); ++i)
     {
-        c_masks[i].first_command = f.masks[i].first_command;
+        c_masks[i].first_command =
+            f.masks[i].first_command | (f.masks[i].inverted ? NEKOMOTE_MASK_INVERTED : 0u);
         c_masks[i].command_count = f.masks[i].command_count;
     }
 
@@ -415,7 +416,8 @@ bool copy_frame_from_c(const nekomote_render_frame& c,
     cpp_masks.resize(c.mask_count);
     for (size_t i = 0; i < c.mask_count; ++i)
     {
-        cpp_masks[i].first_command = c.masks[i].first_command;
+        cpp_masks[i].first_command = c.masks[i].first_command & NEKOMOTE_MASK_FIRST_INDEX;
+        cpp_masks[i].inverted = (c.masks[i].first_command & NEKOMOTE_MASK_INVERTED) != 0;
         cpp_masks[i].command_count = c.masks[i].command_count;
     }
 

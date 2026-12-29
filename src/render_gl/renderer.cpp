@@ -100,7 +100,9 @@ void main() {
     color.a*=global_alpha;
     if (use_mask != 0) {
         vec3 m=SAMPLE(alpha_mask,gl_FragCoord.xy/mask_output_size).rgb;
-        color.a*=use_mask==1 ? m.g : (use_mask==2 ? m.r : m.b);
+        int channel = use_mask < 0 ? -use_mask : use_mask;
+        float coverage = channel == 1 ? m.g : (channel == 2 ? m.r : m.b);
+        color.a *= use_mask < 0 ? 1.0 - coverage : coverage;
     }
     if (protection_pass != 0 && color.a < 0.0000001) discard;
     frag=vec4(premultiply != 0 ? color.rgb*color.a : color.rgb,color.a);
@@ -944,7 +946,10 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     const auto clip_for = [&](MaskId id)
     {
         const auto& bounds = p.mask_bounds[id.value - 1];
-        return intersect(clip(bounds.source, target, view), clip(bounds.content, target, view));
+        const auto content = clip(bounds.content, target, view);
+        return p.masks[id.value - 1].inverted
+                   ? content
+                   : intersect(clip(bounds.source, target, view), content);
     };
     const std::span<const DrawCommand> commands{p.commands};
     for (std::size_t pos = 0; pos < commands.size(); ++pos)
@@ -994,7 +999,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             glEnable(GL_SCISSOR_TEST);
             const auto& r = slot->content;
             glScissor(r.x, r.y, r.width, r.height);
-            glUniform1i(p.shared->use_mask, slot->channel);
+            glUniform1i(p.shared->use_mask,
+                        p.masks[command.mask.value - 1].inverted ? -slot->channel : slot->channel);
         }
         else
         {

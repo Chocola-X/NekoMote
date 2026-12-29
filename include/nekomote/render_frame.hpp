@@ -59,6 +59,8 @@ struct DrawCommand
 struct MaskDefinition
 {
     std::uint32_t first_command{0}, command_count{0};
+    // Complement the filtered union over the entire content, including outside the source.
+    bool inverted{false};
 };
 struct FrameProducer
 {

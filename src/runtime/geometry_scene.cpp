@@ -282,7 +282,9 @@ struct Compiler
         n.scope = scope;
         n.stencil_type = layer.stencil_type;
         n.mask_sources = layer.stencil_composite_mask_layers;
-        require(layer.type != 12 || layer.stencil_type == 5, n.label, "unverified stencil type");
+        require(layer.type != 12 || layer.stencil_type == 5 ||
+                    layer.stencil_type == model::kInverseStencil,
+                n.label, "unverified stencil type");
         n.parent = parent;
         n.guard = guard;
         if (const auto* error = model::morph_error(layer))
@@ -1898,6 +1900,8 @@ GeometryStatus GeometryInstance::build_frame() noexcept
             return {GeometryError::UnsupportedMask, source.node, {}};
         }
         auto& definition = instance.masks[i];
+        definition.inverted =
+            instance.scene.nodes[source.node.value].stencil_type == model::kInverseStencil;
         definition.first_command = static_cast<std::uint32_t>(instance.mask_commands.size());
         for (const auto node : source.members)
         {

@@ -332,6 +332,28 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing mask geometry'):
             author.MotionBank(core, tiles, set(), oversized=oversized).append([block])
 
+    def test_inverse_mask_keeps_hidden_source_and_ignores_empty_union(self):
+        from live2d_import import author, geometry
+        from PIL import Image
+        uv = np.array([[0, 0], [1, 0], [0, 1]], dtype='f')
+        face = np.array([[0, 1, 2]])
+        core = SimpleNamespace(count=3, offsets=[0, 3, 6, 6], flags=[8, 0, 0],
+                               masks=[np.array([1, 2]), [], []], faces=[face, face, []])
+        tiles = {i: geometry.Tile(Image.new('RGBA', (8, 8)), uv, 'sheet') for i in (0, 1)}
+        block = np.tile(uv, (2, 2, 1)), np.array([[1., 0., 0.]]*2), np.zeros((2, 3))
+        bank = author.MotionBank(core, tiles, set())
+        bank.append([block])
+        target, source = bank.finish()['layers']
+        self.assertEqual(target['stencil_type'], 100)
+        self.assertEqual(target['stencil_composite_mask_layers'], [source['label']])
+        self.assertEqual(source['frame_list'][0]['content']['value']['opa']['value'], 0)
+        core.masks[0] = np.array([2])
+        bank = author.MotionBank(core, tiles, set())
+        bank.append([block])
+        target, = bank.finish()['layers']
+        self.assertEqual(target['label'], 'mesh0')
+        self.assertEqual(target['stencil_type'], 0)
+
     def test_rank_limit_rolls_back_only_the_incomplete_take(self):
         from live2d_import import author, geometry
         from unittest.mock import patch

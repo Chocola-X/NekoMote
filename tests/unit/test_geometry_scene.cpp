@@ -2692,7 +2692,7 @@ TEST_CASE("Mutually clipped morph meshes use raw stencil coverage", "[runtime][s
     for (const auto& name : {std::string{"left"}, std::string{"right"}})
     {
         auto mask = layer(name + "_clip", 12, {});
-        mask.stencil_type = 5;
+        mask.stencil_type = name == "left" ? kInverseStencil : 5;
         mask.stencil_composite_mask_layers = {name == "left" ? "right" : "left"};
         auto color = layer(name, kMorphLayer, sprite());
         color.mesh_division = 0;
@@ -2712,6 +2712,7 @@ TEST_CASE("Mutually clipped morph meshes use raw stencil coverage", "[runtime][s
     {
         REQUIRE(frame.commands[i].mask.valid());
         REQUIRE_FALSE(frame.mask_commands[i].mask.valid());
+        REQUIRE(frame.masks[frame.commands[i].mask.value - 1].inverted == (i == 0));
         REQUIRE(frame.mask_commands[i].first_index == frame.commands[1 - i].first_index);
     }
 }

@@ -956,7 +956,10 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     const auto clip_for = [&](MaskId id)
     {
         const auto& bounds = p.mask_bounds[id.value - 1];
-        return intersect(clip(bounds.source, target, view), clip(bounds.content, target, view));
+        const auto content = clip(bounds.content, target, view);
+        return p.masks[id.value - 1].inverted
+                   ? content
+                   : intersect(clip(bounds.source, target, view), content);
     };
     const std::span<const DrawCommand> commands{p.commands};
     for (std::size_t pos = 0; pos < commands.size(); ++pos)
@@ -1012,7 +1015,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             }
             set_scissor(slot->content);
             pc.mask_write = 0;
-            pc.use_mask = slot->channel;
+            pc.use_mask = p.masks[command.mask.value - 1].inverted ? -slot->channel : slot->channel;
         }
         else
         {

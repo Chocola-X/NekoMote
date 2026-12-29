@@ -450,7 +450,19 @@ TEST_CASE("Vulkan five-bit mask union reuses descriptors beyond original exhaust
     REQUIRE(coverage[1] == 255);
     REQUIRE(coverage[3] >= 197);
     REQUIRE(coverage[3] <= 198); // 16/31 union 16/31 rounds to 24/31 stored green.
+    // Complement the union once, not each source before blending.
+    masks[0].inverted = true;
+    f.draw(frame);
+    images = f.capture();
+    require_same_picture(images);
+    REQUIRE(pixel(images.second, 32, 32)[3] >= 57);
+    REQUIRE(pixel(images.second, 32, 32)[3] <= 58);
     masks[0].command_count = 0;
+    f.draw(frame);
+    images = f.capture();
+    require_same_picture(images);
+    REQUIRE(pixel(images.second, 32, 32)[3] == 255);
+    masks[0].inverted = false;
     f.draw(frame);
     images = f.capture();
     require_same_picture(images);
