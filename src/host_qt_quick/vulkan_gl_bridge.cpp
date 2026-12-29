@@ -25,7 +25,7 @@ namespace nekomote::qt_quick
 namespace
 {
 constexpr auto kFormat = VK_FORMAT_R8G8B8A8_UNORM;
-constexpr auto kUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+constexpr auto kUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 constexpr std::uint64_t kTimeoutNs = 5'000'000'000;
 
 void vk_check(VkResult result, const char* operation)
@@ -660,26 +660,23 @@ struct VulkanGlBridge::Impl
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(commands, &begin), "Begin bridge command buffer");
         recording = true;
+        // GL only copies from this image. Preserve the last wallpaper until
+        // the renderer restores its covered regions. A new image starts at age 0.
+        constexpr VkAccessFlags access =
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         if (image_released)
-            barrier(VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, 0,
-                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUEUE_FAMILY_EXTERNAL_KHR, queue_family);
+            barrier(VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, 0, access,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_QUEUE_FAMILY_EXTERNAL_KHR,
+                    queue_family);
         barrier(image_released ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkClearColorValue clear{};
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1,
-                             &range);
-        barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, access,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
         return {commands, reinterpret_cast<void*>(framebuffer), requested.width(),
                 requested.height()};
     }
 
-    void present(unsigned qt_fbo)
+    void present(unsigned qt_fbo, const nekomote_vk_damage& damage)
     {
         require_context();
         if (!recording)
@@ -719,8 +716,15 @@ struct VulkanGlBridge::Impl
             gl->glDisable(GL_FRAMEBUFFER_SRGB);
         gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, gl_fbo);
         gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, qt_fbo);
-        gl->glBlitFramebuffer(0, 0, size.width(), size.height(), 0, 0, size.width(), size.height(),
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        for (const auto& r : damage.regions)
+        {
+            if (!r.width || !r.height)
+                continue;
+            const int right = r.x + r.width;
+            const int top = r.y + r.height;
+            gl->glBlitFramebuffer(r.x, r.y, right, top, r.x, r.y, right, top, GL_COLOR_BUFFER_BIT,
+                                  GL_NEAREST);
+        }
         gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous_read));
         gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previous_draw));
         if (scissor)
@@ -846,13 +850,14 @@ void VulkanGlBridge::wait_noexcept() noexcept
         impl_->submitted = false;
     }
 }
-nekomote_vk_target VulkanGlBridge::begin_frame(QSize size)
+VulkanGlBridge::Frame VulkanGlBridge::begin_frame(QSize size)
 {
-    return impl_->begin_frame(size);
+    const auto target = impl_->begin_frame(size);
+    return {target, impl_->image_released ? 1U : 0U};
 }
-void VulkanGlBridge::present(unsigned qt_fbo)
+void VulkanGlBridge::present(unsigned qt_fbo, const nekomote_vk_damage& damage)
 {
-    impl_->present(qt_fbo);
+    impl_->present(qt_fbo, damage);
 }
 unsigned VulkanGlBridge::validation_errors() const noexcept
 {

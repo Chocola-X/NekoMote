@@ -601,7 +601,7 @@ void UiRenderer::end_frame()
             static_cast<int>(std::min(static_cast<float>(p.height), std::ceil(b) + 1));
         if (right > x && bottom > y)
             p.target.history->cover_ui(
-                {{x, y},
+                {{x, p.target.origin == TargetOrigin::BottomLeft ? p.height - bottom : y},
                  {static_cast<std::uint32_t>(right - x), static_cast<std::uint32_t>(bottom - y)}});
     }
     p.ensure_vertex_buffer(p.vertices.size() * sizeof(Impl::Vertex));

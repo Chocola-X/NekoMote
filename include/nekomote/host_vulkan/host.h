@@ -108,9 +108,9 @@ extern "C"
     static inline nekomote_error vk_host_c_bind_target(const VkHostC* host, nekomote_wallpaper* wp,
                                                        nekomote_vk_target target)
     {
-        return host->direct_frame
-                   ? nekomote_wallpaper_set_vk_surface_target(wp, target, host->image_age)
-                   : nekomote_wallpaper_set_vk_target(wp, target);
+        return host->direct_frame ? nekomote_wallpaper_set_vk_surface_target(
+                                        wp, target, NEKOMOTE_VK_TOP_FIRST, host->image_age)
+                                  : nekomote_wallpaper_set_vk_target(wp, target);
     }
 
     /* 0: presented/offscreen complete, 1: out-of-date (no commit; retry), -1: error.

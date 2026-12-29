@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace nekomote::render_vk
@@ -63,7 +64,7 @@ struct View
 };
 
 // One per independently presented surface. The host attaches it once to a
-// top-left target, then uses the same target for Clear, Preserve and UI draws.
+// retained image, then uses the same target for Clear, Preserve and UI draws.
 // No images or GPU handles are owned. Ages outside the ring force full redraw.
 class SurfaceHistory
 {
@@ -72,13 +73,16 @@ class SurfaceHistory
     // frames ago. Do not count offscreen frames. Start each new image at zero.
     void attach(Target& target, std::uint32_t image_age) noexcept;
 
+    // Pixels changed since this particular image was last used. Coordinates
+    // are physical image rows. No result until the first Clear after attach.
+    // A remote UI handle need not expand the model area across the screen.
+    using Regions = std::array<VkRect2D, 2>;
+    std::optional<Regions> damage() const noexcept;
+
   private:
     friend class Renderer;
     friend class UiRenderer;
 
-    // The UI handle often occupies a remote corner. Keep it separate so a
-    // small overlay does not expand the model's restore rectangle across the screen.
-    using Regions = std::array<VkRect2D, 2>;
     struct Entry
     {
         VkFramebuffer framebuffer{};
@@ -88,6 +92,7 @@ class SurfaceHistory
     std::size_t current_{0};
     Entry previous_{};
     int width_{0}, height_{0};
+    TargetOrigin origin_{};
     View base_{};
     std::uint64_t revision_{0};
     std::weak_ptr<const FrameProducer> producer_;

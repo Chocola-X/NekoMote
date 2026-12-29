@@ -320,29 +320,39 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
             if (framebuffer_dirty_ || !nekomote_wallpaper_paused(state_->wallpaper.get()) ||
                 nekomote_wallpaper_needs_render(state_->wallpaper.get()))
             {
+#if defined(NEKOMOTE_HAS_VULKAN)
+                if (bridge_)
+                {
+                    const auto frame = bridge_->begin_frame(size);
+                    check(nekomote_wallpaper_set_vk_surface_target(
+                              state_->wallpaper.get(), frame.target, NEKOMOTE_VK_BOTTOM_FIRST,
+                              framebuffer_dirty_ ? 0U : frame.image_age),
+                          "set Vulkan frame target");
+                }
+                else
+#endif
                 {
                     auto* gl = QOpenGLContext::currentContext()->functions();
                     gl->glDisable(GL_SCISSOR_TEST);
                     gl->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                     gl->glClearColor(0, 0, 0, 0);
                     gl->glClear(GL_COLOR_BUFFER_BIT);
-                }
-#if defined(NEKOMOTE_HAS_VULKAN)
-                if (bridge_)
-                    check(nekomote_wallpaper_set_vk_target(state_->wallpaper.get(),
-                                                           bridge_->begin_frame(size)),
-                          "set Vulkan frame target");
-                else
-#endif
                     nekomote_wallpaper_set_render_target(state_->wallpaper.get(),
                                                          framebufferObject()->handle());
+                }
                 check(nekomote_wallpaper_render_frame(state_->wallpaper.get()), "render frame");
                 check(nekomote_wallpaper_render_ui(state_->wallpaper.get(),
                                                    paused_ ? 0.0f : static_cast<float>(elapsed)),
                       "render UI");
 #if defined(NEKOMOTE_HAS_VULKAN)
                 if (bridge_)
-                    bridge_->present(framebufferObject()->handle());
+                {
+                    nekomote_vk_damage damage{};
+                    check(
+                        nekomote_wallpaper_get_vk_surface_damage(state_->wallpaper.get(), &damage),
+                        "query Vulkan surface damage");
+                    bridge_->present(framebufferObject()->handle(), damage);
+                }
 #endif
                 framebuffer_dirty_ = false;
                 state_->rendered_frames.fetch_add(1, std::memory_order_relaxed);

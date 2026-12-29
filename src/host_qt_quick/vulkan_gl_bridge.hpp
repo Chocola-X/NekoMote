@@ -3,6 +3,7 @@
 #include <nekomote/abi.h>
 
 #include <QSize>
+#include <cstdint>
 #include <memory>
 
 namespace nekomote::qt_quick
@@ -23,12 +24,17 @@ class VulkanGlBridge
     void wait_ready();
     // Teardown-only drain before the ABI wallpaper releases Vulkan resources.
     void wait_noexcept() noexcept;
-    // Returns a recording primary command buffer outside a render pass. Borrowed
-    // until present(); the color attachment is cleared and attachment-optimal.
-    nekomote_vk_target begin_frame(QSize size);
-    // Records ownership release and submits once. GL waits, copies the image to
-    // qt_fbo, then returns ownership using an external GPU semaphore.
-    void present(unsigned qt_fbo);
+    struct Frame
+    {
+        nekomote_vk_target target;
+        std::uint32_t image_age;
+    };
+    // Borrowed until present(). The host only reads the shared image.
+    // Render the wallpaper once per frame, using bottom-first surface rows.
+    Frame begin_frame(QSize size);
+    // GL copies the changed regions to qt_fbo between external GPU semaphores.
+    // Report age zero to the wallpaper when Qt replaces its copy of the image.
+    void present(unsigned qt_fbo, const nekomote_vk_damage& damage);
     unsigned validation_errors() const noexcept;
 
   private:

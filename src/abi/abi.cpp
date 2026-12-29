@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -1513,14 +1514,9 @@ extern "C"
         }
     }
 
-    enum class TargetRows
-    {
-        BottomFirst,
-        TopFirst
-    };
-
     static nekomote_error bind_vk_target(nekomote_wallpaper* wp, nekomote_vk_target target,
-                                         TargetRows rows, uint32_t image_age)
+                                         nekomote_vk_row_order rows,
+                                         std::optional<uint32_t> image_age)
     {
         if (!wp || !wp->instance)
         {
@@ -1533,10 +1529,8 @@ extern "C"
         vk_target.framebuffer = static_cast<VkFramebuffer>(target.framebuffer);
         vk_target.width = target.width;
         vk_target.height = target.height;
-        vk_target.origin = rows == TargetRows::TopFirst
-                               ? nekomote::render_vk::TargetOrigin::TopLeft
-                               : nekomote::render_vk::TargetOrigin::BottomLeft;
-        return wallpaper_call([&] { return wp->instance->set_vk_target(vk_target, image_age); });
+        return wallpaper_call([&]
+                              { return wp->instance->set_vk_target(vk_target, rows, image_age); });
 #else
         (void)target;
         (void)rows;
@@ -1549,14 +1543,31 @@ extern "C"
     nekomote_error nekomote_wallpaper_set_vk_target(nekomote_wallpaper* wp,
                                                     nekomote_vk_target target)
     {
-        return bind_vk_target(wp, target, TargetRows::BottomFirst, 0);
+        return bind_vk_target(wp, target, NEKOMOTE_VK_BOTTOM_FIRST, std::nullopt);
     }
 
     nekomote_error nekomote_wallpaper_set_vk_surface_target(nekomote_wallpaper* wp,
                                                             nekomote_vk_target target,
+                                                            nekomote_vk_row_order rows,
                                                             uint32_t image_age)
     {
-        return bind_vk_target(wp, target, TargetRows::TopFirst, image_age);
+        return bind_vk_target(wp, target, rows, image_age);
+    }
+
+    nekomote_error nekomote_wallpaper_get_vk_surface_damage(const nekomote_wallpaper* wp,
+                                                            nekomote_vk_damage* damage)
+    {
+        if (!wp || !wp->instance || !damage)
+        {
+            set_error(NEKOMOTE_ERROR_INVALID_INPUT, "null wallpaper or damage output");
+            return NEKOMOTE_ERROR_INVALID_INPUT;
+        }
+#if defined(NEKOMOTE_HAS_VULKAN)
+        return wallpaper_call([&] { return wp->instance->vk_surface_damage(*damage); });
+#else
+        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan backend not built");
+        return NEKOMOTE_ERROR_UNSUPPORTED;
+#endif
     }
 
     nekomote_error nekomote_wallpaper_set_config_path(nekomote_wallpaper* wp, const char* path)

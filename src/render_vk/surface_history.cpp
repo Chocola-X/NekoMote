@@ -55,11 +55,12 @@ SurfaceHistory::restore(const Target& target, const View& base, std::uint64_t re
                         const std::shared_ptr<const FrameProducer>& producer,
                         const std::shared_ptr<const void>& image) noexcept
 {
-    const bool same = width_ == target.width && height_ == target.height && base_ == base &&
-                      revision_ == revision &&
+    const bool same = origin_ == target.origin && width_ == target.width &&
+                      height_ == target.height && base_ == base && revision_ == revision &&
                       (!revision || (producer_.lock() == producer && image_.lock() == image));
     if (!same)
     {
+        origin_ = target.origin;
         width_ = target.width;
         height_ = target.height;
         base_ = base;
@@ -71,15 +72,18 @@ SurfaceHistory::restore(const Target& target, const View& base, std::uint64_t re
         frames_ = {};
     }
     frames_[current_] = {target.framebuffer, {}};
-    auto previous = previous_;
-    previous_ = {};
-    if (!same || previous.framebuffer != target.framebuffer)
-        return {VkRect2D{{0, 0},
-                         {static_cast<std::uint32_t>(target.width),
-                          static_cast<std::uint32_t>(target.height)}},
-                VkRect2D{}};
-    auto& model = previous.regions[0];
-    auto& ui = previous.regions[1];
+    // Consume the old image once, retaining the restored pixels for damage().
+    const bool reuse = same && previous_.framebuffer == target.framebuffer;
+    previous_.framebuffer = VK_NULL_HANDLE;
+    auto& [model, ui] = previous_.regions;
+    if (!reuse)
+    {
+        model = {
+            {0, 0},
+            {static_cast<std::uint32_t>(target.width), static_cast<std::uint32_t>(target.height)}};
+        ui = {};
+        return previous_.regions;
+    }
     // A translucent base must not be drawn twice at the intersection.
     if (static_cast<std::uint32_t>(model.offset.x) < right(ui) &&
         static_cast<std::uint32_t>(ui.offset.x) < right(model) &&
@@ -89,7 +93,24 @@ SurfaceHistory::restore(const Target& target, const View& base, std::uint64_t re
         include(model, ui);
         ui = {};
     }
-    return previous.regions;
+    return previous_.regions;
+}
+
+std::optional<SurfaceHistory::Regions> SurfaceHistory::damage() const noexcept
+{
+    const auto& frame = frames_[current_];
+    if (!frame.framebuffer)
+        return std::nullopt;
+    auto regions = previous_.regions;
+    for (std::size_t i = 0; i < regions.size(); ++i)
+        include(regions[i], frame.regions[i]);
+    // The restored region can already include an open panel or the full image.
+    const auto& area = regions[0];
+    auto& ui = regions[1];
+    if (area.offset.x <= ui.offset.x && area.offset.y <= ui.offset.y && right(area) >= right(ui) &&
+        bottom(area) >= bottom(ui))
+        ui = {};
+    return regions;
 }
 
 void SurfaceHistory::cover_model(VkRect2D rect) noexcept

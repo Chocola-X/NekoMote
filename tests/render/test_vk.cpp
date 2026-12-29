@@ -818,6 +818,62 @@ TEST_CASE("Black surface replacement needs full coverage and clears a moving gro
     REQUIRE(f.host.validation_errors() == 0);
 }
 
+TEST_CASE("Retained GL-compatible images erase UI at its physical rows", "[gpu][vulkan][surface]")
+{
+    Fixture f;
+    render_vk::UiRenderer ui;
+    player::VkCompletionGuard completion{&f.host};
+    REQUIRE(ui.init(f.host.context(), 64, 64));
+    render_vk::SurfaceHistory history;
+    f.vk->prepare({{}, {}, {}, ColorComposition::PremultipliedOver});
+    for (unsigned age : {0U, 1U})
+    {
+        auto target = f.host.begin_frame(64, 64, false);
+        REQUIRE(target.origin == render_vk::TargetOrigin::BottomLeft);
+        history.attach(target, age);
+        REQUIRE_FALSE(history.damage());
+        f.vk->render(target, {0, 0, 1, {0, 0, 0, 1}});
+        if (!age)
+        {
+            ui.set_render_target(target);
+            ui.begin_frame();
+            ui.draw_solid_rect(2, 4, 12, 8, {0, 1, 0, 1});
+            ui.end_frame();
+        }
+        const auto damage = history.damage();
+        REQUIRE(damage);
+        const auto& region = (*damage)[age];
+        if (age)
+        {
+            // Removing the control must also update the host's retained copy.
+            REQUIRE(region.offset.y > 32);
+            REQUIRE(region.offset.y <= 64 - 12);
+            REQUIRE(region.offset.y + region.extent.height >= 64 - 4);
+            REQUIRE((*damage)[0].extent.width == 0);
+        }
+        else
+        {
+            REQUIRE(region.extent.width == 64);
+            REQUIRE(region.extent.height == 64);
+            REQUIRE((*damage)[1].extent.width == 0);
+        }
+        const auto image = f.host.capture(64, 64);
+        REQUIRE(pixel(image, 6, 8)[1] == (age ? 0 : 255));
+        REQUIRE(pixel(image, 6, 55)[1] == 0);
+    }
+    // Same storage, but a different row order invalidates the retained base.
+    auto target = f.host.begin_frame(64, 64, false);
+    target.origin = render_vk::TargetOrigin::TopLeft;
+    history.attach(target, 1);
+    f.vk->render(target, {0, 0, 1, {0, 0, 0, 1}});
+    const auto damage = history.damage();
+    REQUIRE(damage);
+    REQUIRE(damage->front().extent.width == 64);
+    REQUIRE(damage->front().extent.height == 64);
+    f.host.capture(64, 64);
+    REQUIRE(f.host.validation_errors() == 0);
+}
+
 TEST_CASE("Surface restores discarded foreground and UI over the right background",
           "[gpu][vulkan][surface]")
 {
@@ -1202,6 +1258,11 @@ TEST_CASE("Vulkan wallpaper ABI validates borrowed targets and retains model aft
     REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_ERROR_RENDERER);
     REQUIRE(nekomote_wallpaper_set_vk_target(wallpaper.get(), valid) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+    nekomote_vk_damage damage{};
+    REQUIRE(nekomote_wallpaper_get_vk_surface_damage(reference.get(), &damage) ==
+            NEKOMOTE_ERROR_UNSUPPORTED);
+    REQUIRE(nekomote_wallpaper_get_vk_surface_damage(wallpaper.get(), &damage) ==
+            NEKOMOTE_ERROR_INVALID_INPUT);
     auto actual = f.host.capture(64, 64);
     auto expected = f.gl->capture({f.framebuffer, 64, 64});
     require_same_picture(expected, actual);
@@ -1212,16 +1273,30 @@ TEST_CASE("Vulkan wallpaper ABI validates borrowed targets and retains model aft
     fail_allocations = false;
     REQUIRE(load_error == NEKOMOTE_ERROR_OUT_OF_MEMORY);
     const auto next = f.host.begin_frame(64, 64, false);
-    REQUIRE(nekomote_wallpaper_set_vk_target(
-                wallpaper.get(), {next.commands, next.framebuffer, 64, 64}) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_vk_surface_target(wallpaper.get(),
+                                                     {next.commands, next.framebuffer, 64, 64},
+                                                     NEKOMOTE_VK_BOTTOM_FIRST, 0) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_get_vk_surface_damage(wallpaper.get(), &damage) ==
+            NEKOMOTE_ERROR_INVALID_INPUT);
     REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_get_vk_surface_damage(wallpaper.get(), nullptr) ==
+            NEKOMOTE_ERROR_INVALID_INPUT);
+    REQUIRE(nekomote_wallpaper_get_vk_surface_damage(wallpaper.get(), &damage) == NEKOMOTE_OK);
+    REQUIRE(damage.regions[0].width == 64);
+    REQUIRE(damage.regions[0].height == 64);
     require_same_picture(actual, f.host.capture(64, 64));
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 0) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_get_vk_surface_damage(wallpaper.get(), &damage) ==
+            NEKOMOTE_ERROR_INVALID_INPUT);
     const auto surface = f.host.begin_frame(64, 64, true);
     REQUIRE(surface.origin == render_vk::TargetOrigin::TopLeft);
     const nekomote_vk_target native{surface.commands, surface.framebuffer, 64, 64};
-    REQUIRE(nekomote_wallpaper_set_vk_surface_target(reference.get(), native, 0) ==
-            NEKOMOTE_ERROR_UNSUPPORTED);
-    REQUIRE(nekomote_wallpaper_set_vk_surface_target(wallpaper.get(), native, 0) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_vk_surface_target(reference.get(), native, NEKOMOTE_VK_TOP_FIRST,
+                                                     0) == NEKOMOTE_ERROR_UNSUPPORTED);
+    REQUIRE(nekomote_wallpaper_set_vk_surface_target(wallpaper.get(), native, -1, 0) ==
+            NEKOMOTE_ERROR_INVALID_INPUT);
+    REQUIRE(nekomote_wallpaper_set_vk_surface_target(wallpaper.get(), native, NEKOMOTE_VK_TOP_FIRST,
+                                                     0) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
     if (f.host.can_capture())
         require_same_picture(actual, f.host.capture(64, 64));

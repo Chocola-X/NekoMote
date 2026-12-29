@@ -28,8 +28,11 @@ ABI 仅录制模型/背景/UI，桥只提交一次，资源变更前等待 fence
 GL 复制完成；正常帧不使用 glFinish、queue/device idle 或 CPU 像素读回。
 
 Vulkan framebuffer 的 render pass 与 ABI 兼容，包含两项 external dependencies，
-详见 [ABI 契约](abi-contract.md)。内部行序沿用 GL；桥直接复制相同行，
-item 保留既有 `mirrorVertically`，不再额外翻转。
+详见 [ABI 契约](abi-contract.md)。内部行序沿用 GL，桥直接复制相同行，
+item 保留既有 `mirrorVertically`。Qt 只读共享图像，正常帧两边都保有上一帧的
+像素。绑定时报告图像年龄 1，模型和 UI 绘完后按变化矩形更新 Qt FBO。首次使用、
+共享图像重建或 Qt 替换 FBO 时报告 0，整帧重画和复制，即使尺寸与句柄值没变。
+外部信号量的等待和交还在没有变化像素的帧也必须配对。
 
 需要 desktop GL 或 GLES 的 `EXT_memory_object[_fd]`、`EXT_semaphore[_fd]`，同驱动
 Vulkan 的 KHR external memory/semaphore FD、dedicated allocation 与

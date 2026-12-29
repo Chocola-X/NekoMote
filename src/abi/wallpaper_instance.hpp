@@ -12,6 +12,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -47,7 +48,9 @@ class WallpaperInstance
     explicit WallpaperInstance(render_gl::GlLoader loader);
 #if defined(NEKOMOTE_HAS_VULKAN)
     explicit WallpaperInstance(const render_vk::DeviceContext& ctx);
-    nekomote_error set_vk_target(render_vk::Target target, std::uint32_t image_age);
+    nekomote_error set_vk_target(render_vk::Target target, nekomote_vk_row_order rows,
+                                 std::optional<std::uint32_t> image_age);
+    nekomote_error vk_surface_damage(nekomote_vk_damage& damage) const;
 #endif
     ~WallpaperInstance();
     WallpaperInstance(const WallpaperInstance&) = delete;

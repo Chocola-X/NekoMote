@@ -472,8 +472,8 @@ extern "C"
 
     /* Vulkan backend (C wrapper). The host creates and owns the Vulkan
      * instance/device/swapchain; the wallpaper instance only borrows the
-     * device for GPU resource management and command recording. Pass a
-     * nekomote_vk_target before each render_frame/render_ui call. All
+     * device for GPU resource management and command recording. Pass one
+     * nekomote_vk_target per frame, shared by render_frame and render_ui. All
      * renderer resources must be destroyed (via wallpaper_destroy) before
      * the host destroys the Vulkan device. */
     typedef struct
@@ -503,14 +503,37 @@ extern "C"
      * set_vk_target uses GL-compatible rows (bottom row stored first). */
     nekomote_error nekomote_wallpaper_set_vk_target(nekomote_wallpaper* wp,
                                                     nekomote_vk_target target);
-    /* Top row first, same lifetime and format. Use age 0 for a full redraw.
+    typedef int32_t nekomote_vk_row_order;
+    enum
+    {
+        NEKOMOTE_VK_BOTTOM_FIRST = 0,
+        NEKOMOTE_VK_TOP_FIRST
+    };
+    /* Retained surface, same lifetime and format. Use age 0 for a full redraw.
      * Age N>0 guarantees the entire image still contains exactly the output of
      * this wallpaper N surface frames ago (1 = preceding frame). Bind once and
      * render_frame once per surface frame. After external writes, lost contents
      * or a new swapchain pass 0 for each image on first use. */
     nekomote_error nekomote_wallpaper_set_vk_surface_target(nekomote_wallpaper* wp,
                                                             nekomote_vk_target target,
+                                                            nekomote_vk_row_order rows,
                                                             uint32_t image_age);
+
+    typedef struct
+    {
+        int x, y, width, height;
+    } nekomote_vk_region;
+    typedef struct
+    {
+        nekomote_vk_region regions[2];
+    } nekomote_vk_damage;
+    /* After a successful surface render (including any UI), copy out the
+     * regions that may differ from the retained image supplied this frame.
+     * Coordinates use storage rows. Ignore empty regions. Only use for a
+     * destination that held the SAME previous contents as that image. This
+     * does not describe changes since the last swapchain presentation. */
+    nekomote_error nekomote_wallpaper_get_vk_surface_damage(const nekomote_wallpaper* wp,
+                                                            nekomote_vk_damage* damage);
 
     /* Setup */
     /* Optional per-instance panel configuration file. Copies an explicit path

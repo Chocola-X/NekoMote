@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 #include <stdexcept>
 #include <thread>
 
@@ -64,7 +65,9 @@ WallpaperInstance::WallpaperInstance(const render_vk::DeviceContext& ctx)
     controller_cfg_.audio = application::AudioMode::Disabled;
 }
 
-nekomote_error WallpaperInstance::set_vk_target(render_vk::Target target, std::uint32_t image_age)
+nekomote_error WallpaperInstance::set_vk_target(render_vk::Target target,
+                                                nekomote_vk_row_order rows,
+                                                std::optional<std::uint32_t> image_age)
 {
     vk_target_set_ = false;
     if (backend_ != WallpaperBackend::Vulkan)
@@ -78,11 +81,42 @@ nekomote_error WallpaperInstance::set_vk_target(render_vk::Target target, std::u
         set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid Vulkan target handles or output size");
         return NEKOMOTE_ERROR_INVALID_INPUT;
     }
-    if (target.origin == render_vk::TargetOrigin::TopLeft)
-        vk_history_.attach(target, image_age);
+    if (rows != NEKOMOTE_VK_BOTTOM_FIRST && rows != NEKOMOTE_VK_TOP_FIRST)
+    {
+        set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid Vulkan surface row order");
+        return NEKOMOTE_ERROR_INVALID_INPUT;
+    }
+    target.origin = rows == NEKOMOTE_VK_TOP_FIRST ? render_vk::TargetOrigin::TopLeft
+                                                  : render_vk::TargetOrigin::BottomLeft;
+    if (image_age)
+        vk_history_.attach(target, *image_age);
     presentation_dirty_ = true;
     vk_target_ = target;
     vk_target_set_ = true;
+    return NEKOMOTE_OK;
+}
+
+nekomote_error WallpaperInstance::vk_surface_damage(nekomote_vk_damage& damage) const
+{
+    static_assert(std::size(nekomote_vk_damage{}.regions) ==
+                  render_vk::SurfaceHistory::Regions{}.size());
+    if (backend_ != WallpaperBackend::Vulkan)
+    {
+        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan damage on OpenGL wallpaper");
+        return NEKOMOTE_ERROR_UNSUPPORTED;
+    }
+    const auto regions = vk_target_set_ && vk_target_.history ? vk_history_.damage() : std::nullopt;
+    if (!regions)
+    {
+        set_error(NEKOMOTE_ERROR_INVALID_INPUT, "no rendered Vulkan surface for this frame");
+        return NEKOMOTE_ERROR_INVALID_INPUT;
+    }
+    for (std::size_t i = 0; i < regions->size(); ++i)
+    {
+        const auto& r = (*regions)[i];
+        damage.regions[i] = {r.offset.x, r.offset.y, static_cast<int>(r.extent.width),
+                             static_cast<int>(r.extent.height)};
+    }
     return NEKOMOTE_OK;
 }
 #endif
