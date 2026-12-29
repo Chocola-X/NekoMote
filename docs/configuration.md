@@ -101,6 +101,11 @@ X11 启动文件示例：
 }
 ```
 
+资产包可在 `characters/characters.json` 中用角色目录名指定分组标题，用
+`角色目录名/服装目录名` 指定服装名。例如 `"Hero": {"en":"Hero","zh-CN":"主角","zh-TW":"主角","ja":"主人公"}`。
+缺少分组标题时使用内置名称或目录名。静态和自动背景名称分别来自
+`backgrounds/background.json` 和 `backgrounds/dynamic/background.json`。
+
 面板文件最小示例：
 
 ```json

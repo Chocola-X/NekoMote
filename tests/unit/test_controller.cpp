@@ -967,7 +967,6 @@ TEST_CASE("Catalog reads localized character names and group titles", "[catalog]
         f << R"({"chocola/casual-a-with-bell":{"en":"Casual · Pose A · With bell",)"
           << R"("zh-CN":"日常·站姿 A·有铃铛","zh-TW":"日常·站姿 A·有鈴鐺",)"
           << R"("ja":"私服・立ちポーズA・鈴付き"}})";
-        f << "}";
     }
 
     const auto catalog = AssetCatalog::scan(root);
@@ -1001,6 +1000,15 @@ TEST_CASE("Catalog reads localized character names and group titles", "[catalog]
     const auto& unknown_item = unknown_group.items.front();
     REQUIRE(unknown_item.names.resolve(Language::English, unknown_item.fallback_name) ==
             "variant-x");
+
+    std::ofstream(root / "characters" / "characters.json")
+        << R"({"unknownchar":{"en":"Hero","ja":"主人公"},"chocola":"Custom"})";
+    const auto localized = AssetCatalog::scan(root);
+    REQUIRE(localized.character_groups.size() == 2);
+    const auto& hero = localized.character_groups.back();
+    REQUIRE(hero.title.resolve(Language::Japanese, hero.id) == "主人公");
+    REQUIRE(hero.title.resolve(Language::English, hero.id) == "Hero");
+    REQUIRE(localized.character_groups.front().title.en == "Custom");
 
     fs::remove_all(root);
 }

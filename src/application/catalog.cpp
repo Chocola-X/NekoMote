@@ -273,7 +273,8 @@ AssetCatalog AssetCatalog::scan(const fs::path& assets_dir)
             group_index[group_id] = catalog.character_groups.size();
             CharacterGroup group;
             group.id = group_id;
-            group.title = group_title(group_id);
+            const auto title = char_names.find(group_id);
+            group.title = title != char_names.end() ? title->second : group_title(group_id);
             catalog.character_groups.push_back(std::move(group));
         }
         auto& group = catalog.character_groups[group_index[group_id]];
