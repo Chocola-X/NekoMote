@@ -465,6 +465,52 @@ TEST_CASE("Vulkan overlapping masks preserve independent unions across channel e
     REQUIRE(color[3] == 255);
 }
 
+TEST_CASE("Vulkan masks can share a channel on either side of overlapping content",
+          "[gpu][vulkan][mask]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {255, 0, 0, 255}});
+    f.upload(TextureId{2}, {1, 1, {0, 255, 0, 255}});
+    f.upload(TextureId{3}, {1, 1, {0, 0, 0, 0}});
+    const std::array<DrawCommand, 4> sources{
+        {{TextureId{1}, 0, 6}, {TextureId{3}, 0, 6}, {TextureId{3}, 0, 6}, {TextureId{1}, 6, 6}}};
+    const std::array<MaskDefinition, 4> masks{{{0, 1}, {1, 1}, {2, 1}, {3, 1, true}}};
+    // Three coincident masks fill RGB. The fourth must not inherit the
+    // first source or leak into its original position when it moves.
+    const std::array<DrawCommand, 5> commands{
+        {{TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{1}},
+         {TextureId{2}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{2}},
+         {TextureId{2}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{3}},
+         {TextureId{3}, 0, 6},
+         {TextureId{2}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{4}}}};
+    constexpr int width = 193;
+    std::array<RenderVertex, 8> vertices{};
+    const RenderFrame frame{vertices, std::span(kIndices).first(12),
+                            commands, ColorComposition::PremultipliedGroup,
+                            sources,  masks};
+    for (int x : {14, 126})
+    {
+        const auto left = static_cast<float>(x);
+        const auto all = quad(left, 8, left + 36, 60);
+        const auto half = quad(left, 8, left + 18, 60);
+        std::copy(all.begin(), all.end(), vertices.begin());
+        std::copy(half.begin(), half.end(), vertices.begin() + 4);
+        for (bool flip : {false, true})
+        {
+            render_vk::View view;
+            view.flip_x = flip;
+            f.draw(frame, view, width, 95);
+            const auto images = f.capture();
+            require_same_picture(images);
+            const auto at = [&](int dx)
+            { return pixel(images.second, flip ? width - 1 - x - dx : x + dx, 32); };
+            REQUIRE(at(7)[0] == 255);
+            REQUIRE(at(28)[1] == 255);
+            REQUIRE(at(46)[3] == 0);
+        }
+    }
+}
+
 TEST_CASE("Vulkan five-bit mask union reuses descriptors beyond original exhaustion point",
           "[gpu][vulkan]")
 {

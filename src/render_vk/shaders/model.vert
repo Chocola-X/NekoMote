@@ -15,7 +15,8 @@ layout(push_constant) uniform PC {
     int protection_pass;
     int mask_write;
     int use_mask;
-    vec2 mask_output_size;
+    float mask_offset;
+    float padding;
     float global_alpha;
     int over_black;
     vec4 atlas_texels;

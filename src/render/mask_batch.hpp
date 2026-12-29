@@ -78,6 +78,13 @@ struct MaskSlot
     MaskId id;
     Clip content, write, footprint;
     int channel;
+    int offset_x;
+};
+
+enum class MaskPlacement
+{
+    Fixed,
+    Horizontal
 };
 
 // Only mask generation moves ahead. Colour draws keep their original order,
@@ -102,7 +109,7 @@ class MaskBatch
     // can consume a contiguous run using one freshly cleared attachment.
     template <class ClipFor>
     void build(std::span<const DrawCommand> remaining, int width, int height, int mask_width,
-               int mask_height, ClipFor clip_for)
+               int mask_height, ClipFor clip_for, MaskPlacement placement = MaskPlacement::Fixed)
     {
         count_ = 0;
         const auto x = [=](int v)
@@ -118,21 +125,22 @@ class MaskBatch
             // Preserve the independent truncation of origin and extent used by
             // the reference rasterizer. The read footprint also includes edge
             // rounding and two guard texels for bilinear filtering.
-            const Clip write{x(r.x), y(r.y), x(r.width), y(r.height)};
+            Clip write{x(r.x), y(r.y), x(r.width), y(r.height)};
             constexpr int border = 2;
-            const Clip footprint{write.x - border, write.y - border,
-                                 x(r.x + r.width) - write.x + 1 + 2 * border,
-                                 y(r.y + r.height) - write.y + 1 + 2 * border};
-            unsigned busy = 0;
-            for (const auto& slot : slots())
-                if (overlap(slot.footprint, footprint))
-                    busy |= 1u << slot.channel;
-            int channel = 1;
-            while (channel <= 3 && (busy & (1u << channel)))
-                ++channel;
-            if (channel > 3)
+            Clip footprint{write.x - border, write.y - border,
+                           x(r.x + r.width) - write.x + 1 + 2 * border,
+                           y(r.y + r.height) - write.y + 1 + 2 * border};
+            int channel = free_channel(footprint);
+            int offset = 0;
+            if (!channel && placement == MaskPlacement::Horizontal)
+            {
+                offset = place_horizontal(footprint, mask_width, channel);
+                write.x += offset;
+                footprint.x += offset;
+            }
+            if (!channel)
                 break;
-            entries_[count_++] = {id, r, write, footprint, channel};
+            entries_[count_++] = {id, r, write, footprint, channel, offset};
             if (count_ == entries_.size())
                 break;
         }
@@ -143,6 +151,44 @@ class MaskBatch
     {
         return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height &&
                b.y < a.y + a.height;
+    }
+
+    int free_channel(Clip footprint) const noexcept
+    {
+        unsigned busy = 0;
+        for (const auto& slot : slots())
+            if (overlap(slot.footprint, footprint))
+                busy |= 1u << slot.channel;
+        for (int channel = 1; channel <= 3; ++channel)
+            if (!(busy & (1u << channel)))
+                return channel;
+        return 0;
+    }
+
+    // Only try the two neighbours of an overlapping slot. Keep the entire
+    // bilinear footprint in bounds at both positions so edge clamping is
+    // unchanged. Content is always clipped at its original screen location.
+    int place_horizontal(Clip area, int width, int& channel) const noexcept
+    {
+        if (area.x < 0 || area.x + area.width > width)
+            return 0;
+        for (const auto& slot : slots())
+        {
+            const auto& other = slot.footprint;
+            if (!overlap(other, area))
+                continue;
+            for (int x : {other.x - area.width, other.x + other.width})
+            {
+                if (x < 0 || x + area.width > width)
+                    continue;
+                auto candidate = area;
+                candidate.x = x;
+                channel = free_channel(candidate);
+                if (channel)
+                    return x - area.x;
+            }
+        }
+        return 0;
     }
 
     // Bound lookahead storage and conflict checks even for very large scenes.

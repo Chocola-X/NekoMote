@@ -31,7 +31,8 @@ struct PushConstants
     std::int32_t protection_pass{0};
     std::int32_t mask_write{0};
     std::int32_t use_mask{0};
-    float mask_output_size[2]{};
+    float mask_offset{0};
+    float padding{0};
     float global_alpha{1};
     std::int32_t over_black{0};
     std::array<float, 4> atlas_texels{1, 1, 0, 0};
@@ -339,6 +340,7 @@ struct Renderer::Impl
         VkShaderModule blit_vert{VK_NULL_HANDLE}, blit_frag{VK_NULL_HANDLE};
         VkSampler sampler{VK_NULL_HANDLE}, atlas_sampler{VK_NULL_HANDLE};
         std::uint32_t max_texture_size{0};
+        float movable_mask_width{};
         std::string device_name;
         Image dummy;
         // Do not retain an unused output through background-only peers.
@@ -540,6 +542,10 @@ Renderer::Renderer(const DeviceContext& ctx)
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(ctx.physical_device, &props);
     p.shared->device_name = props.deviceName;
+    // A shifted viewport may start one mask width to the left or end
+    // two widths to the right. Stay inside the device's viewport range.
+    const auto& range = props.limits.viewportBoundsRange;
+    p.shared->movable_mask_width = std::min(-range[0], range[1] * 0.5f);
     p.shared->max_texture_size = props.limits.maxImageDimension2D;
     const VkFormatFeatureFlags mask_features =
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
@@ -1025,8 +1031,6 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     const float y_scale = 2 / static_cast<float>(target.height);
     const float color_y = top_left && !isolated ? y_scale : -y_scale;
     pc.projection[1] = color_y;
-    pc.mask_output_size[0] = static_cast<float>(target.width);
-    pc.mask_output_size[1] = static_cast<float>(target.height);
     pc.global_alpha = isolated ? 1 : view.alpha;
     pc.over_black = opaque_base ? 1 : 0;
     const auto over = straight ? kStraightOver : (isolated ? kGroupOver : kPremultipliedOver);
@@ -1080,8 +1084,12 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             const auto* slot = batch.find(command.mask);
             if (!slot)
             {
+                const float mask_width = static_cast<float>(output->mask.width);
+                const auto placement = mask_width <= p.shared->movable_mask_width
+                                           ? render::MaskPlacement::Horizontal
+                                           : render::MaskPlacement::Fixed;
                 batch.build(commands.subspan(pos), target.width, target.height, output->mask.width,
-                            output->mask.height, clip_for);
+                            output->mask.height, clip_for, placement);
                 slot = &batch.slots().front();
                 vkCmdEndRenderPass(cmd);
                 record_image_barrier(cmd, output->mask.handle, output->mask_layout,
@@ -1092,8 +1100,20 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 // Reuse the same bottom-up mask and guard texels on both outputs.
                 pc.projection[1] = -y_scale;
                 pc.use_mask = 0;
+                int offset = 0;
                 for (const auto& entry : batch.slots())
                 {
+                    if (offset != entry.offset_x)
+                    {
+                        offset = entry.offset_x;
+                        const VkViewport viewport{static_cast<float>(offset),
+                                                  0,
+                                                  mask_width,
+                                                  static_cast<float>(output->mask.height),
+                                                  0,
+                                                  1};
+                        vkCmdSetViewport(cmd, 0, 1, &viewport);
+                    }
                     set_scissor(entry.write);
                     pc.mask_write = entry.channel;
                     const auto& definition = p.masks[entry.id.value - 1];
@@ -1120,6 +1140,10 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                       target.height, full, false, {});
             }
             set_scissor(isolated ? slot->content : target_clip(slot->content));
+            // Mask width is a power of two. Integer texel offsets have
+            // an exact representation in normalized coordinates.
+            pc.mask_offset =
+                static_cast<float>(slot->offset_x) / static_cast<float>(output->mask.width);
             pc.mask_write = 0;
             pc.use_mask = p.masks[command.mask.value - 1].inverted ? -slot->channel : slot->channel;
         }

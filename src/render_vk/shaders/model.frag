@@ -17,7 +17,8 @@ layout(push_constant) uniform PC {
     int protection_pass;
     int mask_write;
     int use_mask;
-    vec2 mask_output_size;
+    float mask_offset;
+    float padding;
     float global_alpha;
     int over_black;
     vec4 atlas_texels;
@@ -38,8 +39,10 @@ void main() {
     if (pc.use_mask != 0)
     {
         vec2 pixel = gl_FragCoord.xy;
-        if (pc.projection.y > 0.0) pixel.y = pc.mask_output_size.y - pixel.y;
-        vec3 m = texture(alpha_mask, pixel / pc.mask_output_size).rgb;
+        if (pc.projection.y > 0.0) pixel.y = pc.output_size.y - pixel.y;
+        precise vec2 mask_uv = pixel / pc.output_size;
+        mask_uv.x += pc.mask_offset;
+        vec3 m = texture(alpha_mask, mask_uv).rgb;
         int channel = abs(pc.use_mask);
         float coverage = channel == 1 ? m.g : (channel == 2 ? m.r : m.b);
         col.a *= pc.use_mask < 0 ? 1.0 - coverage : coverage;
