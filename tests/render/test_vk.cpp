@@ -582,6 +582,36 @@ TEST_CASE(
     REQUIRE(pixel(images.second, 454, 550)[3] == 255);
 }
 
+TEST_CASE("Mask bounds distinguish overlapping index ranges and follow new vertex positions",
+          "[gpu][vulkan][mask]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {255, 0, 0, 255}});
+    f.upload(TextureId{2}, {1, 1, {0, 255, 0, 255}});
+    std::array<RenderVertex, 12> vertices{};
+    const auto left = quad(0, 0, 18, 64);
+    const auto full = quad();
+    std::copy(left.begin(), left.end(), vertices.begin());
+    std::copy(full.begin(), full.end(), vertices.begin() + 8);
+    const std::array<DrawCommand, 2> sources{{{TextureId{1}, 0, 6}, {TextureId{1}, 0, 12}}};
+    const std::array<MaskDefinition, 2> masks{{{0, 1}, {1, 1}}};
+    const std::array<DrawCommand, 2> commands{
+        {{TextureId{1}, 12, 6, BlendMode::Over, ColorProtection::None, MaskId{1}},
+         {TextureId{2}, 12, 6, BlendMode::Over, ColorProtection::None, MaskId{2}}}};
+    const RenderFrame frame{vertices, kIndices, commands, ColorComposition::PremultipliedGroup,
+                            sources,  masks};
+    for (int x : {24, 48, 24})
+    {
+        const auto right = quad(static_cast<float>(x), 0, static_cast<float>(x + 14), 64);
+        std::copy(right.begin(), right.end(), vertices.begin() + 4);
+        f.draw(frame);
+        auto images = f.capture();
+        require_same_picture(images);
+        REQUIRE(pixel(images.second, x + 6, 32)[1] == 255);
+        REQUIRE(pixel(images.second, x == 24 ? 54 : 30, 32)[3] == 0);
+    }
+}
+
 TEST_CASE("Vulkan mask clear follows moving and inverted footprints at the image edges",
           "[gpu][vulkan][mask]")
 {

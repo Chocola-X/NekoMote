@@ -256,10 +256,7 @@ namespace
 {
 using render::Bounds;
 using render::Clip;
-struct MaskBounds
-{
-    Bounds source, content;
-};
+using render::MaskBounds;
 Clip clip(const Bounds& bounds, Target target, const View& view) noexcept
 {
     if (!std::isfinite(bounds.left))
@@ -715,42 +712,8 @@ void Renderer::prepare(RenderFrame frame)
         if (mask.first_command > frame.mask_commands.size() ||
             mask.command_count > frame.mask_commands.size() - mask.first_command)
             throw std::runtime_error("invalid mask command range");
-    const auto bounds = [&frame](const DrawCommand& command)
-    {
-        Bounds result;
-        for (std::uint32_t i = 0; i < command.index_count; ++i)
-        {
-            const auto& vertex = frame.vertices[frame.indices[command.first_index + i]];
-            result.include(vertex.x, vertex.y);
-        }
-        return result;
-    };
-    p.mask_bounds.clear();
-    for (const auto& mask : frame.masks)
-    {
-        Bounds result;
-        for (std::uint32_t i = 0; i < mask.command_count; ++i)
-        {
-            const auto bound = bounds(frame.mask_commands[mask.first_command + i]);
-            if (std::isfinite(bound.left))
-            {
-                result.include(bound.left, bound.top);
-                result.include(bound.right, bound.bottom);
-            }
-        }
-        p.mask_bounds.push_back({result, {}});
-    }
-    for (const auto& command : frame.commands)
-        if (command.mask.valid())
-        {
-            const auto b = bounds(command);
-            if (std::isfinite(b.left))
-            {
-                auto& content = p.mask_bounds[command.mask.value - 1].content;
-                content.include(b.left, b.top);
-                content.include(b.right, b.bottom);
-            }
-        }
+    render::collect_mask_bounds(frame, p.mask_bounds);
+
     if (p.vao)
         glBindVertexArray(p.vao);
     glBindBuffer(GL_ARRAY_BUFFER, p.vbo);

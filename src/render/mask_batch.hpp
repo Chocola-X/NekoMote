@@ -6,9 +6,66 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
+
+#include "frame_validation.hpp"
 
 namespace nekomote::render
 {
+struct MaskBounds
+{
+    Bounds source, content;
+};
+
+// Called after validating indices and command ranges. The same piece of geometry
+// can contribute to multiple distinct masks and a colour draw. Share only its
+// bounds within this frame, never the mask's union, clip or sampled coverage.
+inline void collect_mask_bounds(const RenderFrame& frame, std::vector<MaskBounds>& bounds)
+{
+    bounds.clear();
+    if (frame.masks.empty())
+        return;
+
+    struct Range
+    {
+        std::uint32_t first{}, count{};
+        Bounds extent;
+    };
+    // A collision only causes another scan. Keep stack use independent of the
+    // number of masks, and avoid carrying any references into the next frame.
+    std::array<Range, 32> recent{};
+    const auto include = [&](Bounds& group, const DrawCommand& command)
+    {
+        if (!command.index_count)
+            return;
+        auto& range = recent[(command.first_index / 3) % recent.size()];
+        if (range.first != command.first_index || range.count != command.index_count)
+        {
+            Bounds extent;
+            for (auto index : frame.indices.subspan(command.first_index, command.index_count))
+            {
+                const auto& vertex = frame.vertices[index];
+                extent.include(vertex.x, vertex.y);
+            }
+            range = {command.first_index, command.index_count, extent};
+        }
+        group.include(range.extent.left, range.extent.top);
+        group.include(range.extent.right, range.extent.bottom);
+    };
+    for (const auto& mask : frame.masks)
+    {
+        auto& group = bounds.emplace_back();
+        // Inverted masks cover content outside the source as well.
+        if (!mask.inverted)
+            for (const auto& draw :
+                 frame.mask_commands.subspan(mask.first_command, mask.command_count))
+                include(group.source, draw);
+    }
+    for (const auto& draw : frame.commands)
+        if (draw.mask.valid())
+            include(bounds[draw.mask.value - 1].content, draw);
+}
+
 struct Clip
 {
     int x{0}, y{0}, width{0}, height{0};
