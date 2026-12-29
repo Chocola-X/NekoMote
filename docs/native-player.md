@@ -73,6 +73,11 @@ build/dev/bin/nekomote_player --assets assets --character chocola-date-a --mute 
   --check-window build/evidence/owned-window-check
 ```
 
+`--check-window` 也接受成对的 `--model` 和 `--session`。两种入口均重载初始角色，
+核对失败候选保留、暂停图像、缩放与最小化恢复。异步换装和更换背景分别要求目录内
+至少有两套角色和两张背景，条件不足会报告跳过。角色渐变完成的那一帧就检查旧会话
+和渲染资源是否已经释放。
+
 当前独立验证：旧115+9组冻结WebGL代表矩阵及C5镜像范围已通过；本轮V8重审20标准通过、2标量失败，全部22项几何/图像通过。触摸区域诊断已有4种真实布局截图和Fraise B移动缩放后的命中检查。代表范围不是195型号完整认证；单元测试不替代视觉、声音、资源和桌面生命周期。证据索引见整合摘要及development-log，历史性能数据不作为当前收益结论。
 
 `nekomote_abi_host`仅是静音C ABI诊断程序。固定1/60秒、交换前PNG和错误边界已复核，C/C++同初态30步RGBA相同，不用于认证播放器或Plasma插件。

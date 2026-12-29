@@ -598,12 +598,6 @@ nekomote_error WallpaperInstance::advance(double dt)
     if (!initialized_)
         return NEKOMOTE_OK;
     handle_switch_poll();
-    if (controller_.switch_state() == application::SwitchState::Idle && previous_renderer_)
-        previous_renderer_.reset();
-#if defined(NEKOMOTE_HAS_VULKAN)
-    if (controller_.switch_state() == application::SwitchState::Idle && vk_previous_renderer_)
-        vk_previous_renderer_.reset();
-#endif
     handle_background_poll();
     if (output_width_ <= 0 || output_height_ <= 0 || minimized_)
         return NEKOMOTE_OK;
@@ -616,6 +610,14 @@ nekomote_error WallpaperInstance::advance(double dt)
         audio_device_->set_volume(panel_.muted ? 0.0f : panel_.volume);
     controller_.set_audio_level(audio_device_ ? audio_device_->snapshot().rms : 0.0f);
     controller_.advance(dt);
+    // advance can retire the previous session on this frame. Drop the
+    // matching renderer before recording into the new target.
+    if (previous_renderer_ && !controller_.previous_instance())
+        previous_renderer_.reset();
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (vk_previous_renderer_ && !controller_.previous_instance())
+        vk_previous_renderer_.reset();
+#endif
     return check_session();
 }
 
@@ -669,10 +671,7 @@ nekomote_error WallpaperInstance::render_frame()
     {
         renderer_->prepare_centered(controller_.current_instance()->frame(), w, h);
         if (in_crossfade)
-        {
-            controller_.previous_instance()->prepare_frame();
             previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
-        }
         if (w != last_render_width_ || h != last_render_height_)
         {
             if (background_renderer_)
@@ -718,10 +717,7 @@ nekomote_error WallpaperInstance::render_frame()
         }
         vk_renderer_->prepare(controller_.current_instance()->frame());
         if (in_crossfade)
-        {
-            controller_.previous_instance()->prepare_frame();
             vk_previous_renderer_->prepare(controller_.previous_instance()->frame());
-        }
         if (w != last_render_width_ || h != last_render_height_)
         {
             vk_renderer_->resize_output(w, h);

@@ -724,11 +724,9 @@ bool try_switch_sync(application::WallpaperController& controller, GpuHolder& gp
                      entry.name.c_str(), error.what());
         return false;
     }
-    int background_index = -1;
-    if (!background.empty())
-        for (std::size_t i = 0; i < controller.catalog().backgrounds.size(); ++i)
-            if (controller.catalog().backgrounds[i].path() == background)
-                background_index = static_cast<int>(i);
+    // This diagnostic reloads the current background. Its active phase can
+    // differ from the first image listed in the catalog.
+    const int background_index = controller.current_background_index();
     controller.install_candidate_sync(std::move(candidate));
     commit_candidate_gpu(gpu, std::move(*ready));
     controller.set_output_size(std::max(width, 1), std::max(height, 1));
@@ -888,6 +886,9 @@ int run(int argc, char** argv)
 
     GpuHolder gpu;
     application::CandidateCpu candidate;
+    // The owned-window check reloads its initial character before it tests
+    // catalog switches. A directly supplied model has no catalog index.
+    application::CharacterEntry check_entry;
     if (assets_mode)
     {
         const auto& catalog = controller.catalog();
@@ -896,12 +897,16 @@ int run(int argc, char** argv)
             initial = &catalog.characters.front();
         int initial_index = static_cast<int>(initial - catalog.characters.data());
         candidate = controller.load_initial(initial_index, controller_cfg);
+        if (!o.check_window.empty())
+            check_entry = *initial;
     }
     else
     {
         application::CharacterEntry temp_entry{o.model.stem().string(), o.model, o.session,
                                                o.model.parent_path()};
         candidate = controller.load_initial(temp_entry, controller_cfg);
+        if (!o.check_window.empty())
+            check_entry = std::move(temp_entry);
     }
     if (!candidate.ok)
         throw std::runtime_error(candidate.error);
@@ -1062,9 +1067,9 @@ int run(int argc, char** argv)
     bool captured = false;
     int check_frame = 0;
     std::vector<std::uint8_t> paused_pixels;
-    std::optional<Clock::time_point> minimized_check;
+    auto restore_at = Clock::time_point::max();
     bool window_check_passed = false;
-    std::optional<Clock::time_point> resize_check;
+    auto resize_deadline = Clock::time_point::min();
     std::optional<Clock::time_point> async_check;
     int checked_character = -1, checked_background = -1;
     if (!o.check_window.empty())
@@ -1142,12 +1147,12 @@ int run(int argc, char** argv)
 #endif
 
         glfwPollEvents();
-        if (minimized_check && Clock::now() - *minimized_check >= std::chrono::milliseconds(300))
+        if (restore_at != Clock::time_point::max() && Clock::now() >= restore_at)
         {
             if (!surface.minimized)
                 throw std::runtime_error("owned-window iconify callback was not delivered");
             glfwRestoreWindow(window.get());
-            minimized_check.reset();
+            restore_at = Clock::time_point::max();
         }
         check(controller.last_error());
         if (controller.switch_state() == application::SwitchState::Pending)
@@ -1212,8 +1217,6 @@ int run(int argc, char** argv)
                 }
             }
         }
-        if (controller.switch_state() == application::SwitchState::Idle && gpu.previous_renderer)
-            gpu.previous_renderer.reset();
         auto bg_req = controller.poll_background();
         if (bg_req)
         {
@@ -1266,9 +1269,11 @@ int run(int argc, char** argv)
             controller.set_audio_level(0);
         const auto begin = Clock::now();
         if (o.capture.empty())
-        {
             controller.advance(elapsed);
-        }
+        // A fade can end during advance. Retire its GPU resources before the
+        // next recording, while all previous submissions are complete.
+        if (gpu.previous_renderer && !controller.previous_instance())
+            gpu.previous_renderer.reset();
         // Diagnostic capture/check-window paths intentionally keep their exact
         // frame cadence. An interactive paused surface polls async work at 20 Hz
         // but does not prepare or submit another GPU frame until something changes.
@@ -1294,10 +1299,7 @@ int run(int argc, char** argv)
             controller.switch_state() == application::SwitchState::CrossFade &&
             controller.previous_instance();
         if (in_crossfade)
-        {
-            check(controller.previous_instance()->prepare_frame(), controller.previous_program());
             gpu.previous_renderer->prepare(controller.previous_instance()->frame());
-        }
         if (w != last_width || h != last_height)
         {
             gpu.renderer->resize_output(w, h);
@@ -1465,8 +1467,7 @@ int run(int argc, char** argv)
                 const auto* current_program = controller.current_program();
                 const auto origin = controller.origin();
                 const auto scale = controller.scale();
-                const auto& catalog = controller.catalog();
-                auto missing = catalog.characters[controller.current_character_index()];
+                auto missing = check_entry;
                 missing.model_path = missing.model_path / "missing-model.nkm";
                 if (try_switch_sync(controller, gpu, missing, controller_cfg, {}, window.get(),
                                     o.backend
@@ -1476,10 +1477,9 @@ int run(int argc, char** argv)
 #endif
                                     ))
                     throw std::runtime_error("missing candidate unexpectedly succeeded");
-                if (try_switch_sync(controller, gpu,
-                                    catalog.characters[controller.current_character_index()],
-                                    controller_cfg, missing.model_path / "missing-background.png",
-                                    window.get(), o.backend
+                if (try_switch_sync(controller, gpu, check_entry, controller_cfg,
+                                    missing.model_path / "missing-background.png", window.get(),
+                                    o.backend
 #if defined(NEKOMOTE_HAS_VULKAN)
                                     ,
                                     vk_ctx_ptr
@@ -1502,11 +1502,9 @@ int run(int argc, char** argv)
             {
                 (void)capture_frame(w, h);
                 const auto* previous_session = controller.current_instance();
-                const auto& catalog = controller.catalog();
                 const auto background = gpu.current_background_path;
-                if (!try_switch_sync(controller, gpu,
-                                     catalog.characters[controller.current_character_index()],
-                                     controller_cfg, background, window.get(), o.backend
+                if (!try_switch_sync(controller, gpu, check_entry, controller_cfg, background,
+                                     window.get(), o.backend
 #if defined(NEKOMOTE_HAS_VULKAN)
                                      ,
                                      vk_ctx_ptr
@@ -1528,7 +1526,7 @@ int run(int argc, char** argv)
                 if (save("switch-success-paused-b.png").pixels != paused_pixels)
                     throw std::runtime_error("paused image changed");
                 glfwSetWindowSize(window.get(), 640, 800);
-                resize_check = Clock::now();
+                resize_deadline = Clock::now() + std::chrono::seconds(2);
             }
             else if (check_frame == 15)
             {
@@ -1536,10 +1534,9 @@ int run(int argc, char** argv)
                 glfwGetWindowSize(window.get(), &logical_width, &logical_height);
                 if (logical_width == 640 && logical_height == 800)
                 {
-                    resize_check.reset();
                     Surface::key(window.get(), GLFW_KEY_F, 0, GLFW_PRESS, 0);
                 }
-                else if (resize_check && Clock::now() - *resize_check < std::chrono::seconds(2))
+                else if (Clock::now() < resize_deadline)
                     --check_frame;
                 else
                     throw std::runtime_error(
@@ -1550,7 +1547,7 @@ int run(int argc, char** argv)
             {
                 save("resized-fit.png");
                 glfwIconifyWindow(window.get());
-                minimized_check = Clock::now();
+                restore_at = Clock::now() + std::chrono::milliseconds(300);
             }
             else if (check_frame == 17)
             {
