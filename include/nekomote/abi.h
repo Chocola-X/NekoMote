@@ -523,15 +523,20 @@ extern "C"
     {
         int x, y, width, height;
     } nekomote_vk_region;
+    enum
+    {
+        NEKOMOTE_VK_DAMAGE_REGIONS = 3
+    };
     typedef struct
     {
-        nekomote_vk_region regions[3];
+        nekomote_vk_region regions[NEKOMOTE_VK_DAMAGE_REGIONS];
     } nekomote_vk_damage;
-    /* After a successful surface render (including any UI), copy out the
-     * regions that may differ from the retained image supplied this frame.
-     * Coordinates use storage rows. Ignore empty regions. Only use for a
-     * destination that held the SAME previous contents as that image. This
-     * does not describe changes since the last swapchain presentation. */
+    /* Query after a successful surface render (including any UI). The
+     * conservative bounds cover changes relative to both the acquired
+     * image and the preceding frame on this surface. Use for incremental
+     * presentation only when rendering and presenting one-to-one, with
+     * age zero on first use and after lost contents or failed presentation.
+     * Coordinates use storage rows. Ignore empty regions. */
     nekomote_error nekomote_wallpaper_get_vk_surface_damage(const nekomote_wallpaper* wp,
                                                             nekomote_vk_damage* damage);
 

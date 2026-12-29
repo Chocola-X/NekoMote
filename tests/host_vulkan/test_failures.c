@@ -22,6 +22,8 @@ static unsigned fail_allocation;
 static unsigned live_allocations;
 static void* allocations[16];
 static VkResult present_result;
+static VkRectLayerKHR observed_regions[NEKOMOTE_VK_DAMAGE_REGIONS];
+static uint32_t observed_count;
 static unsigned present_calls;
 static unsigned destroyed_framebuffers, destroyed_views;
 static unsigned destroyed_surfaces, destroyed_swapchains, destroyed_semaphores;
@@ -131,9 +133,9 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkEnumeratePhysicalDevices(VkInstance inst
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkEnumerateDeviceExtensionProperties(
     VkPhysicalDevice device, const char* layer, uint32_t* count, VkExtensionProperties* extensions)
 {
-    (void)device;
     (void)layer;
-    *count = multiple_devices && !no_pci ? 2U : 1U;
+    const int incremental = device == (VkPhysicalDevice)(uintptr_t)2;
+    *count = (multiple_devices && !no_pci ? 2U : 1U) + (incremental ? 1U : 0U);
     if (!extensions && failure == FAIL_EXTENSION_COUNT)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (extensions)
@@ -144,6 +146,8 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkEnumerateDeviceExtensionProperties(
         strcpy(extensions[0].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         if (multiple_devices && !no_pci)
             strcpy(extensions[1].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+        if (incremental)
+            strcpy(extensions[*count - 1].extensionName, VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME);
     }
     return VK_SUCCESS;
 }
@@ -257,6 +261,19 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkQueuePresentKHR(VkQueue queue, const VkP
     (void)queue;
     if (info->swapchainCount != 1 || info->waitSemaphoreCount != 1)
         abort();
+    observed_count = 0;
+    if (info->pNext)
+    {
+        const VkPresentRegionsKHR* hints = info->pNext;
+        if (hints->sType != VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR || hints->swapchainCount != 1 ||
+            !hints->pRegions)
+            abort();
+        const VkPresentRegionKHR* region = hints->pRegions;
+        if (!region->rectangleCount || region->rectangleCount > NEKOMOTE_VK_DAMAGE_REGIONS)
+            abort();
+        observed_count = region->rectangleCount;
+        memcpy(observed_regions, region->pRectangles, observed_count * sizeof(*observed_regions));
+    }
     ++present_calls;
     return present_result;
 }
@@ -339,16 +356,56 @@ static void presentation_case(VkResult injected, int expected, int recreate)
     present_result = injected;
     present_calls = 0;
     /* recording=0 models the already-submitted frame, bypassing GPU work. */
-    expect(vk_host_c_present(&host) == expected, "present distinguishes accepted/retry/error");
+    expect(vk_host_c_present(&host, NULL) == expected,
+           "present distinguishes accepted/retry/error");
     expect(present_calls == 1, "present reached injected queue result");
     expect(host.recreate == recreate, "present requests rebuild only when required");
     if (expected >= 0)
         expect(!host.present_frame, "accepted/retry result consumes present request");
     if (expected == 1)
     {
-        expect(vk_host_c_present(&host) == 0, "retry cannot present the obsolete image twice");
+        expect(vk_host_c_present(&host, NULL) == 0,
+               "retry cannot present the obsolete image twice");
         expect(present_calls == 1, "retry result clears obsolete present request");
     }
+}
+
+static void incremental_case(void)
+{
+    reset(FAIL_NONE, 0);
+    VkHostC host = {0};
+    VkHostSwapImage image = {0};
+    host.swap_images = &image;
+    host.requested_w = 64;
+    host.requested_h = 48;
+    host.direct_frame = 1;
+    host.incremental_swapchain = 1;
+    present_result = VK_SUCCESS;
+    nekomote_vk_damage damage = {{{1, 4, 9, 7}, {0, 0, 0, 0}, {57, 40, 7, 8}}};
+    host.present_frame = 1;
+    expect(vk_host_c_present(&host, &damage) == 0 && !observed_count,
+           "the first presentation updates the entire surface");
+    host.present_frame = 1;
+    expect(vk_host_c_present(&host, &damage) == 0 && observed_count == 2 &&
+               observed_regions[0].offset.x == 1 && observed_regions[0].offset.y == 4 &&
+               observed_regions[1].offset.x == 57 && observed_regions[1].offset.y == 40 &&
+               observed_regions[1].extent.width == 7 && observed_regions[1].extent.height == 8 &&
+               !observed_regions[0].layer && !observed_regions[1].layer,
+           "present passes separated nonempty regions in physical coordinates");
+    host.present_frame = 1;
+    damage.regions[2].height++;
+    expect(vk_host_c_present(&host, &damage) == 0 && !observed_count,
+           "an out-of-bounds hint requests the complete image");
+    host.present_frame = 1;
+    damage.regions[2].height--;
+    host.incremental_swapchain = 0;
+    expect(vk_host_c_present(&host, &damage) == 0 && !observed_count,
+           "direct presentation works without the optional extension");
+    host.present_frame = 1;
+    host.incremental_swapchain = 1;
+    host.direct_frame = 0;
+    expect(vk_host_c_present(&host, &damage) == 0 && !observed_count,
+           "never forward unscaled regions to a blitted output");
 }
 
 static void pci_selection_case(const char* selector, uintptr_t expected)
@@ -360,6 +417,9 @@ static void pci_selection_case(const char* selector, uintptr_t expected)
     expect((result == 0) == (expected != 0), "PCI selection reports success only for target");
     expect(host.physical_device == (VkPhysicalDevice)expected,
            "PCI selection does not substitute another device");
+    if (expected)
+        expect(host.has_incremental_present == (expected == 2),
+               "incremental presentation must belong to the selected device");
     expect(live_allocations == 0, "PCI selection frees all temporary allocations");
 }
 
@@ -434,6 +494,7 @@ int main(void)
         selection_case(FAIL_NONE, allocation);
     format_case(0);
     format_case(1);
+    incremental_case();
     presentation_case(VK_SUCCESS, 0, 0);
     presentation_case(VK_SUBOPTIMAL_KHR, 0, 1);
     presentation_case(VK_ERROR_OUT_OF_DATE_KHR, 1, 1);

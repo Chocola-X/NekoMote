@@ -906,7 +906,7 @@ void Host::Impl::render()
 #if defined(NEKOMOTE_HAS_VULKAN)
     if (options_.backend == GraphicsBackend::Vulkan)
     {
-        if (vk_host_c_present(&vk_host_) < 0)
+        if (vk_host_c_present_wallpaper(&vk_host_, wallpaper_) < 0)
             throw std::runtime_error("cannot present Vulkan frame");
     }
     else

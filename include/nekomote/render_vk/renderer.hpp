@@ -73,8 +73,10 @@ class SurfaceHistory
     // frames ago. Do not count offscreen frames. Start each new image at zero.
     void attach(Target& target, std::uint32_t image_age) noexcept;
 
-    // Pixels changed since this particular image was last used. Coordinates
-    // are physical image rows. No result until the first Clear after attach.
+    // Covers both changes to the acquired image and changes since the last
+    // surface frame, in physical rows. No result until the first Clear after
+    // attach. For presentation attach exactly once per frame, resetting the
+    // age after any failed presentation.
     // Keep the model and two separated UI areas (e.g. an icon and a panel).
     using Regions = std::array<VkRect2D, 3>;
     std::optional<Regions> damage() const noexcept;

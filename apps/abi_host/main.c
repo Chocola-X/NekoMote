@@ -838,7 +838,7 @@ int main(int argc, char** argv)
 #if defined(NEKOMOTE_HAS_VULKAN)
         if (use_vulkan)
         {
-            if (vk_host_c_present(&vk_host) < 0)
+            if (vk_host_c_present_wallpaper(&vk_host, wp) < 0)
             {
                 fprintf(stderr, "[abi_host] vk_present failed\n");
                 exit_code = 1;

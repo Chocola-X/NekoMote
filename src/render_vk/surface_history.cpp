@@ -114,9 +114,23 @@ std::optional<SurfaceHistory::Regions> SurfaceHistory::damage() const noexcept
     const auto& frame = frames_[current_];
     if (!frame.framebuffer)
         return std::nullopt;
+    // The image just restored can be several frames old. In addition to
+    // changes on that image, include the foreground actually shown last
+    // frame. The base is identical or restore() requested a full redraw.
+    const auto& last = frames_[(current_ + frames_.size() - 1) % frames_.size()];
     auto regions = previous_.regions;
+    if (!last.framebuffer)
+    {
+        regions = {};
+        regions[0].extent = {static_cast<std::uint32_t>(width_),
+                             static_cast<std::uint32_t>(height_)};
+        return regions;
+    }
     for (std::size_t i = 0; i < regions.size(); ++i)
+    {
         include(regions[i], frame.regions[i]);
+        include(regions[i], last.regions[i]);
+    }
     // The restored region can already include an open panel or the full image.
     const auto& area = regions[0];
     for (std::size_t i = 1; i < regions.size(); ++i)

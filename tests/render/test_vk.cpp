@@ -826,14 +826,25 @@ TEST_CASE("Retained GL-compatible images erase UI at its physical rows", "[gpu][
     REQUIRE(ui.init(f.host.context(), 64, 64));
     render_vk::SurfaceHistory history;
     f.vk->prepare({{}, {}, {}, ColorComposition::PremultipliedOver});
-    for (unsigned age : {0U, 1U})
+    // Redraw the controls in frame 2 and return to the blank image from
+    // frame 1 in frame 3, even on a driver that always returns the same image.
+    constexpr std::array ages{0U, 1U, 1U, 2U};
+    for (std::size_t i = 0; i < ages.size(); ++i)
     {
+        CAPTURE(i);
+        const auto age = ages[i];
+        const bool controls = i % 2 == 0;
         auto target = f.host.begin_frame(64, 64, false);
         REQUIRE(target.origin == render_vk::TargetOrigin::BottomLeft);
+        if (age == 2)
+        {
+            // Reconstruct the acquired image before tracking this frame.
+            f.vk->render(target, {0, 0, 1, {0, 0, 0, 1}});
+        }
         history.attach(target, age);
         REQUIRE_FALSE(history.damage());
         f.vk->render(target, {0, 0, 1, {0, 0, 0, 1}});
-        if (!age)
+        if (controls)
         {
             ui.set_render_target(target);
             ui.begin_frame();
@@ -857,7 +868,7 @@ TEST_CASE("Retained GL-compatible images erase UI at its physical rows", "[gpu][
         };
         if (age)
         {
-            // Erase both controls in the retained copy without transferring
+            // Update both controls in the retained copy without transferring
             // the empty area between them or the unclipped solid rectangle.
             REQUIRE(covered(6, 64 - 1 - 8));
             REQUIRE(covered(58, 64 - 1 - 57));
@@ -873,8 +884,8 @@ TEST_CASE("Retained GL-compatible images erase UI at its physical rows", "[gpu][
             REQUIRE((*damage)[2].extent.width == 0);
         }
         const auto image = f.host.capture(64, 64);
-        REQUIRE(pixel(image, 6, 8)[1] == (age ? 0 : 255));
-        REQUIRE(pixel(image, 58, 57)[2] == (age ? 0 : 255));
+        REQUIRE(pixel(image, 6, 8)[1] == (controls ? 255 : 0));
+        REQUIRE(pixel(image, 58, 57)[2] == (controls ? 255 : 0));
         REQUIRE(pixel(image, 6, 55)[1] == 0);
     }
     // Same storage, but a different row order invalidates the retained base.
@@ -928,6 +939,9 @@ TEST_CASE("Surface restores discarded foreground and UI over the right backgroun
     gl.resize_output(64, 64);
     vk.resize_output(64, 64);
 
+    // Reconstruct what an incremental compositor would see. The last
+    // displayed image can differ from the swap image just reacquired.
+    ImageRgba8 displayed{64, 64, std::vector<std::uint8_t>(64 * 64 * 4)};
     for (int i = 0; i < 29; ++i)
     {
         CAPTURE(i);
@@ -973,6 +987,25 @@ TEST_CASE("Surface restores discarded foreground and UI over the right backgroun
             }
         }
         const auto images = f.capture();
+        const auto damage = target.history->damage();
+        REQUIRE(damage);
+        for (const auto& r : *damage)
+        {
+            REQUIRE(r.offset.x >= 0);
+            REQUIRE(r.offset.y >= 0);
+            REQUIRE(static_cast<unsigned>(r.offset.x) + r.extent.width <= 64);
+            REQUIRE(static_cast<unsigned>(r.offset.y) + r.extent.height <= 64);
+            const auto first =
+                (static_cast<std::size_t>(r.offset.y) * 64 + static_cast<std::size_t>(r.offset.x)) *
+                4;
+            for (std::size_t y = 0; y < r.extent.height; ++y)
+            {
+                const auto at = first + y * 64 * 4;
+                std::copy_n(images.second.pixels.data() + at, r.extent.width * 4,
+                            displayed.pixels.data() + at);
+            }
+        }
+        REQUIRE(displayed.pixels == images.second.pixels);
         f.host.present();
         require_same_picture(images);
     }

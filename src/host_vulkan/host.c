@@ -193,7 +193,7 @@ static void destroy_swapchain(VkHostC* h)
     h->swap_image_count = 0;
     h->present_count = 0;
     h->image_age = 0;
-    h->direct = h->readable = h->direct_frame = 0;
+    h->direct = h->readable = h->direct_frame = h->incremental_swapchain = 0;
     if (h->swapchain)
         vkDestroySwapchainKHR(h->device, h->swapchain, NULL);
     h->swapchain = VK_NULL_HANDLE;
@@ -341,6 +341,9 @@ static int create_swapchain(VkHostC* h, int w, int hgt)
         info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
+    // Present regions use the surface's transformed coordinate system.
+    h->incremental_swapchain = h->has_incremental_present && h->direct &&
+                               caps.currentTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     const VkCompositeAlphaFlagBitsKHR alpha_modes[] = {
         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
         VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR};
@@ -595,11 +598,14 @@ int vk_host_c_select_device(VkHostC* h, VkSurfaceKHR surface, const char* pci_se
         SELECT_CHECK(vkEnumerateDeviceExtensionProperties(devices[d], NULL, &n, extensions),
                      "read device extensions");
         int has_swapchain = 0;
+        int has_incremental = 0;
         int has_pci = 0;
         for (uint32_t i = 0; i < n; ++i)
         {
             if (strcmp(extensions[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0)
                 has_swapchain = 1;
+            if (!strcmp(extensions[i].extensionName, VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME))
+                has_incremental = 1;
             if (!strcmp(extensions[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME))
                 has_pci = 1;
         }
@@ -633,6 +639,7 @@ int vk_host_c_select_device(VkHostC* h, VkSurfaceKHR surface, const char* pci_se
                 best = score;
                 h->physical_device = devices[d];
                 h->graphics_family = i;
+                h->has_incremental_present = has_incremental;
                 memcpy(selected_pci, candidate_pci, sizeof(selected_pci));
             }
         }
@@ -674,13 +681,14 @@ int vk_host_c_create_device(VkHostC* h)
     queue.queueFamilyIndex = h->graphics_family;
     queue.queueCount = 1;
     queue.pQueuePriorities = &priority;
-    const char* ext = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const char* extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+                                VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME};
     VkDeviceCreateInfo info = {0};
     info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &queue;
-    info.enabledExtensionCount = 1;
-    info.ppEnabledExtensionNames = &ext;
+    info.enabledExtensionCount = h->has_incremental_present ? 2U : 1U;
+    info.ppEnabledExtensionNames = extensions;
     VK_CHECK(vkCreateDevice(h->physical_device, &info, NULL, &h->device), "create device");
     vkGetDeviceQueue(h->device, h->graphics_family, 0, &h->graphics_queue);
 
@@ -947,7 +955,28 @@ static int submit(VkHostC* h)
     return 0;
 }
 
-int vk_host_c_present(VkHostC* h)
+static uint32_t present_rectangles(const VkHostC* h, const nekomote_vk_damage* damage,
+                                   VkRectLayerKHR* rects)
+{
+    if (!h->incremental_swapchain || !h->direct_frame || !h->present_count || !damage)
+        return 0;
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < NEKOMOTE_VK_DAMAGE_REGIONS; ++i)
+    {
+        const nekomote_vk_region r = damage->regions[i];
+        if (!r.width || !r.height)
+            continue;
+        // Fall back to the complete image if a hint cannot be used.
+        if (r.x < 0 || r.y < 0 || r.width < 0 || r.height < 0 || r.width > h->requested_w - r.x ||
+            r.height > h->requested_h - r.y ||
+            (r.width == h->requested_w && r.height == h->requested_h))
+            return 0;
+        rects[used++] = (VkRectLayerKHR){{r.x, r.y}, {(uint32_t)r.width, (uint32_t)r.height}, 0};
+    }
+    return used;
+}
+
+int vk_host_c_present(VkHostC* h, const nekomote_vk_damage* changes)
 {
     if (submit(h) != 0)
         return -1;
@@ -961,6 +990,11 @@ int vk_host_c_present(VkHostC* h)
     pi.swapchainCount = 1;
     pi.pSwapchains = &h->swapchain;
     pi.pImageIndices = &h->image_index;
+    VkRectLayerKHR rects[NEKOMOTE_VK_DAMAGE_REGIONS];
+    const VkPresentRegionKHR damage = {present_rectangles(h, changes, rects), rects};
+    const VkPresentRegionsKHR hints = {VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR, NULL, 1, &damage};
+    if (damage.rectangleCount)
+        pi.pNext = &hints;
     VkResult r = vkQueuePresentKHR(h->graphics_queue, &pi);
     if (r == VK_ERROR_OUT_OF_DATE_KHR)
     {

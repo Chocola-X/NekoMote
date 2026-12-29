@@ -1524,7 +1524,7 @@ void Host::Impl::render()
 #if defined(NEKOMOTE_HAS_VULKAN)
     if (options_.backend == GraphicsBackend::Vulkan)
     {
-        const int result = vk_host_c_present(&vk_host_);
+        const int result = vk_host_c_present_wallpaper(&vk_host_, wallpaper_);
         if (result < 0)
             throw std::runtime_error("present Vulkan wallpaper failed");
         if (result > 0)

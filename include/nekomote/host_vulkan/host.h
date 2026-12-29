@@ -75,6 +75,8 @@ typedef struct
     int pending;
     int recording;
     int present_frame;
+    int has_incremental_present;
+    int incremental_swapchain;
     int recreate;
     int requested_w, requested_h;
 } VkHostC;
@@ -114,8 +116,20 @@ extern "C"
     }
 
     /* 0: presented/offscreen complete, 1: out-of-date (no commit; retry), -1: error.
-     * Wayland callers must cancel an uncommitted frame callback on retry. */
-    int vk_host_c_present(VkHostC* host);
+     * Wayland callers must cancel an uncommitted frame callback on retry.
+     * Optional hints must cover every change since the previous presentation.
+     * Passing NULL always requests a full update. */
+    int vk_host_c_present(VkHostC* host, const nekomote_vk_damage* damage);
+
+    static inline int vk_host_c_present_wallpaper(VkHostC* host, const nekomote_wallpaper* wp)
+    {
+        if (!host->direct_frame || !host->incremental_swapchain)
+            return vk_host_c_present(host, NULL);
+        nekomote_vk_damage damage;
+        if (nekomote_wallpaper_get_vk_surface_damage(wp, &damage) != NEKOMOTE_OK)
+            return -1;
+        return vk_host_c_present(host, &damage);
+    }
 
     /* Diagnostic only: w*h*4 bytes, top-left straight RGBA. A direct swapchain
      * capture requires TRANSFER_SRC and a recording frame. Present must still

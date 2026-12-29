@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -140,7 +141,21 @@ class VkHost
     }
     void present()
     {
-        if (vk_host_c_present(&host_) < 0)
+        const auto regions =
+            host_.direct_frame && host_.incremental_swapchain ? history_.damage() : std::nullopt;
+        nekomote_vk_damage damage{};
+        if (regions)
+        {
+            static_assert(NEKOMOTE_VK_DAMAGE_REGIONS ==
+                          render_vk::SurfaceHistory::Regions{}.size());
+            for (std::size_t i = 0; i < regions->size(); ++i)
+            {
+                const auto& r = (*regions)[i];
+                damage.regions[i] = {r.offset.x, r.offset.y, static_cast<int>(r.extent.width),
+                                     static_cast<int>(r.extent.height)};
+            }
+        }
+        if (vk_host_c_present(&host_, regions ? &damage : nullptr) < 0)
             throw std::runtime_error("cannot present Vulkan frame");
     }
     ImageRgba8 capture(int width, int height)
