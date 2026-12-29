@@ -1901,7 +1901,8 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         definition.first_command = static_cast<std::uint32_t>(instance.mask_commands.size());
         for (const auto node : source.members)
         {
-            auto command = instance.node_commands[instance.mask_member(node).value];
+            const auto member = instance.mask_member(node);
+            auto command = instance.node_commands[member.value];
             // Blank helpers contribute no sampled alpha. A resolved source
             // with no sprite commands remains an empty, cleared mask, as in
             // Fraise's special Eye poses; it is not an unresolved source.
@@ -1909,8 +1910,14 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                 continue;
             if (command.mask.valid())
             {
-                instance.commands.clear();
-                return {GeometryError::UnsupportedMask, node, {}};
+                // Morph stencils sample the source texture directly. Its own
+                // clip affects only its colour draw, even for mutual masks.
+                if (!instance.scene.nodes[member.value].morph)
+                {
+                    instance.commands.clear();
+                    return {GeometryError::UnsupportedMask, node, {}};
+                }
+                command.mask = {};
             }
             command.protection = ColorProtection::None;
             command.blend =

@@ -162,11 +162,15 @@ def close_idle(core, poses, motion, warnings):
         samples.append(np.concatenate(core.xy))
         if index == 0:
             order, opacity = core.order.copy(), core.opacity.copy()
-    if not np.array_equal(order, core.order) or not np.array_equal(
-            opacity > 0, core.opacity > 0):
+    # A faint highlight can fade to zero while a continuous rig settles.
+    # Keep hard part switches out of the overlap, and measure geometry only
+    # where the drawable is present at both ends.
+    toggled = (opacity > 0) != (core.opacity > 0)
+    if not np.array_equal(order, core.order) or np.any(
+            toggled & (np.maximum(opacity, core.opacity) >= .5)):
         warnings.add(f'{motion.name}: idle loop unchanged (draw order or visibility switch)')
         return poses
-    visible = np.repeat(opacity > 0, np.diff(core.offsets))
+    visible = np.repeat((opacity > 0) & (core.opacity > 0), np.diff(core.offsets))
     first, second, penultimate, last = samples
     step = np.maximum(np.abs(second-first), np.abs(last-penultimate))
     threshold = core.canvas[1] / 1000 / abs(core.scale[1])
@@ -180,8 +184,16 @@ def close_idle(core, poses, motion, warnings):
     tail = poses[-overlap-1:]
     tail += (poses[:overlap+1] - tail) * (t*t*(3-2*t))
     tail[-1] = poses[overlap]
+    # Some rigs leave a hidden mesh at the zero pose until it is first
+    # activated. Prime those drawables without advancing motion or physics.
+    loop = poses[overlap:]
+    if any(len(xy) and not alpha and not xy.any()
+           for xy, alpha in zip(core.xy, core.opacity)):
+        for row in loop:
+            core.values[:] = row
+            core.update()
     warnings.add(f'{motion.name}: idle loop blended over {overlap} samples at 30 Hz')
-    return poses[overlap:]
+    return loop
 
 
 def blocks(core, model_path, motion, scratch, warnings, *, idle=False):

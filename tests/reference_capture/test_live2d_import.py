@@ -159,7 +159,8 @@ class GeometryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'atlas.png'
             Image.new('RGBA', (8, 8), (10, 20, 30, 255)).save(path)
-            tile = geometry.make_tiles(core, [path])[0]
+            tiles, _ = geometry.make_tiles(core, [path])
+            tile = tiles[0]
             self.assertEqual(tile.image.getpixel((2, 2)), (10, 20, 30, 255))
             np.testing.assert_allclose(tile.uv * tile.image.size, [[1, 1], [13, 1], [1, 9]])
             uv[0, 0] = -1000
@@ -302,6 +303,35 @@ class GeometryTests(unittest.TestCase):
         np.testing.assert_array_equal(unpack_weights(dict(weight_bits=widths, weights=packed)),
                                       values)
 
+    def test_empty_mask_members_and_late_oversized_layer(self):
+        from live2d_import import author, geometry
+        from PIL import Image
+        uv = np.array([[0, 0], [1, 0], [0, 1]], dtype='f')
+        face = np.array([[0, 1, 2]])
+        core = SimpleNamespace(offsets=[0, 3, 6, 9, 12], flags=[0]*4, textures=np.zeros(4),
+                               names=['target', 'source', 'blank', 'large'],
+                               masks=[np.array([1, 2]), np.array([2]), [], []],
+                               faces=[face, face, [], face], uv=[uv, uv, uv, uv*[512, 1]])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)/'tiles.png'
+            Image.new('RGBA', (8, 8), 'white').save(path)
+            tiles, oversized = geometry.make_tiles(core, [path])
+        self.assertEqual(oversized, [3])
+        xy = np.tile(uv, (2, 4, 1))
+        opacity = np.array([[1., 1., 0., 0.]]*2)
+        block = xy, opacity, np.zeros_like(opacity)
+        bank = author.MotionBank(core, tiles, set(), oversized=oversized)
+        bank.append([block])
+        self.assertEqual(bank.masks[0], (1,))
+        self.assertTrue(all(a == 0 for _, a, _ in bank.states[1]))
+        opacity[-1, 3] = 1
+        with self.assertRaisesRegex(ValueError, 'large exceeds atlas'):
+            bank.append([block])
+        opacity[-1, 3] = 0
+        core.masks[0] = np.array([3])
+        with self.assertRaisesRegex(ValueError, 'missing mask geometry'):
+            author.MotionBank(core, tiles, set(), oversized=oversized).append([block])
+
     def test_rank_limit_rolls_back_only_the_incomplete_take(self):
         from live2d_import import author, geometry
         from unittest.mock import patch
@@ -410,7 +440,7 @@ class GeometryTests(unittest.TestCase):
             core = SimpleNamespace(count=2, offsets=[0, 3, 6], textures=np.array([0, 0]),
                                    faces=[np.array([[0, 1, 2]])]*2, uv=[uv]*2,
                                    flags=[4, 4], masks=[np.array([]), np.array([0])])
-            tiles = geometry.make_tiles(core, [source])
+            tiles, _ = geometry.make_tiles(core, [source])
             self.assertEqual(tiles[0].image.getpixel((14, 3))[3], 0)
             self.assertEqual(tiles[0].image.getpixel((3, 14))[3], 255)
             sheets = geometry.atlas(tiles, folder)
@@ -448,7 +478,8 @@ class WallpaperTests(unittest.TestCase):
             image = Image.new('RGBA', (16, 16), (30, 50, 70, 255))
             image.putpixel((9, 8), (111, 22, 33, 128))
             image.save(path)
-            tile = geometry.make_tiles(core, [path])[0]
+            tiles, _ = geometry.make_tiles(core, [path])
+            tile = tiles[0]
             self.assertEqual(tile.image.getpixel((10, 9)), (111, 22, 33, 128))
             self.assertEqual(tile.image.getpixel((14, 14))[3], 0)
 
@@ -690,6 +721,37 @@ class WallpaperTests(unittest.TestCase):
             result = cubism.close_idle(rig, poses.copy(), Path('test'), warnings)
             np.testing.assert_array_equal(result, poses)
             self.assertEqual(bool(warnings), delta == 30)
+
+    def test_idle_faint_fade_primes_lazy_mesh_but_keeps_hard_switch(self):
+        cubism, _, Core = self.sampler_fixture()
+
+        class Rig(Core):
+            canvas = (1000, 1000)
+            scale = np.array([1, -1])
+            offsets = [0, 1, 2, 3]
+            order = np.arange(3)
+            activated = False
+            strength = .1
+
+            def update(self):
+                x = self.values[0]
+                self.activated |= bool(x == 3)
+                self.xy = [np.array([[v, 0]]) for v in (x, x, int(self.activated))]
+                self.opacity = np.array([1, self.strength if x else 0, float(self.activated)])
+
+        poses = np.zeros((25, 1), dtype='f')
+        poses[12] = 3
+        poses[-2:] = 8
+        rig = Rig()
+        rig.strength = 1
+        np.testing.assert_array_equal(
+            cubism.close_idle(rig, poses.copy(), Path('test'), set()), poses)
+        self.assertFalse(rig.activated)
+        rig.strength = .1
+        loop = cubism.close_idle(rig, poses.copy(), Path('test'), set())
+        self.assertTrue(rig.activated)
+        self.assertLess(len(loop), len(poses))
+        np.testing.assert_array_equal(loop[0], loop[-1])
 
     def test_sampler_ends_on_source_motion_without_baked_return(self):
         from unittest.mock import patch

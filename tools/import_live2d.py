@@ -120,7 +120,7 @@ def convert(args, output, scratch):
         bindings = interactions.reactions(config, args.interactions.parent, targets, motions, idle)
         selected = {r.motion for r in bindings} | {idle}
         motions = {name: path for name, path in motions.items() if name in selected}
-    tiles = geometry.make_tiles(core, [folder / p for p in refs['Textures']])
+    tiles, oversized = geometry.make_tiles(core, [folder / p for p in refs['Textures']])
     sheets = geometry.atlas(tiles, output)
     seams = geometry.seams(core, tiles)
     rig = tracking.measure(core, tiles, seams)
@@ -175,7 +175,7 @@ def convert(args, output, scratch):
 
     number = 0
     for group, lips in motion_groups(motions, idle, preview=not bindings):
-        bank = author.MotionBank(core, tiles, warnings, seams)
+        bank = author.MotionBank(core, tiles, warnings, seams, oversized=oversized)
         clips = []
         for label, path in group:
             number += 1
@@ -187,7 +187,7 @@ def convert(args, output, scratch):
                     raise
                 # Only resample this take. Its physics must start from rest.
                 publish(bank, clips, lips)
-                bank = author.MotionBank(core, tiles, warnings, seams)
+                bank = author.MotionBank(core, tiles, warnings, seams, oversized=oversized)
                 clips = []
                 start, length = append(bank, label, path)
             clips.append((label, start, length))

@@ -48,9 +48,15 @@ class MotionBank:
     sample units. Only the caller knows which actions will be triggered together.
     """
 
-    def __init__(self, core, tiles, warnings, seams=None):
+    def __init__(self, core, tiles, warnings, seams=None, *, oversized=()):
+        self.oversized = oversized
         self.seams = seams or {}
         self.core, self.tiles, self.warnings = core, tiles, warnings
+        # An empty ArtMesh contributes no coverage to a Cubism mask union.
+        # Never silently unmask a target if the entire union is empty.
+        self.masks = {i: tuple(int(j) for j in core.masks[i].flat if len(core.faces[j]))
+                      for i in tiles if len(core.masks[i]) and not core.flags[i] & 8}
+        self.empty_masks = [i for i, mask in self.masks.items() if not mask]
         self.shapes = {}
         self.states = {}
         self.end = 0
@@ -69,10 +75,16 @@ class MotionBank:
         for xy, opacity, order in blocks:
             if not len(xy) or self.end + len(xy) > 1 << 24:
                 raise ValueError('invalid motion bank length')
+            # Oversized export layers can stay out of the atlas only while
+            # hidden in every take and unused by any visible mask.
+            for i in self.oversized:
+                if opacity[:, i].max() > 0:
+                    raise ValueError(f'{self.core.names[i]} exceeds atlas page size')
             alpha = np.rint(opacity.astype(float)*255).astype(int)
+            if self.empty_masks:
+                alpha[:, self.empty_masks] = 0
             used = {i for i in self.tiles if alpha[:, i].max() > 0}
-            sources = {int(j) for i in used if not self.core.flags[i] & 8
-                       for j in self.core.masks[i].flat}
+            sources = {j for i in used for j in self.masks.get(i, ())}
             if not sources.issubset(self.tiles):
                 raise ValueError(f'missing mask geometry: {sources.difference(self.tiles)}')
             active = used | sources
@@ -163,8 +175,6 @@ class MotionBank:
             raise ValueError('no visible textured meshes in this motion bank')
         layers = []
         core = self.core
-        sources = {int(j) for i in self.states if not core.flags[i] & 8
-                   for j in core.masks[i].flat}
         length = self.end - 1
         joined = {}
         for i in sorted(self.states):
@@ -196,15 +206,13 @@ class MotionBank:
             node.update(type=_MORPH_LAYER, morph=morph)
             if core.flags[i] & 1:
                 self.warnings.add(f'{core.names[i]}: additive highlight approximated with white coverage')
-            if len(core.masks[i]):
+            if len(core.masks[i]) and any(a for _, a, _ in states):
                 if core.flags[i] & 8:
                     self.warnings.add(f'{core.names[i]}: inverted mask omitted')
-                elif i in sources:
-                    raise ValueError(f'{core.names[i]}: nested mask source unsupported')
                 else:
                     mask = layer(core.count+i, f'clip{i}', [key(0, opa=255)])
                     mask.update(type=12, stencil_type=5, children=[node],
-                                stencil_composite_mask_layers=[f'mesh{j}' for j in core.masks[i].flat])
+                                stencil_composite_mask_layers=[f'mesh{j}' for j in self.masks[i]])
                     node = mask
             layers.append(node)
         return part(name, layers, length)

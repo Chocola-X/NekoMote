@@ -2680,6 +2680,42 @@ TEST_CASE("Automatic grids retain both axes for small and slender source sprites
     }
 }
 
+TEST_CASE("Mutually clipped morph meshes use raw stencil coverage", "[runtime][scene]")
+{
+    auto asset = rig();
+    asset.parts.resize(1);
+    asset.parts[0].layers.clear();
+    auto mesh = std::make_shared<MorphMesh>();
+    mesh->positions = {0, 0, 8, 0, 0, 4};
+    mesh->uv = {0, 0, 1, 0, 0, 1};
+    mesh->indices = {0, 1, 2};
+    for (const auto& name : {std::string{"left"}, std::string{"right"}})
+    {
+        auto mask = layer(name + "_clip", 12, {});
+        mask.stencil_type = 5;
+        mask.stencil_composite_mask_layers = {name == "left" ? "right" : "left"};
+        auto color = layer(name, kMorphLayer, sprite());
+        color.mesh_division = 0;
+        color.morph = mesh;
+        mask.children.push_back(color);
+        asset.parts[0].layers.push_back(mask);
+    }
+    auto compiled = runtime::compile_geometry_scene(asset);
+    REQUIRE(compiled.scene);
+    runtime::GeometryInstance instance(*compiled.scene);
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.build_frame());
+    const auto frame = instance.frame();
+    REQUIRE(frame.commands.size() == 2);
+    REQUIRE(frame.mask_commands.size() == 2);
+    for (std::size_t i = 0; i < 2; ++i)
+    {
+        REQUIRE(frame.commands[i].mask.valid());
+        REQUIRE_FALSE(frame.mask_commands[i].mask.valid());
+        REQUIRE(frame.mask_commands[i].first_index == frame.commands[1 - i].first_index);
+    }
+}
+
 TEST_CASE("Opacity-zero sprites still supply mask geometry without color draws", "[runtime][scene]")
 {
     auto asset = rig();

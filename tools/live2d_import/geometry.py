@@ -63,6 +63,7 @@ _TILE_LIMIT = _PAGE_SIZE - 4
 
 
 def make_tiles(core, paths):
+    oversized = []
     tiles = {}
     for index, path in enumerate(paths):
         with Image.open(path) as source:
@@ -80,7 +81,8 @@ def make_tiles(core, paths):
             lo = np.floor(uv.min(0)).astype(int) - 1
             hi = np.ceil(uv.max(0)).astype(int) + 1
             if (hi - lo).max() > _TILE_LIMIT:
-                raise ValueError(f'drawable {i} exceeds atlas page size')
+                oversized.append(int(i))
+                continue
             if (lo < 0).any() or (hi > source.size).any():
                 xs, ys = (np.arange(a, b).clip(0, limit-1)
                           for a, b, limit in zip(lo, hi, source.size))
@@ -101,7 +103,7 @@ def make_tiles(core, paths):
                 tiles[int(i)] = Tile(bleed(tile, core.flags[i] & 1), (uv - lo) / tile.size)
     if not tiles:
         raise ValueError('no visible texture triangles')
-    return tiles
+    return tiles, oversized
 
 
 # Model pixels. Account for float32 differences at coincident endpoints.
