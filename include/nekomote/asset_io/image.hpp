@@ -38,7 +38,7 @@ struct ImageResult
 ImageResult load_png(const std::filesystem::path& path);
 // Model atlases only: exact nonzero-RGBA bounds plus one filtering texel.
 // Preserves transparent RGB, original UV space and source files. Noninterlaced
-// PNGs use two streaming passes, retaining only the crop and one decoded row.
+// PNGs retain dense rows for in-place cropping or stream a second pass for sparse data.
 ImageResult load_cropped_png(const std::filesystem::path& path);
 // Diagnostic/export only. Returns an empty error string on success.
 std::string write_png(const std::filesystem::path& path, ImageViewRgba8 image);

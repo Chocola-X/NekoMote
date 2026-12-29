@@ -69,8 +69,8 @@ class Renderer
     ~Renderer();
     Renderer(Renderer&&) noexcept;
     Renderer& operator=(Renderer&&) noexcept;
-    // Creates an empty renderer sharing only this context/device's programs and
-    // fixed pipeline state. Geometry, descriptors and intermediates remain
+    // Peers share pipeline state and an immutable placeholder image on this
+    // device. Geometry, descriptors and intermediates remain
     // independent. All peers use the same serial graphics thread and completion
     // contract; the source may die first. The final peer must be
     // destroyed before its context/device. No global or cross-context cache.

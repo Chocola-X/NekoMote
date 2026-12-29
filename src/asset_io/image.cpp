@@ -79,6 +79,7 @@ struct PngReader
     std::vector<png_bytep> rows;
     std::vector<std::uint8_t> row;
     Bounds bounds;
+    bool retained_rows{false};
     char error[256]{};
     ~PngReader()
     {
@@ -158,6 +159,14 @@ bool decode_png(PngReader& reader, DecodedImageRgba8& image, DecodeMode mode, Te
         {
             image.width = static_cast<int>(width);
             image.height = static_cast<int>(height);
+            // Reserve address space only. Anonymous pages are committed as rows
+            // arrive. Leave small and unusually large files on the streaming path.
+            constexpr std::size_t mib = 1024 * 1024;
+            if (stride * height >= mib && stride * height <= 64 * mib)
+            {
+                image.pixels.reserve(stride * height);
+                reader.retained_rows = true;
+            }
         }
         else
             image.pixels.resize(static_cast<std::size_t>(image.width) * image.height * 4);
@@ -165,7 +174,26 @@ bool decode_png(PngReader& reader, DecodedImageRgba8& image, DecodeMode mode, Te
         {
             png_read_row(reader.png, reader.row.data(), nullptr);
             if (mode == DecodeMode::Bounds)
+            {
                 reader.bounds.scan(reader.row.data(), static_cast<int>(width), y);
+                const auto& b = reader.bounds;
+                if (!reader.retained_rows || b.bottom != y + 1)
+                    continue;
+                // Skip trailing empty rows. Bound the extra resident pages
+                // relative to the smallest possible crop seen so far.
+                constexpr std::size_t slack = 2 * 1024 * 1024;
+                const auto required = stride * static_cast<std::size_t>(b.bottom);
+                const auto covered =
+                    static_cast<std::size_t>(b.right - b.left) * (b.bottom - b.top) * 4;
+                if (required > covered + slack)
+                {
+                    reader.retained_rows = false;
+                    std::pmr::vector<std::uint8_t>{&kDecodedPixels}.swap(image.pixels);
+                    continue;
+                }
+                image.pixels.resize(required - stride);
+                image.pixels.insert(image.pixels.end(), reader.row.begin(), reader.row.end());
+            }
             else if (y >= region.top && y - region.top < image.height)
                 std::memcpy(image.pixels.data() +
                                 static_cast<std::size_t>(y - region.top) * image.width * 4,
@@ -237,7 +265,7 @@ ImageResult load_cropped_png(const std::filesystem::path& path)
     PngReader reader;
     if (!read_png(path, reader, r, DecodeMode::Bounds))
         return r;
-    if (!r.image.pixels.empty())
+    if (!reader.retained_rows && !r.image.pixels.empty())
         for (int y = 0; y < r.image.height; ++y)
             reader.bounds.scan(r.image.pixels.data() +
                                    static_cast<std::size_t>(y) * r.image.width * 4,
@@ -259,6 +287,22 @@ ImageResult load_cropped_png(const std::filesystem::path& path)
     const int right = std::min(source_width, bounds.right + 1);
     const int bottom = std::min(source_height, bounds.bottom + 1);
     r.region = {source_width, source_height, left, top};
+    if (reader.retained_rows)
+    {
+        auto& pixels = r.image.pixels;
+        const auto stride = static_cast<std::size_t>(source_width) * 4;
+        const auto row_bytes = static_cast<std::size_t>(right - left) * 4;
+        pixels.resize(stride * bottom); // zero lower filtering gutter
+        if (left || top || right != source_width)
+            for (int y = top; y < bottom; ++y)
+                std::memmove(pixels.data() + (y - top) * row_bytes,
+                             pixels.data() + y * stride + left * 4, row_bytes);
+        r.image.width = right - left;
+        r.image.height = bottom - top;
+        pixels.resize(row_bytes * r.image.height);
+        r.ok = true;
+        return r;
+    }
     if (!r.image.pixels.empty())
     {
         if (left != 0 || top != 0 || right != source_width || bottom != source_height)

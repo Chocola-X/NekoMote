@@ -13,7 +13,8 @@ namespace nekomote::render
 {
 // Reduce the whole stream without a branch per component or index. Validate
 // even on index-buffer reuse, since the current vertex span can shrink.
-inline std::uint32_t validate_geometry(const RenderFrame& frame)
+inline void validate_geometry(const RenderFrame& frame,
+                              std::uint32_t index_limit = std::numeric_limits<std::uint32_t>::max())
 {
     static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
     constexpr std::uint32_t exponent = 0x7f800000u;
@@ -29,11 +30,18 @@ inline std::uint32_t validate_geometry(const RenderFrame& frame)
     if (invalid)
         throw std::runtime_error("nonfinite vertex");
 
-    std::uint32_t largest = 0;
+    if (frame.indices.empty())
+        return;
+    if (frame.vertices.empty())
+        throw std::runtime_error("frame indices without vertices");
+    // Independent comparisons avoid a loop-carried maximum. ES2 also needs
+    // every index to fit in the device's 16-bit element buffer.
+    const auto last =
+        static_cast<std::uint32_t>(std::min<std::size_t>(frame.vertices.size() - 1, index_limit));
+    std::uint32_t out_of_range = 0;
     for (auto index : frame.indices)
-        largest = std::max(largest, index);
-    if (!frame.indices.empty() && largest >= frame.vertices.size())
+        out_of_range |= index > last;
+    if (out_of_range)
         throw std::runtime_error("frame vertex index out of range");
-    return largest;
 }
 } // namespace nekomote::render

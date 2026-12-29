@@ -104,6 +104,29 @@ TEST_CASE("Atlas crop preserves low alpha, transparent RGB and filtering gutters
     REQUIRE(cropped.region.left == 0);
     REQUIRE(cropped.region.top == 0);
 }
+TEST_CASE("Atlas rows keep gaps and gutters through dense and streaming crops", "[image][crop]")
+{
+    constexpr int width = 1024, height = 768;
+    nekomote::ImageRgba8 source{width, height, std::vector<std::uint8_t>(width * height * 4)};
+    TemporaryPng file;
+    for (const int right : {width - 4, 9})
+    {
+        std::fill(source.pixels.begin(), source.pixels.end(), 0);
+        for (const int y : {3, 10, height - 5})
+        {
+            source.pixels[(y * width + 2) * 4 + 3] = 1;
+            source.pixels[(y * width + right) * 4] = 77;
+        }
+        REQUIRE(nekomote::asset_io::write_png(file.path, source).empty());
+        const auto cropped = nekomote::asset_io::load_cropped_png(file.path);
+        require_reconstructed(source, cropped);
+        REQUIRE(cropped.image.width == right + 1);
+        REQUIRE(cropped.image.height == height - 5);
+        REQUIRE(cropped.region.top == 2);
+        REQUIRE(cropped.region.left == 1);
+    }
+}
+
 TEST_CASE("Empty and fully occupied atlases have defined crop storage", "[image][crop]")
 {
     TemporaryPng file;

@@ -315,6 +315,7 @@ struct Renderer::Impl
         VkSampler sampler{VK_NULL_HANDLE}, atlas_sampler{VK_NULL_HANDLE};
         std::uint32_t max_texture_size{0};
         std::string device_name;
+        Image dummy;
         ~Pipelines();
     };
     DeviceContext ctx;
@@ -327,7 +328,7 @@ struct Renderer::Impl
     VkCommandPool upload_pool{VK_NULL_HANDLE};
     VkDescriptorPool descriptor_pool{VK_NULL_HANDLE};
     Buffer vbo, ebo;
-    Image dummy;
+
     struct Texture
     {
         TextureId id;
@@ -376,10 +377,6 @@ struct Renderer::Impl
         pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
         check_vk(vkCreateCommandPool(ctx.device, &pool_info, nullptr, &upload_pool),
                  "create upload pool");
-        ImageRgba8 white;
-        white.width = white.height = 1;
-        white.pixels = {255, 255, 255, 255};
-        dummy = upload_image(white);
     }
 
     VkDescriptorSet allocate_descriptor_set()
@@ -441,8 +438,9 @@ struct Renderer::Impl
         info.pSetLayouts = layouts.data();
         check_vk(vkAllocateDescriptorSets(ctx.device, &info, sets.data()),
                  "allocate model texture descriptors");
-        write_descriptor_set(sets[0], image->view, dummy.view, shared->atlas_sampler);
-        write_descriptor_set(sets[1], image->view, mask_target.view ? mask_target.view : dummy.view,
+        write_descriptor_set(sets[0], image->view, shared->dummy.view, shared->atlas_sampler);
+        write_descriptor_set(sets[1], image->view,
+                             mask_target.view ? mask_target.view : shared->dummy.view,
                              shared->atlas_sampler);
         textures.push_back({id, std::move(image), texel_transform, sets[0], sets[1]});
     }
@@ -585,6 +583,9 @@ Renderer::Renderer(const DeviceContext& ctx)
         p.shared->blit_frag, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, true);
     p.initialize_uploads();
+    // The unmasked sampler always references this immutable white texel.
+    // Create it once, avoiding a staging buffer and fence wait for each peer.
+    p.shared->dummy = p.upload_image(ImageRgba8{1, 1, {255, 255, 255, 255}});
 }
 
 Renderer::~Renderer() = default;
@@ -621,7 +622,8 @@ void Renderer::reserve(Capacity capacity)
                  "create model descriptor pool");
         p.descriptor_texture_capacity = capacity.textures;
         p.blit_set = p.allocate_descriptor_set();
-        p.write_descriptor_set(p.blit_set, p.dummy.view, p.dummy.view, p.shared->sampler);
+        p.write_descriptor_set(p.blit_set, p.shared->dummy.view, p.shared->dummy.view,
+                               p.shared->sampler);
     }
     else if (capacity.textures > p.descriptor_texture_capacity)
         throw std::runtime_error("texture reserve exceeds established descriptor capacity");
@@ -864,7 +866,8 @@ void Renderer::resize_output(int width, int height)
     p.color_layout = p.mask_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     p.output_width = width;
     p.output_height = height;
-    p.write_descriptor_set(p.blit_set, p.color_target.view, p.dummy.view, p.shared->sampler);
+    p.write_descriptor_set(p.blit_set, p.color_target.view, p.shared->dummy.view,
+                           p.shared->sampler);
     for (const auto& texture : p.textures)
         p.write_descriptor_set(texture.masked, texture.image->view, p.mask_target.view,
                                p.shared->atlas_sampler);

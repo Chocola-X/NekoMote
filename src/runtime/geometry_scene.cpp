@@ -346,6 +346,7 @@ struct Compiler
                         b.range_begin <= b.range_end && b.division >= 0,
                     n.label, "invalid parameter range");
         }
+        n.keys.reserve(layer.frame_list.size());
         std::set<ResourceId> motions;
         float previous = -std::numeric_limits<float>::infinity();
         for (const auto& f : layer.frame_list)
@@ -412,8 +413,16 @@ void compile_mesh_layout(CompiledData& data)
                 node.label, "mesh transition needs a unique sprite per selector branch");
         auto& prototype = prototypes[resource.value];
         if (prototype)
+        {
             require(prototype->uv == mesh.uv && prototype->indices == mesh.indices, node.label,
                     "incompatible mesh transition topology or UV");
+            // The selector admits one branch at a time. Even during a fade,
+            // an outgoing sprite is appended only if the target lacks it.
+            // Keep the expanded-scene safety limit, but reserve one copy per
+            // resource in the instance and both GPU buffers.
+            data.vertex_capacity -= mesh.positions.size() / 2;
+            data.index_capacity -= mesh.indices.size();
+        }
         else
         {
             prototype = &mesh;
@@ -1244,6 +1253,10 @@ float GeometryInstance::scale() const noexcept
 GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
 {
     auto& instance = *impl_;
+    // Only the previous frame's primitives could populate these slots.
+    // Clear before discarding the list, including on locator-only evaluations.
+    for (const auto& primitive : instance.primitives)
+        instance.node_commands[primitive.node.value] = {};
     instance.primitives.clear();
     instance.commands.clear();
     instance.mask_commands.clear();
@@ -1745,7 +1758,6 @@ GeometryStatus GeometryInstance::build_frame() noexcept
     instance.commands.clear();
     instance.mask_commands.clear();
     std::fill(instance.masks.begin(), instance.masks.end(), MaskDefinition{});
-    std::fill(instance.node_commands.begin(), instance.node_commands.end(), DrawCommand{});
     // evaluate() already recorded exactly the visible mask users for these primitives.
     if (!instance.evaluated || instance.evaluation != GeometryEvaluation::Frame)
         return {GeometryError::UnsupportedTransform, {}, {}};
@@ -1828,29 +1840,40 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         {
             const MorphPose pose(*mesh, instance.states[p.node.value].morph_time);
             const auto count = mesh->positions.size() / 2;
-            const auto store = [&](std::size_t i, Vec2 local)
+            const auto& state = instance.states[p.node.value];
+            const auto emit = [&]<bool Rigid>()
             {
-                auto& vertex = instance.vertices[base + i];
-                const auto point = instance.deform(p.node, world.apply(local.x, local.y));
-                vertex.x = point.x;
-                vertex.y = point.y;
-                vertex.color = {1, 1, 1, p.opacity};
-                if (!reuse_uv)
+                const auto store = [&](std::size_t i, Vec2 local)
                 {
-                    vertex.u = (r.left + mesh->uv[2 * i] * r.width) * inv_tex_w;
-                    vertex.v = (r.top + mesh->uv[2 * i + 1] * r.height) * inv_tex_h;
+                    auto& vertex = instance.vertices[base + i];
+                    const auto position = world.apply(local.x, local.y);
+                    const auto point = Rigid ? position : instance.deform(p.node, position);
+                    vertex.x = point.x;
+                    vertex.y = point.y;
+                    vertex.color = {1, 1, 1, p.opacity};
+                    if (!reuse_uv)
+                    {
+                        vertex.u = (r.left + mesh->uv[2 * i] * r.width) * inv_tex_w;
+                        vertex.v = (r.top + mesh->uv[2 * i + 1] * r.height) * inv_tex_h;
+                    }
+                };
+                constexpr std::size_t block = 4;
+                std::size_t first_vertex = 0;
+                for (; first_vertex + block <= count; first_vertex += block)
+                {
+                    const auto points = pose.points<block>(first_vertex);
+                    for (std::size_t j = 0; j < block; ++j)
+                        store(first_vertex + j, points[j]);
                 }
+                for (; first_vertex < count; ++first_vertex)
+                    store(first_vertex, pose.points<1>(first_vertex)[0]);
             };
-            constexpr std::size_t block = 4;
-            std::size_t first_vertex = 0;
-            for (; first_vertex + block <= count; first_vertex += block)
-            {
-                const auto points = pose.points<block>(first_vertex);
-                for (std::size_t j = 0; j < block; ++j)
-                    store(first_vertex + j, points[j]);
-            }
-            for (; first_vertex < count; ++first_vertex)
-                store(first_vertex, pose.points<1>(first_vertex)[0]);
+            // A triangle sprite can still inherit a curve or an attachment.
+            // Select once per sprite, keeping the same world rounding in both paths.
+            if (!state.transform.mesh && !state.next_curve.valid() && !state.excluded_curve.valid())
+                emit.template operator()<true>();
+            else
+                emit.template operator()<false>();
             if (instance.mesh_weight < 1)
             {
                 const auto id = instance.states[p.node.value].pose.resource.value;

@@ -212,9 +212,9 @@ bool has_pixel_buffers(ShaderApi api)
 {
     return api == ShaderApi::Es3 || (api != ShaderApi::Es2 && GLAD_GL_VERSION_2_1);
 }
-std::unique_ptr<Intermediate> intermediate(int width, int height, GLenum type, ShaderApi api)
+std::shared_ptr<Intermediate> intermediate(int width, int height, GLenum type, ShaderApi api)
 {
-    auto target = std::make_unique<Intermediate>();
+    auto target = std::make_shared<Intermediate>();
     target->width = width;
     target->height = height;
     glGenTextures(1, &target->texture);
@@ -311,6 +311,9 @@ struct Renderer::Impl
 {
     struct Programs
     {
+        // Peers draw serially. Each pass clears its scratch attachments before
+        // use. A background-only peer must not keep a previous output alive.
+        std::weak_ptr<Intermediate> last_color, last_mask;
         ShaderApi api{ShaderApi::Desktop};
         GLuint blit_vbo{0};
         GLenum atlas_target{GL_TEXTURE_RECTANGLE};
@@ -358,9 +361,10 @@ struct Renderer::Impl
     }
     GLuint vao{0}, vbo{0}, ebo{0};
     ColorComposition composition{ColorComposition::PremultipliedOver};
-    std::unique_ptr<Intermediate> color_target, mask_target;
+    std::shared_ptr<Intermediate> color_target, mask_target;
     int output_width{0};
     bool centered_ready{false};
+    float horizontal_extent{0};
     struct AtlasImage
     {
         GLuint handle{0};
@@ -678,11 +682,17 @@ void Renderer::prepare(RenderFrame frame)
         frame.mask_commands.size() > p.mask_command_capacity ||
         frame.masks.size() > p.mask_capacity)
         throw std::runtime_error("frame exceeds reserved capacity");
-    const auto largest = render::validate_geometry(frame);
+    render::validate_geometry(frame, p.es2() ? std::numeric_limits<std::uint16_t>::max()
+                                             : std::numeric_limits<std::uint32_t>::max());
+    if (frame.composition == ColorComposition::ProtectedStraight &&
+        p.shared->api == ShaderApi::Desktop)
+    {
+        p.horizontal_extent = 0;
+        for (const auto& vertex : frame.vertices)
+            p.horizontal_extent = std::max(p.horizontal_extent, std::abs(vertex.x));
+    }
     if (p.es2())
     {
-        if (largest > std::numeric_limits<std::uint16_t>::max())
-            throw std::runtime_error("OpenGL ES 2.0 vertex index exceeds 65535");
         if (!reuse_indices)
             std::transform(frame.indices.begin(), frame.indices.end(), p.short_indices.begin(),
                            [](auto index) { return static_cast<std::uint16_t>(index); });
@@ -813,8 +823,10 @@ void Renderer::prepare_centered(RenderFrame frame, int width, int height)
     if (p.shared->api == ShaderApi::Desktop && width >= minimum_width && width % 4 == 0)
     {
         const float extent = static_cast<float>(width / 4) - filter_margin;
-        if (std::all_of(frame.vertices.begin(), frame.vertices.end(),
-                        [extent](const RenderVertex& v) { return std::abs(v.x) <= extent; }))
+        if (p.composition == ColorComposition::ProtectedStraight
+                ? p.horizontal_extent <= extent
+                : std::all_of(frame.vertices.begin(), frame.vertices.end(),
+                              [extent](const RenderVertex& v) { return std::abs(v.x) <= extent; }))
             color_width -= width / 4;
     }
     resize_intermediates(width, height, color_width);
@@ -833,6 +845,16 @@ void Renderer::resize_intermediates(int width, int height, int color_width)
     {
         if (p.color_target->width < color_width)
             p.color_target = intermediate(width, height, GL_UNSIGNED_BYTE, p.shared->api);
+        return;
+    }
+    auto previous_color = p.shared->last_color.lock();
+    auto previous_mask = p.shared->last_mask.lock();
+    if (previous_color && previous_mask && previous_color->width == color_width &&
+        previous_color->height == height && previous_mask->width == floor_power_two(width))
+    {
+        p.output_width = width;
+        p.color_target = std::move(previous_color);
+        p.mask_target = std::move(previous_mask);
         return;
     }
     GLint maximum = 0;
@@ -869,6 +891,8 @@ void Renderer::resize_intermediates(int width, int height, int color_width)
             throw std::runtime_error("five-bit RGB mask coverage attachment unsupported");
     }
     p.output_width = width;
+    p.shared->last_color = color;
+    p.shared->last_mask = mask;
     p.color_target = std::move(color);
     p.mask_target = std::move(mask);
 }
@@ -1066,7 +1090,21 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         }
         if (compact)
             glViewport(0, 0, p.color_target->width, target.height);
+        // A centered unit view and its mirror share the same horizontal bounds.
+        // Keep the viewport and clear unchanged, including the filtering gutter.
+        const bool crop = straight && p.shared->api == ShaderApi::Desktop &&
+                          view.origin_x == static_cast<float>(target.width) * .5f &&
+                          view.scale == 1.0f;
+        if (crop)
+        {
+            const int margin =
+                static_cast<int>(std::max(0.f, view.origin_x - p.horizontal_extent - 2.f));
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(margin, 0, target.width - 2 * margin, target.height);
+        }
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        if (crop)
+            glDisable(GL_SCISSOR_TEST);
         if (compact)
             glViewport(0, 0, target.width, target.height);
     }

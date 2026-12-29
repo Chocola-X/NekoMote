@@ -4432,6 +4432,9 @@ TEST_CASE("Mesh transitions share topology, track placement and retarget without
     auto compiled =
         runtime::compile_playback(asset, compile(), runtime::PhysicsMode::DisabledDiagnostic, {});
     REQUIRE(compiled.program);
+    const auto capacity = compiled.program->scene().frame_capacity();
+    REQUIRE(capacity.vertices == 3);
+    REQUIRE(capacity.indices == 3);
     const auto pick = compiled.program->scene().find_variable("pick");
     runtime::PlaybackInstance player(*compiled.program);
     const PoseTransition blend{PoseKind::Mesh, 4, PoseCurve::Linear};

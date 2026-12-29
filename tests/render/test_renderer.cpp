@@ -1773,7 +1773,13 @@ TEST_CASE("Renderer peers isolate frame state and outlive their program source",
         return renderer.capture({output.framebuffer, width, height});
     };
     const auto expected_a = draw(*source, a, a_view, 64, 64);
+    auto faded = b;
+    faded.composition = ColorComposition::PremultipliedGroup;
+    const auto expected_fade = draw(peer, faded, b_view, 64, 64);
+    REQUIRE(draw(*source, a, a_view, 64, 64).pixels == expected_a.pixels);
+    REQUIRE(draw(peer, faded, b_view, 64, 64).pixels == expected_fade.pixels);
     const auto expected_b = draw(peer, b, b_view, 48, 32);
+    REQUIRE(draw(peer, faded, b_view, 48, 32).width == 48);
     REQUIRE(draw(*source, a, a_view, 64, 64).pixels == expected_a.pixels);
     {
         auto failed = source->create_peer();
@@ -1781,7 +1787,9 @@ TEST_CASE("Renderer peers isolate frame state and outlive their program source",
         REQUIRE_THROWS(failed.upload_texture(TextureId{1}, ImageRgba8{0, 1, {}}));
     }
     REQUIRE(draw(*source, a, a_view, 64, 64).pixels == expected_a.pixels);
+    REQUIRE(draw(peer, faded, b_view, 64, 64).pixels == expected_fade.pixels);
     source.reset();
+    REQUIRE(draw(peer, faded, b_view, 64, 64).pixels == expected_fade.pixels);
     REQUIRE(draw(peer, b, b_view, 48, 32).pixels == expected_b.pixels);
     REQUIRE(glGetError() == GL_NO_ERROR);
 }
