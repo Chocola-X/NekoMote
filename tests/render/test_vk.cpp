@@ -554,6 +554,42 @@ TEST_CASE(
     REQUIRE(pixel(images.second, 454, 550)[3] == 255);
 }
 
+TEST_CASE("Vulkan mask clear follows moving and inverted footprints at the image edges",
+          "[gpu][vulkan][mask]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {255, 0, 0, 255}});
+    const std::array<DrawCommand, 1> commands{
+        {{TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{1}}}};
+    const std::array<DrawCommand, 1> sources{{{TextureId{1}, 0, 6, BlendMode::Over}}};
+    std::array<MaskDefinition, 1> masks{{{0, 1}}};
+    auto vertices = quad(0, 0, 137, 119);
+    RenderFrame frame{vertices, std::span{kIndices}.first(6),
+                      commands, ColorComposition::PremultipliedGroup,
+                      sources,  masks};
+    // Leave nonzero coverage everywhere. The next batch reads near the far
+    // edge of a smaller power-of-two mask and has no sources to overwrite it.
+    f.draw(frame, {}, 137, 119);
+    f.host.present();
+    masks[0] = {0, 0, true};
+    vertices = quad(115, 95, 146, 133);
+    for (bool flip : {false, true})
+    {
+        render_vk::View view;
+        view.flip_x = flip;
+        f.draw(frame, view, 137, 119);
+        const auto images = f.capture();
+        require_same_picture(images);
+        REQUIRE(pixel(images.second, flip ? 0 : 136, 118)[3] == 255);
+    }
+    // The first scissor can also be empty on a fully clipped draw.
+    vertices = quad(-40, -40, -20, -20);
+    f.draw(frame, {}, 137, 119);
+    const auto images = f.capture();
+    require_same_picture(images);
+    REQUIRE(pixel(images.second, 0, 0)[3] == 0);
+}
+
 TEST_CASE("Vulkan UI preserves painter order glyphs icon UVs and nested clips across resets",
           "[gpu][vulkan][ui]")
 {

@@ -289,6 +289,23 @@ Clip intersect(Clip a, Clip b) noexcept
             std::max(0, std::min(a.y + a.height, b.y + b.height) - y)};
 }
 
+// The batch already accounts for independent extent rounding and bilinear
+// reads, including the content outside an inverted mask. Nothing samples the
+// previous batch outside this area. Keep the full viewport for rasterization.
+Clip mask_area(const render::MaskBatch& batch, const Image& mask) noexcept
+{
+    int left = mask.width, top = mask.height, right = 0, bottom = 0;
+    for (const auto& slot : batch.slots())
+    {
+        const auto r = slot.footprint;
+        left = std::min(left, r.x);
+        top = std::min(top, r.y);
+        right = std::max(right, r.x + r.width);
+        bottom = std::max(bottom, r.y + r.height);
+    }
+    return intersect({left, top, right - left, bottom - top}, {0, 0, mask.width, mask.height});
+}
+
 int floor_power_two(int value) noexcept
 {
     int result = 1;
@@ -896,7 +913,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         throw std::runtime_error("group composition requires explicit output resize");
     const auto cmd = target.commands;
     const Clip full{0, 0, target.width, target.height};
-    Clip scissor{};
+    Clip scissor{-1, -1, 0, 0};
     const auto set_scissor = [&](Clip clip)
     {
         if (clip.x == scissor.x && clip.y == scissor.y && clip.width == scissor.width &&
@@ -908,22 +925,22 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             {static_cast<std::uint32_t>(clip.width), static_cast<std::uint32_t>(clip.height)}};
         vkCmdSetScissor(cmd, 0, 1, &rect);
     };
-    const auto begin = [&](VkRenderPass pass, VkFramebuffer fb, int width, int height, bool clear,
-                           std::array<float, 4> rgba)
+    const auto begin = [&](VkRenderPass pass, VkFramebuffer fb, int width, int height, Clip area,
+                           bool clear, std::array<float, 4> rgba)
     {
         VkRenderPassBeginInfo info{};
         info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         info.renderPass = pass;
         info.framebuffer = fb;
-        info.renderArea.extent = {static_cast<std::uint32_t>(width),
-                                  static_cast<std::uint32_t>(height)};
+        info.renderArea.offset = {area.x, area.y};
+        info.renderArea.extent = {static_cast<std::uint32_t>(area.width),
+                                  static_cast<std::uint32_t>(area.height)};
         vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
         VkViewport viewport{};
         viewport.width = static_cast<float>(width);
         viewport.height = static_cast<float>(height);
         viewport.maxDepth = 1;
         vkCmdSetViewport(cmd, 0, 1, &viewport);
-        set_scissor({0, 0, width, height});
         // Clear/Preserve is an explicit operation; changing clearValueCount does
         // not alter the attachment's LOAD operation.
         if (clear)
@@ -932,7 +949,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             std::copy(rgba.begin(), rgba.end(), attachment.clearValue.color.float32);
             VkClearRect rect{};
-            rect.rect.extent = info.renderArea.extent;
+            rect.rect = info.renderArea;
             rect.layerCount = 1;
             vkCmdClearAttachments(cmd, 1, &attachment, 1, &rect);
         }
@@ -942,10 +959,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         record_image_barrier(cmd, p.color_target.handle, p.color_layout,
                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         p.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        begin(p.shared->color_pass, p.color_framebuffer, target.width, target.height, true, {});
+        begin(p.shared->color_pass, p.color_framebuffer, target.width, target.height, full, true,
+              {});
     }
     else
-        begin(p.shared->target_pass, target.framebuffer, target.width, target.height,
+        begin(p.shared->target_pass, target.framebuffer, target.width, target.height, full,
               contents == TargetContents::Clear, view.clear);
 
     if (p.vbo.handle && p.ebo.handle)
@@ -1025,7 +1043,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 p.mask_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 begin(p.shared->mask_pass, p.mask_framebuffer, p.mask_target.width,
-                      p.mask_target.height, true, {});
+                      p.mask_target.height, mask_area(batch, p.mask_target), true, {});
                 pc.use_mask = 0;
                 for (const auto& entry : batch.slots())
                 {
@@ -1051,7 +1069,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 p.mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 begin(isolated ? p.shared->color_pass : p.shared->target_pass,
                       isolated ? p.color_framebuffer : target.framebuffer, target.width,
-                      target.height, false, {});
+                      target.height, full, false, {});
             }
             set_scissor(slot->content);
             pc.mask_write = 0;
@@ -1083,8 +1101,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         record_image_barrier(cmd, p.color_target.handle, p.color_layout,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         p.color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        begin(p.shared->target_pass, target.framebuffer, target.width, target.height,
+        begin(p.shared->target_pass, target.framebuffer, target.width, target.height, full,
               contents == TargetContents::Clear, view.clear);
+        set_scissor(full);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[kBlit]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 p.shared->blit_pipeline_layout, 0, 1, &p.blit_set, 0, nullptr);
