@@ -399,6 +399,7 @@ struct Renderer::Impl
         {
             glBindVertexArray(vao);
             bind_attributes();
+            glBindVertexArray(0);
         }
     }
     // GL 2.x and ES 2.0 share attribute state with UI, peers and the host.
@@ -549,16 +550,15 @@ void Renderer::reserve(Capacity capacity)
     p.prepared_producer.reset();
     p.prepared_revision = 0;
     p.has_prepared_frame = false;
-    if (p.vao)
-        glBindVertexArray(p.vao);
     glBindBuffer(GL_ARRAY_BUFFER, p.vbo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, p.ebo);
     glBufferData(GL_ARRAY_BUFFER, byte_size(vertices, sizeof(RenderVertex)), nullptr,
                  GL_DYNAMIC_DRAW);
     if (p.es2() && p.short_indices.size() < indices)
         p.short_indices.resize(indices);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, byte_size(indices, p.index_size()), nullptr,
-                 GL_DYNAMIC_DRAW);
+    // Buffer storage is independent of the upload target. ARRAY_BUFFER
+    // leaves the current VAO's element binding untouched.
+    glBindBuffer(GL_ARRAY_BUFFER, p.ebo);
+    glBufferData(GL_ARRAY_BUFFER, byte_size(indices, p.index_size()), nullptr, GL_DYNAMIC_DRAW);
     check_gl("reserve buffers");
     p.vertex_capacity = vertices;
     p.index_capacity = indices;
@@ -714,16 +714,16 @@ void Renderer::prepare(RenderFrame frame)
             throw std::runtime_error("invalid mask command range");
     render::collect_mask_bounds(frame, p.mask_bounds);
 
-    if (p.vao)
-        glBindVertexArray(p.vao);
     glBindBuffer(GL_ARRAY_BUFFER, p.vbo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, p.ebo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, byte_size(frame.vertices.size(), sizeof(RenderVertex)),
                     frame.vertices.data());
     if (!reuse_indices)
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, byte_size(frame.indices.size(), p.index_size()),
+    {
+        glBindBuffer(GL_ARRAY_BUFFER, p.ebo);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, byte_size(frame.indices.size(), p.index_size()),
                         p.es2() ? static_cast<const void*>(p.short_indices.data())
                                 : frame.indices.data());
+    }
     p.commands.assign(frame.commands.begin(), frame.commands.end());
     p.mask_commands.assign(frame.mask_commands.begin(), frame.mask_commands.end());
     p.masks.assign(frame.masks.begin(), frame.masks.end());
@@ -1057,6 +1057,11 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         if (compact)
             glViewport(0, 0, target.width, target.height);
     }
+    // A shared host (e.g. Qt Quick) may clear the active VAO's index binding
+    // when resetting its GL state. Keep the model VAO private between calls,
+    // including repeated renders that need no vertex or index upload.
+    if (p.vao)
+        glBindVertexArray(0);
     // Surface draw/blit failures at the call boundary, before a host accepts the
     // frame. No pixel readback or explicit completion wait is needed.
     check_gl("render frame");

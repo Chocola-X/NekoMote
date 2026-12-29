@@ -253,6 +253,49 @@ TEST_CASE("GPU cropped atlas storage preserves filtering and original clamp edge
     }
     REQUIRE(glGetError() == GL_NO_ERROR);
 }
+
+TEST_CASE("A host can reset vertex state before a cached model redraw", "[gpu][host]")
+{
+    Context context;
+    render_gl::Renderer renderer(glfwGetProcAddress);
+    Output output;
+    output.resize(64, 64);
+    renderer.reserve({4, 6, 1, 1});
+    renderer.upload_texture(TextureId{1}, kAtlas);
+    const auto vertices = quad(0, 0, 1, 1);
+    const std::array<DrawCommand, 1> commands{{{TextureId{1}, 0, 6}}};
+    RenderFrame frame{vertices, std::span(kIndices).first(6),
+                      commands, ColorComposition::PremultipliedOver,
+                      {},       {},
+                      1};
+    frame.producer = std::make_shared<FrameProducer>();
+    const render_gl::Target target{output.framebuffer, 64, 64};
+    renderer.prepare(frame);
+    renderer.render(target, {});
+    const auto first = renderer.capture(target);
+    REQUIRE(pixel(first, 12, 12)[3] > 0);
+
+    // Qt Quick unbinds the element buffer of the *current* vertex array.
+    // A core context needs a VAO of its own for that operation.
+    GLuint host = 0;
+    if (glfwGetWindowAttrib(context.window, GLFW_CONTEXT_VERSION_MAJOR) >= 3)
+    {
+        GLint current = -1;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &current);
+        REQUIRE(current == 0);
+        glGenVertexArrays(1, &host);
+        glBindVertexArray(host);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glDisableVertexAttribArray(0);
+    renderer.prepare(frame);
+    renderer.render(target, {});
+    REQUIRE(renderer.capture(target).pixels == first.pixels);
+    if (host)
+        glDeleteVertexArrays(1, &host);
+    REQUIRE(glGetError() == GL_NO_ERROR);
+}
+
 TEST_CASE("GPU frame revisions gate reuse without weakening external frame validation", "[gpu]")
 {
     Context context;

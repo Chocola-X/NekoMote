@@ -80,6 +80,8 @@ class Renderer
     void resize_output(int width, int height);
     // Preserve composites over existing target pixels. The isolated model
     // intermediate is always independently cleared, regardless of this choice.
+    // On GL 3.3 / ES 3.0 the private VAO is unbound on return. A host may
+    // safely reset its vertex state before asking for the same pose again.
     void render(Target target, const View& view, TargetContents contents = TargetContents::Clear);
     // Diagnostic GPU readback only; omitted from render/benchmark paths.
     ImageRgba8 capture(Target target);
