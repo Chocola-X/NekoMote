@@ -75,8 +75,8 @@ class SurfaceHistory
 
     // Pixels changed since this particular image was last used. Coordinates
     // are physical image rows. No result until the first Clear after attach.
-    // A remote UI handle need not expand the model area across the screen.
-    using Regions = std::array<VkRect2D, 2>;
+    // Keep the model and two separated UI areas (e.g. an icon and a panel).
+    using Regions = std::array<VkRect2D, 3>;
     std::optional<Regions> damage() const noexcept;
 
   private:

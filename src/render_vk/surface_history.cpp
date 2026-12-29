@@ -21,6 +21,11 @@ std::uint32_t bottom(VkRect2D rect) noexcept
     return static_cast<std::uint32_t>(rect.offset.y) + rect.extent.height;
 }
 
+std::uint64_t pixels(VkRect2D rect) noexcept
+{
+    return std::uint64_t{rect.extent.width} * rect.extent.height;
+}
+
 } // namespace
 
 void SurfaceHistory::include(VkRect2D& area, VkRect2D rect) noexcept
@@ -75,24 +80,32 @@ SurfaceHistory::restore(const Target& target, const View& base, std::uint64_t re
     // Consume the old image once, retaining the restored pixels for damage().
     const bool reuse = same && previous_.framebuffer == target.framebuffer;
     previous_.framebuffer = VK_NULL_HANDLE;
-    auto& [model, ui] = previous_.regions;
+    auto& [model, first, second] = previous_.regions;
     if (!reuse)
     {
+        previous_.regions = {};
         model = {
             {0, 0},
             {static_cast<std::uint32_t>(target.width), static_cast<std::uint32_t>(target.height)}};
-        ui = {};
         return previous_.regions;
     }
-    // A translucent base must not be drawn twice at the intersection.
-    if (static_cast<std::uint32_t>(model.offset.x) < right(ui) &&
-        static_cast<std::uint32_t>(ui.offset.x) < right(model) &&
-        static_cast<std::uint32_t>(model.offset.y) < bottom(ui) &&
-        static_cast<std::uint32_t>(ui.offset.y) < bottom(model))
+    // A translucent base must not be drawn twice at an intersection. A
+    // merge can also bring the third area inside the new bounding box.
+    const auto merge = [](VkRect2D& a, VkRect2D& b)
     {
-        include(model, ui);
-        ui = {};
-    }
+        if (empty(a) || empty(b) || static_cast<std::uint32_t>(a.offset.x) >= right(b) ||
+            static_cast<std::uint32_t>(b.offset.x) >= right(a) ||
+            static_cast<std::uint32_t>(a.offset.y) >= bottom(b) ||
+            static_cast<std::uint32_t>(b.offset.y) >= bottom(a))
+            return false;
+        include(a, b);
+        b = {};
+        return true;
+    };
+    merge(first, second);
+    merge(model, first);
+    if (merge(model, second))
+        merge(model, first);
     return previous_.regions;
 }
 
@@ -106,10 +119,13 @@ std::optional<SurfaceHistory::Regions> SurfaceHistory::damage() const noexcept
         include(regions[i], frame.regions[i]);
     // The restored region can already include an open panel or the full image.
     const auto& area = regions[0];
-    auto& ui = regions[1];
-    if (area.offset.x <= ui.offset.x && area.offset.y <= ui.offset.y && right(area) >= right(ui) &&
-        bottom(area) >= bottom(ui))
-        ui = {};
+    for (std::size_t i = 1; i < regions.size(); ++i)
+    {
+        auto& ui = regions[i];
+        if (area.offset.x <= ui.offset.x && area.offset.y <= ui.offset.y &&
+            right(area) >= right(ui) && bottom(area) >= bottom(ui))
+            ui = {};
+    }
     return regions;
 }
 
@@ -119,6 +135,22 @@ void SurfaceHistory::cover_model(VkRect2D rect) noexcept
 }
 void SurfaceHistory::cover_ui(VkRect2D rect) noexcept
 {
-    include(frames_[current_].regions[1], rect);
+    auto& first = frames_[current_].regions[1];
+    auto& second = frames_[current_].regions[2];
+    if (empty(first))
+    {
+        first = rect;
+        return;
+    }
+    // Grow the area that adds fewer pixels. The common single-icon frame
+    // needs no classification and a third UI island still fits in two bounds.
+    auto a = first;
+    auto b = second;
+    include(a, rect);
+    include(b, rect);
+    if (pixels(a) - pixels(first) <= pixels(b) - pixels(second))
+        first = a;
+    else
+        second = b;
 }
 } // namespace nekomote::render_vk

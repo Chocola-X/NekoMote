@@ -525,7 +525,7 @@ extern "C"
     } nekomote_vk_region;
     typedef struct
     {
-        nekomote_vk_region regions[2];
+        nekomote_vk_region regions[3];
     } nekomote_vk_damage;
     /* After a successful surface render (including any UI), copy out the
      * regions that may differ from the retained image supplied this frame.

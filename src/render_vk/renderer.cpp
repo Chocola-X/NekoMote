@@ -1039,7 +1039,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             VkClearAttachment attachment{};
             attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             std::copy(rgba.begin(), rgba.end(), attachment.clearValue.color.float32);
-            VkClearRect rects[2]{{info.renderArea, 0, 1}, {info.renderArea, 0, 1}};
+            VkClearRect rects[restore.size()]{{info.renderArea, 0, 1}, {info.renderArea, 0, 1}};
             std::uint32_t count = 1;
             if (target.history && fb == target.framebuffer)
             {

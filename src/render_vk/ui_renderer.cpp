@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -582,27 +583,39 @@ void UiRenderer::end_frame()
     }
     if (p.target.history)
     {
-        // UI positions are already top-left output pixels. Include the actual
-        // glyph and shape vertices even when the active scissor is full-screen.
-        float l = static_cast<float>(p.width), t = static_cast<float>(p.height);
-        float r = 0, b = 0;
-        for (const auto& vertex : p.vertices)
+        // Clip each draw in logical output coordinates before converting to
+        // storage rows. A panel and a remote icon need not cover the model.
+        const std::span<const Impl::Vertex> vertices{p.vertices};
+        for (const auto& draw : p.draws)
         {
-            l = std::min(l, vertex.x);
-            t = std::min(t, vertex.y);
-            r = std::max(r, vertex.x);
-            b = std::max(b, vertex.y);
+            const auto& clip = draw.clip;
+            if (!clip.extent.width || !clip.extent.height)
+                continue;
+            float l = static_cast<float>(p.width), t = static_cast<float>(p.height);
+            float r = 0, b = 0;
+            for (const auto& vertex : vertices.subspan(draw.first, draw.count))
+            {
+                l = std::min(l, vertex.x);
+                t = std::min(t, vertex.y);
+                r = std::max(r, vertex.x);
+                b = std::max(b, vertex.y);
+            }
+            const auto x =
+                static_cast<int>(std::max(static_cast<float>(clip.offset.x), std::floor(l) - 1));
+            const auto y =
+                static_cast<int>(std::max(static_cast<float>(clip.offset.y), std::floor(t) - 1));
+            const auto right = static_cast<int>(
+                std::min(static_cast<float>(clip.offset.x) + static_cast<float>(clip.extent.width),
+                         std::ceil(r) + 1));
+            const auto bottom = static_cast<int>(
+                std::min(static_cast<float>(clip.offset.y) + static_cast<float>(clip.extent.height),
+                         std::ceil(b) + 1));
+            if (right > x && bottom > y)
+                p.target.history->cover_ui(
+                    {{x, p.target.origin == TargetOrigin::BottomLeft ? p.height - bottom : y},
+                     {static_cast<std::uint32_t>(right - x),
+                      static_cast<std::uint32_t>(bottom - y)}});
         }
-        const auto x = static_cast<int>(std::max(0.f, std::floor(l) - 1));
-        const auto y = static_cast<int>(std::max(0.f, std::floor(t) - 1));
-        const auto right =
-            static_cast<int>(std::min(static_cast<float>(p.width), std::ceil(r) + 1));
-        const auto bottom =
-            static_cast<int>(std::min(static_cast<float>(p.height), std::ceil(b) + 1));
-        if (right > x && bottom > y)
-            p.target.history->cover_ui(
-                {{x, p.target.origin == TargetOrigin::BottomLeft ? p.height - bottom : y},
-                 {static_cast<std::uint32_t>(right - x), static_cast<std::uint32_t>(bottom - y)}});
     }
     p.ensure_vertex_buffer(p.vertices.size() * sizeof(Impl::Vertex));
     std::memcpy(p.vbo.mapped_data, p.vertices.data(), p.vertices.size() * sizeof(Impl::Vertex));

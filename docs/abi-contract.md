@@ -103,7 +103,7 @@ GPU 负例使用真正的 renderer：纹理长度/尺寸、非法 blend/protecti
 - 壁纸绘制自行开始/结束兼容 render pass，仅录制命令。提交、帧完成 fence、输出采样与呈现属于宿主。加载、字形/图标内容变化可执行独立同步上传；不能把录制入口的约束解释为所有接口都不会提交上传。
 - `nekomote_wallpaper_set_vk_target` 每帧完整重画，以底部逻辑行作为存储首行，适合离屏目标。屏幕呈现或截图需要翻转一次。`nekomote_wallpaper_set_vk_surface_target` 显式指定存储行序，独立壳通过 `vk_host_c_bind_target` 为直绘交换链选择 `NEKOMOTE_VK_TOP_FIRST`，Qt 的共享图像用 `NEKOMOTE_VK_BOTTOM_FIRST`。两种绑定的借用期相同。
 - `set_vk_surface_target` 的 `image_age` 为 0 时完整重画。传 N > 0 表示图像完整保留了同一实例前 N 次表面绘制时的结果，1 代表上一帧。按表面帧计数，不计离屏。每帧绑定一次、`render_frame` 一次，按需追加 `render_ui`。外部绘制、遮挡部分内容不保留、重建或无法确认时，必须传 0。超过内部记录容量时自动完整重画。
-- 当前表面的绘制成功后，可在借用期内用 `nekomote_wallpaper_get_vk_surface_damage` 取得最多两个变化矩形的值拷贝。若绘制 UI，请在其后查询。坐标单位为像素，沿图像存储行递增，跳过零面积矩形。矩形包含擦除旧内容和绘制新内容的范围，仅适合更新与该图像原内容一致的副本。轮转交换链的某张图像往往与前一帧显示的图像不同，不能直接将此信息用于增量呈现。
+- 当前表面的绘制成功后，可在借用期内用 `nekomote_wallpaper_get_vk_surface_damage` 取得最多三个变化矩形的值拷贝。若绘制 UI，请在其后查询。坐标单位为像素，沿图像存储行递增，跳过零面积矩形。矩形包含擦除旧内容和绘制新内容的范围，仅适合更新与该图像原内容一致的副本。轮转交换链的某张图像往往与前一帧显示的图像不同，不能直接将此信息用于增量呈现。
 - 首次 `render_frame` 会清理目标或先绘背景，不要求宿主每帧另行清零。UI 在其后保留颜色；未设置有效 target 时绘制返回 RENDERER 错误。
 - 当前 result 型高层壁纸入口捕获 C++ 异常，OOM 返回 OUT_OF_MEMORY，其他后端异常返回可检查错误与固定 TLS 诊断。GPU 候选在上传、prepare、resize 成功后才替换当前 GPU owner；背景资源同样先准备后替换。宿主遇到绘制失败须放弃或明确处理本次未提交命令，不能作为成功帧呈现。
 - 没有 Vulkan 构建支持时 `create_vk` 返回 NULL + UNSUPPORTED；无效必需指针/颜色格式返回 INVALID_INPUT。setter 在有效 OpenGL 壁纸上返回 UNSUPPORTED。ABI 开发期签名已升级，所有调用者重建，不保留旧签名。

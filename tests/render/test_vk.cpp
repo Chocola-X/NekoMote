@@ -838,27 +838,43 @@ TEST_CASE("Retained GL-compatible images erase UI at its physical rows", "[gpu][
             ui.set_render_target(target);
             ui.begin_frame();
             ui.draw_solid_rect(2, 4, 12, 8, {0, 1, 0, 1});
+            ui.push_clip_rect(56, 54, 6, 8);
+            ui.draw_solid_rect(0, 0, 64, 64, {0, 0, 1, 1});
+            ui.pop_clip_rect();
             ui.end_frame();
         }
         const auto damage = history.damage();
         REQUIRE(damage);
-        const auto& region = (*damage)[age];
+        const auto covered = [&](int x, int y)
+        {
+            return std::any_of(damage->begin(), damage->end(),
+                               [=](VkRect2D r)
+                               {
+                                   return x >= r.offset.x && y >= r.offset.y &&
+                                          x < r.offset.x + static_cast<int>(r.extent.width) &&
+                                          y < r.offset.y + static_cast<int>(r.extent.height);
+                               });
+        };
         if (age)
         {
-            // Removing the control must also update the host's retained copy.
-            REQUIRE(region.offset.y > 32);
-            REQUIRE(region.offset.y <= 64 - 12);
-            REQUIRE(region.offset.y + region.extent.height >= 64 - 4);
-            REQUIRE((*damage)[0].extent.width == 0);
+            // Erase both controls in the retained copy without transferring
+            // the empty area between them or the unclipped solid rectangle.
+            REQUIRE(covered(6, 64 - 1 - 8));
+            REQUIRE(covered(58, 64 - 1 - 57));
+            REQUIRE_FALSE(covered(32, 32));
+            REQUIRE_FALSE(covered(6, 8));
+            REQUIRE_FALSE(covered(58, 57));
         }
         else
         {
-            REQUIRE(region.extent.width == 64);
-            REQUIRE(region.extent.height == 64);
+            REQUIRE(damage->front().extent.width == 64);
+            REQUIRE(damage->front().extent.height == 64);
             REQUIRE((*damage)[1].extent.width == 0);
+            REQUIRE((*damage)[2].extent.width == 0);
         }
         const auto image = f.host.capture(64, 64);
         REQUIRE(pixel(image, 6, 8)[1] == (age ? 0 : 255));
+        REQUIRE(pixel(image, 58, 57)[2] == (age ? 0 : 255));
         REQUIRE(pixel(image, 6, 55)[1] == 0);
     }
     // Same storage, but a different row order invalidates the retained base.
