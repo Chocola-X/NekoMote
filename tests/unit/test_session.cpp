@@ -584,3 +584,35 @@ TEST_CASE("Attached touch ellipses track the rendered pose and use it for hits",
     REQUIRE(session.touch(moved));
     REQUIRE(session.active_reaction() == reference.program->find_reaction("reaction"));
 }
+
+TEST_CASE("Reaction beats can retarget a moving main pose on the author clock",
+          "[application][pose]")
+{
+    Reference reference;
+    auto& rule = reference.session.reactions.front();
+    const model::PoseTransition fade{model::PoseKind::Parameters, 6, model::PoseCurve::Linear};
+    rule.action.transition = rule.beats[0].action.transition = rule.recovery.transition = fade;
+    rule.recovery.variables[0].author_frames = 0;
+    rule.recovery_ticks = fade.ticks;
+    reference.compile();
+    SessionInstance session(*reference.program), partitioned(*reference.program);
+    const auto reaction = reference.program->find_reaction("reaction");
+    REQUIRE(session.start());
+    REQUIRE(partitioned.start());
+    REQUIRE(session.react(reaction));
+    REQUIRE(partitioned.react(reaction));
+    REQUIRE(session.advance(3.0 / 60));
+    const auto before = reference.value(session, "head_LR");
+    REQUIRE(before > 0.0f);
+    REQUIRE(session.advance(1.0 / 60));
+    const auto after = reference.value(session, "head_LR");
+    REQUIRE(std::abs(after - (before + (-10.0f - before) / 6)) < .00001f);
+    REQUIRE(session.advance(8.0 / 60));
+    REQUIRE(session.reaction_phase() == ReactionPhase::Recovering);
+    REQUIRE(reference.value(session, "head_LR") < -8.0f);
+    REQUIRE(partitioned.advance(12.0 / 60));
+    REQUIRE(reference.value(session, "head_LR") == reference.value(partitioned, "head_LR"));
+    REQUIRE(session.advance(6.0 / 60));
+    REQUIRE(session.reaction_phase() == ReactionPhase::Idle);
+    REQUIRE(reference.value(session, "head_LR") == 0.0f);
+}

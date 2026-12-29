@@ -58,6 +58,21 @@ python3 tools/migrate_session_v2.py path/to/copied/assets
 - 编写工具可调用 [pack_touch_keys](../tools/pack_dynamic_assets.py)，例如 `pack_touch_keys([(10, [(20, 0), (40, 0), (30, 20)])], 3)` 会生成上例的字符串。旧的嵌套数组和三角模型可用[离线工具](live2d-import.md#迁移已转换的三角模型)在副本中更新。
 - 通过 `--show-touch-regions` 或会话探针的 `touch_regions` 核对位置。整个会话 JSON 上限为 4 MiB，只给确实变形的区域写关键帧。
 
+## 动作过渡
+
+反应的 `action`、`beats[].action` 和 `recovery` 可各自增加一个 `transition` 字段。省略时直接执行该动作原有的时间线、差分槽和变量请求。以下示例用 0.2 秒过渡到新的主姿势。
+
+```json
+{"transition": {"kind": "parameters", "ticks": 12, "curve": "smooth"}}
+```
+
+- `ticks` 为 1 到 3600000 的整数，每秒 60 步。曲线 `linear` 匀速，`smooth` 使用两端速度为零的三次曲线。暂停期间不计时。过渡中再次切换同类动作，从当前混合结果重新计时。
+- `parameters` 用于普通连续变量。在基础通道上，从切换时的值过渡到新动作逐步求出的值。眨眼、视线、差分和物理仍独立运行。特殊控制器沿用自身的切换语义。需要复位的变量应在目标动作中明确指定。
+- `mesh` 用于靠离散选择器切换三角网格动作的模型。直接设置选择器和采样游标，按图集资源 `src/icon` 对应网格。每个分支中的资源必须唯一，同一资源的 UV 和三角索引必须一致。网格使用固定资源，保留有效遮罩来源。可以省略某个分支中不可见的网格，过渡时缺失的部件从透明淡入或在原位淡出。普通精灵不会参与顶点混合。
+- 过渡只影响姿态。`duration_ticks` 决定何时进入恢复，`recovery_ticks` 控制恢复期输入锁定。过渡不改变反应触发、语音或忙碌策略。
+
+使用 C++ 接口时，在停止旧时间线或修改参数前调用 `PlaybackInstance::begin_transition`，再通过原有的 `stop`、`play`、`transition` 设置目标。传入空配置可取消过渡。直接编译网格播放程序时，把 `compile_geometry_scene(asset, MeshTransitions::Enabled)` 的结果传给 `compile_playback`。使用会话加载时会自动完成这一步。差分时间线继续使用 `set_timeline_weight`。
+
 ## 三角网格叶子图层
 
 `type=100` 使用 `morph` 保存局部顶点、归一化 UV、索引和变形目标。原有图层

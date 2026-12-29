@@ -128,6 +128,8 @@ struct CompiledData
     std::size_t mask_command_capacity{0};
     std::vector<std::string> diagnostics;
     std::size_t vertex_capacity{0}, index_capacity{0};
+    std::vector<std::size_t> pose_offsets;
+    std::size_t pose_vertices{0};
 };
 template <typename T>
 T field_or(const model::Field<T>& field, T fallback)
@@ -380,6 +382,44 @@ struct Compiler
         data.nodes[id.value].subtree_end = static_cast<std::uint32_t>(data.nodes.size());
     }
 };
+// Mesh identity is the atlas resource, independent of draw order, wrapping
+// transforms, node expansion and the compression basis chosen for each bank.
+void compile_mesh_layout(CompiledData& data)
+{
+    data.pose_offsets.resize(data.resources.size());
+    std::vector<const model::MorphMesh*> prototypes(data.resources.size());
+    std::set<std::pair<ResourceId, ResourceId>> sprites;
+    NodeId selector;
+    for (const auto& node : data.nodes)
+    {
+        if (!node.morph)
+            continue;
+        const auto& mesh = *node.morph;
+        require(!node.keys.empty(), node.label, "mesh transition needs a sprite key");
+        const auto resource = node.keys.front().pose.resource;
+        for (const auto& key : node.keys)
+            require(key.pose.active && key.pose.resource == resource, node.label,
+                    "mesh transition needs a fixed sprite (hide with zero opacity)");
+        const Node* root = &node;
+        while (!root->guard.valid() && root->parent.valid())
+            root = &data.nodes[root->parent.value];
+        if (sprites.empty())
+            selector = root->parent;
+        require(root->parent == selector && sprites.emplace(root->guard, resource).second,
+                node.label, "mesh transition needs a unique sprite per selector branch");
+        auto& prototype = prototypes[resource.value];
+        if (prototype)
+            require(prototype->uv == mesh.uv && prototype->indices == mesh.indices, node.label,
+                    "incompatible mesh transition topology or UV");
+        else
+        {
+            prototype = &mesh;
+            data.pose_offsets[resource.value] = data.pose_vertices;
+            data.pose_vertices += mesh.positions.size() / 2;
+        }
+    }
+    require(!sprites.empty(), "scene", "mesh transition without triangle meshes");
+}
 struct RigidTransform
 {
     float a{1}, b{0}, c{0}, d{1};
@@ -556,7 +596,8 @@ GeometryCapacity GeometryScene::frame_capacity() const noexcept
     return {impl_->vertex_capacity, impl_->index_capacity, impl_->nodes.size(),
             impl_->mask_command_capacity, impl_->masks.size()};
 }
-GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset)
+GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
+                                             MeshTransitions transitions)
 {
     GeometryCompileResult result;
     try
@@ -817,6 +858,8 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset)
         }
         require(data->vertex_capacity <= 1000000 && data->index_capacity <= 6000000, "scene",
                 "geometry capacity exceeded");
+        if (transitions == MeshTransitions::Enabled)
+            compile_mesh_layout(*data);
         for (auto& r : data->resources)
             r.motion = nullptr;
         for (std::size_t i = 1; i < data->nodes.size(); ++i)
@@ -929,6 +972,39 @@ struct GeometryInstance::Impl
     };
     // Index topology and atlas UVs survive pose-only changes. Rects belong to scene.
     std::vector<FrameGrid> frame_grids;
+    struct MeshSource
+    {
+        float opacity{0}, depth{0};
+        NodeId node, target;
+        BlendMode blend{BlendMode::Over};
+    };
+    std::vector<MeshSource> mesh_sources;
+    std::vector<Vec2> mesh_positions;
+    float mesh_weight{1};
+    Vec2 frame_origin{};
+    float frame_scale{1};
+    // A fading mesh may still reference a stencil from the outgoing bank.
+    // Route it to the one blended drawable for this atlas resource.
+    NodeId mask_member(NodeId id) const noexcept
+    {
+        const auto& node = scene.nodes[id.value];
+        if (mesh_weight < 1 && node.morph)
+        {
+            const auto& source = mesh_sources[node.keys.front().pose.resource.value];
+            if (source.target.valid())
+                return source.target;
+            if (source.node.valid())
+                return source.node;
+        }
+        return id;
+    }
+    Vec2 blend_point(std::size_t resource, std::size_t index, Vec2 target) const noexcept
+    {
+        const auto from = mesh_positions[scene.pose_offsets[resource] + index] * scale + origin;
+        return mesh_sources[resource].target.valid()
+                   ? from * (1 - mesh_weight) + target * mesh_weight
+                   : from;
+    }
     std::vector<GridCoverage> coverage;
     const GridCoverage* grid_coverage(NodeId id, std::pair<int, int> dimensions) const noexcept
     {
@@ -1006,6 +1082,8 @@ struct GeometryInstance::Impl
           node_commands(data.nodes.size()), used_masks(data.masks.size()),
           needed_mask_sources(data.nodes.size())
     {
+        mesh_sources.resize(data.pose_offsets.size());
+        mesh_positions.resize(data.pose_vertices);
         primitives.reserve(data.nodes.size());
         vertices.reserve(data.vertex_capacity);
         indices.reserve(data.index_capacity);
@@ -1122,6 +1200,9 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
     if (scope != GeometryEvaluation::Frame && scope != GeometryEvaluation::Locators)
         return {GeometryError::UnsupportedTransform, {}, {}};
     instance.evaluation = scope;
+    if (scope == GeometryEvaluation::Frame && instance.mesh_weight < 1)
+        for (auto& source : instance.mesh_sources)
+            source.target = {};
     std::copy(instance.input.begin(), instance.input.end(), instance.parameters.begin());
     const auto& scene = instance.scene;
     for (const auto id : scene.mirrored_parameters)
@@ -1381,22 +1462,52 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
             division = state.density > 0
                            ? static_cast<int>((r.rect.width + r.rect.height) * state.density)
                            : 0;
-        if (n.type == 0 && r.kind == ResourceKind::Sprite && (state.opacity > 0 || n.mask_source))
-            instance.primitives.push_back({id,
-                                           r.texture,
-                                           n.label,
-                                           r.name,
-                                           &r.rect,
-                                           state.opacity,
-                                           state.depth,
-                                           division,
-                                           {}});
+        // Blend before culling and mask discovery, including an outgoing
+        // sprite whose target is already transparent. Order stays discrete.
+        float opacity = state.opacity;
+        float depth = state.depth;
+        if (instance.mesh_weight < 1 && n.morph)
+        {
+            auto& from = instance.mesh_sources[state.pose.resource.value];
+            from.target = id;
+            opacity = std::lerp(from.opacity, opacity, instance.mesh_weight);
+            if (from.node.valid() && instance.mesh_weight < .5f)
+                depth = from.depth;
+        }
+        if (n.type == 0 && r.kind == ResourceKind::Sprite &&
+            (opacity > 0 || n.mask_source || (instance.mesh_weight < 1 && n.morph)))
+            instance.primitives.push_back(
+                {id, r.texture, n.label, r.name, &r.rect, opacity, depth, division, {}});
     }
     if (scope == GeometryEvaluation::Locators)
     {
         instance.evaluated = true;
         return {};
     }
+    // Sparse banks omit invisible meshes. Reuse their frozen coordinates
+    // and original mask bindings only until the outgoing pose has faded.
+    if (instance.mesh_weight < 1)
+        for (const auto& source : instance.mesh_sources)
+        {
+            if (!source.node.valid() || source.target.valid())
+                continue;
+            const auto& node = scene.nodes[source.node.value];
+            auto& state = instance.states[source.node.value];
+            state = {};
+            state.pose.active = true;
+            state.pose.resource = node.keys.front().pose.resource;
+            state.pose.blend = source.blend;
+            const auto& r = scene.resources[state.pose.resource.value];
+            instance.primitives.push_back({source.node,
+                                           r.texture,
+                                           node.label,
+                                           r.name,
+                                           &r.rect,
+                                           source.opacity * (1 - instance.mesh_weight),
+                                           source.depth,
+                                           0,
+                                           {}});
+        }
     // Transparent helpers can supply visible stencil alpha; retain only those
     // needed by a currently visible masked draw. No colour command is emitted.
     std::fill(instance.needed_mask_sources.begin(), instance.needed_mask_sources.end(), false);
@@ -1409,7 +1520,7 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
     for (std::size_t i = 0; i < scene.masks.size(); ++i)
         if (instance.used_masks[i])
             for (const auto source : scene.masks[i].members)
-                instance.needed_mask_sources[source.value] = true;
+                instance.needed_mask_sources[instance.mask_member(source).value] = true;
     std::erase_if(
         instance.primitives, [&](const auto& primitive)
         { return primitive.opacity <= 0 && !instance.needed_mask_sources[primitive.node.value]; });
@@ -1439,7 +1550,11 @@ Vec2 GeometryInstance::sample_atlas_point(NodeId node, Vec2 atlas_pixel) const n
         const auto point = [&](std::size_t i)
         {
             const auto xy = pose.point(i);
-            return impl_->transform(node, xy.x, xy.y);
+            const auto target = impl_->transform(node, xy.x, xy.y);
+            const auto resource = state.pose.resource.value;
+            if (impl_->mesh_weight < 1 && impl_->mesh_sources[resource].node.valid())
+                return impl_->blend_point(resource, i, target);
+            return target;
         };
         const Vec2 sample{(atlas_pixel.x - r.rect.left) / r.rect.width,
                           (atlas_pixel.y - r.rect.top) / r.rect.height};
@@ -1533,6 +1648,41 @@ std::optional<GeometryNodeObservation> GeometryInstance::observe_node(NodeId id)
         result.domain_origin = {r.origin_x, r.origin_y};
     }
     return result;
+}
+GeometryStatus GeometryInstance::capture_mesh_pose() noexcept
+{
+    auto& data = *impl_;
+    // Playback guarantees a built pose. Placement may already have changed
+    // since build_frame, so remove the transform that produced these vertices.
+    if (data.mesh_sources.empty())
+        return {GeometryError::UnsupportedCombination, {}, {}};
+    std::fill(data.mesh_sources.begin(), data.mesh_sources.end(), Impl::MeshSource{});
+    std::size_t base = 0;
+    const float inverse = 1 / data.frame_scale;
+    for (const auto& p : data.primitives)
+    {
+        const auto& mesh = data.scene.nodes[p.node.value].morph;
+        if (!mesh)
+        {
+            base += p.grid_vertices.size();
+            continue;
+        }
+        const auto id = data.states[p.node.value].pose.resource.value;
+        data.mesh_sources[id] = {p.opacity, p.depth, p.node, {}, p.draw.blend};
+        const auto offset = data.scene.pose_offsets[id];
+        for (std::size_t i = 0; i < mesh->positions.size() / 2; ++i)
+        {
+            const auto& vertex = data.vertices[base++];
+            data.mesh_positions[offset + i] = {(vertex.x - data.frame_origin.x) * inverse,
+                                               (vertex.y - data.frame_origin.y) * inverse};
+        }
+    }
+    data.mesh_weight = 0;
+    return {};
+}
+void GeometryInstance::set_mesh_weight(float weight) noexcept
+{
+    impl_->mesh_weight = weight;
 }
 GeometryStatus GeometryInstance::build_frame() noexcept
 {
@@ -1637,6 +1787,18 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                     vertex.v = (r.top + mesh->uv[2 * i + 1] * r.height) * inv_tex_h;
                 }
             }
+            if (instance.mesh_weight < 1)
+            {
+                const auto id = instance.states[p.node.value].pose.resource.value;
+                if (instance.mesh_sources[id].node.valid())
+                    for (std::size_t i = 0; i < count; ++i)
+                    {
+                        auto& v = instance.vertices[base + i];
+                        const auto point = instance.blend_point(id, i, {v.x, v.y});
+                        v.x = point.x;
+                        v.y = point.y;
+                    }
+            }
             if (rebuild_indices)
                 for (auto index : mesh->indices)
                     instance.indices.push_back(base + index);
@@ -1739,7 +1901,7 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         definition.first_command = static_cast<std::uint32_t>(instance.mask_commands.size());
         for (const auto node : source.members)
         {
-            auto command = instance.node_commands[node.value];
+            auto command = instance.node_commands[instance.mask_member(node).value];
             // Blank helpers contribute no sampled alpha. A resolved source
             // with no sprite commands remains an empty, cleared mask, as in
             // Fraise's special Eye poses; it is not an unresolved source.
@@ -1758,6 +1920,8 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         definition.command_count =
             static_cast<std::uint32_t>(instance.mask_commands.size()) - definition.first_command;
     }
+    instance.frame_origin = instance.origin;
+    instance.frame_scale = instance.scale;
     instance.frame_ready = true;
     if (++instance.frame_revision == 0)
         ++instance.frame_revision;

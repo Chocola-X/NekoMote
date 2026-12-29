@@ -1,6 +1,7 @@
 #pragma once
 
 #include <nekomote/math.hpp>
+#include <nekomote/model/pose_transition.hpp>
 
 #include <array>
 #include <cstdint>
@@ -57,6 +58,7 @@ struct SessionAction
     std::string main_timeline;
     std::array<std::string, 6> difference_slots;
     std::vector<SessionVariable> variables;
+    PoseTransition transition{};
 };
 struct ReactionBeat
 {

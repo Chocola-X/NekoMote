@@ -63,6 +63,7 @@ struct Action
     TimelineId main;
     std::array<TimelineId, 6> differences;
     std::vector<BoundVariable> variables;
+    model::PoseTransition transition;
 };
 struct Beat
 {
@@ -246,7 +247,19 @@ SessionCompileResult compile_session(const model::ModelAsset& model,
                 "invalid talk limit");
         require(!asset.interaction.eye || std::isfinite(*asset.interaction.eye),
                 "nonfinite eye marker");
-        auto geometry = runtime::compile_geometry_scene(model);
+        const auto uses_mesh = [](const model::SessionAction& a)
+        { return a.transition.ticks && a.transition.kind == model::PoseKind::Mesh; };
+        const bool blend_meshes = std::any_of(
+            asset.reactions.begin(), asset.reactions.end(),
+            [&](const auto& r)
+            {
+                return uses_mesh(r.action) || uses_mesh(r.recovery) ||
+                       std::any_of(r.beats.begin(), r.beats.end(),
+                                   [&](const auto& beat) { return uses_mesh(beat.action); });
+            });
+        auto geometry = runtime::compile_geometry_scene(
+            model,
+            blend_meshes ? runtime::MeshTransitions::Enabled : runtime::MeshTransitions::Disabled);
         require(static_cast<bool>(geometry.scene),
                 geometry.errors.empty() ? "geometry compilation failed" : geometry.errors.front());
         std::optional<runtime::GeometryInstance> rest;
@@ -345,6 +358,8 @@ SessionCompileResult compile_session(const model::ModelAsset& model,
         const auto action = [&](const model::SessionAction& source)
         {
             Action bound;
+            require(source.transition.valid(), source.main_timeline + ": invalid pose transition");
+            bound.transition = source.transition;
             bound.main = timeline(source.main_timeline);
             for (std::size_t i = 0; i < bound.differences.size(); ++i)
                 bound.differences[i] = timeline(source.difference_slots[i]);
@@ -487,6 +502,8 @@ struct SessionInstance::Impl
     }
     runtime::PlaybackStatus apply(const Action& action) noexcept
     {
+        if (auto status = player.begin_transition(action.transition); !status)
+            return status;
         if (main != action.main)
         {
             if (main.valid())
@@ -575,8 +592,8 @@ struct SessionInstance::Impl
                     return {runtime::PlaybackError::Faulted, {}, {}, {}};
                 }
                 if (program.lip.valid())
-                    if (auto status = player.transition_difference(program.lip, program.talk, 0,
-                                                                   kLipStopFrames, -1);
+                    if (auto status = player.queue_difference_transition(program.lip, program.talk,
+                                                                         0, kLipStopFrames, -1);
                         !status)
                         return status;
                 if (auto status = apply(active.recovery); !status)

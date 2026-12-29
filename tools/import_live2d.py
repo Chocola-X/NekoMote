@@ -124,7 +124,6 @@ def convert(args, output, scratch):
                             for group, items in refs.get('Motions', {}).items()}
     bound = {z for binding in bindings for z in binding.zones}
     touch = interactions.TouchTracks(core, [z for z in areas if not bindings or z in bound])
-    idle_pose = core.values.copy()
     parts, takes, lip_parts = [], {}, set()
 
     def publish(bank, clips, lips):
@@ -155,11 +154,8 @@ def convert(args, output, scratch):
                                                 timelines=timelines)
 
     def samples(label, path):
-        if label == idle:
-            return touch.capture(cubism.blocks(core, args.model, path, scratch, warnings,
-                                               capture=idle_pose))
-        return cubism.blocks(core, args.model, path, scratch, warnings,
-                             return_to=idle_pose if bindings else None)
+        blocks = cubism.blocks(core, args.model, path, scratch, warnings)
+        return touch.capture(blocks) if label == idle else blocks
 
     number = 0
     for group, lips in motion_groups(motions, idle, author.recorded_lips):
@@ -191,7 +187,6 @@ def convert(args, output, scratch):
             timelines=timelines, extra_variables=variables, lip_parts=lip_parts,
             recorded_lips=len(lip_parts) == len(parts))
         write(output / 'session.nks.json', doc)
-        report['return_ticks'] = cubism.RETURN_SAMPLES * 2
         report['reactions'] = {r.label: r.motion for r in bindings}
     report['approximations'] = sorted(warnings)
     write(output / 'motions.json', report)

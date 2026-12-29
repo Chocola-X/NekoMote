@@ -1,5 +1,6 @@
 #pragma once
 
+#include <nekomote/model/pose_transition.hpp>
 #include <nekomote/runtime/animation.hpp>
 #include <nekomote/runtime/physics.hpp>
 
@@ -27,6 +28,7 @@ enum class PlaybackError
 {
     None,
     InvalidElapsed,
+    InvalidTransition,
     Animation,
     Geometry,
     Physics,
@@ -112,6 +114,9 @@ class PlaybackInstance
     PlaybackStatus queue_difference_transition(VariableSourceId source, ParamId id, float target,
                                                float frames, float easing) noexcept;
     float difference_value(VariableSourceId source, ParamId id) const noexcept;
+    // Capture the current (possibly mixed) pose before changing the main
+    // timeline or its controls. Only the new target runs during the blend.
+    PlaybackStatus begin_transition(model::PoseTransition transition) noexcept;
     PlaybackStatus play(TimelineId id, TimelinePlayMode mode) noexcept;
     PlaybackStatus stop(TimelineId id) noexcept;
     PlaybackStatus set_timeline_weight(

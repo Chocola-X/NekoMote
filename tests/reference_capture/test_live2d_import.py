@@ -418,7 +418,7 @@ class WallpaperTests(unittest.TestCase):
                 reactions(dict(reactions=mapping), Path('.'), {'L': ['hand']},
                           ['idle', 'wave'], 'idle')
 
-    def test_action_restarts_idle_and_shares_take_and_long_voice(self):
+    def test_action_keeps_idle_and_shares_take_and_long_voice(self):
         from live2d_import import author, interactions
         from unittest.mock import patch
         parts = [author.part('idle', [], 30), author.part('a', [], 56)]
@@ -437,7 +437,10 @@ class WallpaperTests(unittest.TestCase):
             self.assertEqual(clip['loop_end'], -1)
             self.assertEqual(clip['last_time'], rule['duration_ticks'] + 2)
             self.assertEqual(clip['tracks'][0]['keys'][0]['value']['value'], 24)
-            self.assertNotIn('play', rule['action']['difference_slots'])
+            self.assertEqual(rule['action']['difference_slots'][3], 'play')
+            self.assertEqual(rule['action']['transition'], dict(kind='mesh', ticks=12, curve='smooth'))
+            self.assertEqual(rule['recovery']['transition']['ticks'], rule['recovery_ticks'])
+            self.assertEqual(rule['recovery_ticks'], 18)
             self.assertEqual(rule['recovery']['difference_slots'][3], 'play')
             self.assertEqual(rule['recovery']['variables'][0]['target'], 0)
 
@@ -498,7 +501,7 @@ class WallpaperTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'positive'):
             ellipses(config, {})
 
-    def test_return_uses_sampled_idle_parameters_across_block_boundary(self):
+    def test_sampler_ends_on_source_motion_without_baked_return(self):
         # Exercise the real sampler loop without installing or shipping the SDK.
         import importlib.util
         from unittest.mock import patch
@@ -545,15 +548,10 @@ class WallpaperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             path = folder/'wave.motion3.json'
-            path.write_text(json.dumps(dict(Version=3, Meta=dict(Duration=255/30, CurveCount=1),
+            path.write_text(json.dumps(dict(Version=3, Meta=dict(Duration=256/30, CurveCount=1),
                                             Curves=[dict(Target='Parameter', Id='x')])))
-            start = np.zeros(1, dtype='f')
-            raw, tail = cubism.blocks(Core(), path, path, folder, set(), capture=start,
-                                      return_to=np.array([2.], dtype='f'))
-            self.assertEqual(start[0], 1)
+            raw, tail = cubism.blocks(Core(), path, path, folder, set())
             self.assertEqual(raw[0][-1, 0, 0], 256)
-            self.assertTrue(np.all(np.diff(tail[0][:, 0, 0]) < 0))
-            np.testing.assert_allclose(tail[0][:, 0, 1], tail[0][:, 0, 0]**2)
-            np.testing.assert_array_equal(tail[0][-1, 0], [2, 4])
-            self.assertEqual(tail[1][-1, 0], 2/256)
-            self.assertEqual(tail[2][-1, 0], 2)
+            self.assertEqual(len(tail[0]), 1)
+            np.testing.assert_array_equal(tail[0][0, 0], [257, 257**2])
+            self.assertEqual(tail[2][0, 0], 257)

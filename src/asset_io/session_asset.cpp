@@ -45,6 +45,23 @@ std::string label(const Json& j, const std::string& path)
 model::SessionAction action(const Json& j, const std::string& path)
 {
     model::SessionAction result;
+    if (j.contains("transition"))
+    {
+        const auto& t = j.at("transition");
+        const auto name = path + "/transition";
+        require(t.is_object() && t.size() == 3 && t.contains("ticks") && t.contains("kind") &&
+                    t.contains("curve"),
+                name + ": expected kind, ticks and curve");
+        const auto kind = label(t.at("kind"), name + "/kind");
+        const auto curve = label(t.at("curve"), name + "/curve");
+        require(kind == "parameters" || kind == "mesh", name + ": invalid kind");
+        require(curve == "linear" || curve == "smooth", name + ": invalid curve");
+        result.transition = {kind == "mesh" ? model::PoseKind::Mesh : model::PoseKind::Parameters,
+                             ticks(t.at("ticks"), name + "/ticks"),
+                             curve == "linear" ? model::PoseCurve::Linear
+                                               : model::PoseCurve::Smooth};
+        require(result.transition.ticks > 0, name + ": expected positive ticks");
+    }
     result.main_timeline = label(j.at("main_timeline"), path + "/main_timeline");
     const auto& slots = j.at("difference_slots");
     require(slots.is_array() && slots.size() == result.difference_slots.size(),

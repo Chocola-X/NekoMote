@@ -678,6 +678,14 @@ struct AnimationInstance::Impl
     };
     const ProgramData& program;
     std::vector<Transition> base;
+    std::vector<float> parameter_pose;
+    float parameter_weight{1};
+    float primary_value(std::size_t i) const noexcept
+    {
+        if (parameter_weight == 1 || program.controllers[i].kind != Kind::Linear)
+            return base[i].value;
+        return std::lerp(parameter_pose[i], base[i].value, parameter_weight);
+    }
     std::vector<SelectorState> selectors;
     std::vector<BlinkState> blinks;
     std::vector<ClipState> clips;
@@ -688,7 +696,8 @@ struct AnimationInstance::Impl
     std::uint64_t ticks{0};
     std::uint32_t random_seed;
     explicit Impl(const ProgramData& data, AnimationConfig config)
-        : program(data), selectors(data.controllers.size()), blinks(data.controllers.size()),
+        : program(data), parameter_pose(data.controllers.size()),
+          selectors(data.controllers.size()), blinks(data.controllers.size()),
           clips(data.clips.size()), random_seed(config.random_seed)
     {
         differences.resize(data.sources.size());
@@ -863,7 +872,7 @@ struct AnimationInstance::Impl
             const auto i = value.id.value;
             const auto& control = program.controllers[i];
             const auto& rule = control.blink;
-            float primary = base[i].value;
+            float primary = primary_value(i);
             if (rule.enabled && primary >= rule.open && primary <= control.eye_closed)
             {
                 const double amount =
@@ -923,6 +932,24 @@ AnimationInstance::AnimationInstance(const AnimationProgram& program, AnimationC
 {
 }
 AnimationInstance::~AnimationInstance() = default;
+void AnimationInstance::capture_parameters() noexcept
+{
+    auto& data = *impl_;
+    // Snapshot the mixed base before blink, gaze and additive layers. Those
+    // continue to run independently, including when retargeting mid-fade.
+    for (std::size_t i = 1; i < data.base.size(); ++i)
+        data.parameter_pose[i] = data.primary_value(i);
+    data.parameter_weight = 0;
+}
+void AnimationInstance::cancel_parameter_blend() noexcept
+{
+    impl_->parameter_weight = 1;
+    impl_->compose();
+}
+void AnimationInstance::set_parameter_weight(float weight) noexcept
+{
+    impl_->parameter_weight = weight;
+}
 AnimationStatus AnimationInstance::transition(ParamId id, float target, float frames,
                                               float easing) noexcept
 {
@@ -1160,6 +1187,7 @@ void AnimationInstance::reset() noexcept
             transition.reset();
     data.source_order.clear();
     data.ticks = 0;
+    data.parameter_weight = 1;
     data.reset_blinks();
     data.compose();
 }

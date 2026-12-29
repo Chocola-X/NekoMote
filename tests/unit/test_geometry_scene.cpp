@@ -4322,3 +4322,198 @@ TEST_CASE("Indexed shape weights interpolate, seek and invalidate topology on br
     REQUIRE(ok);
     REQUIRE(measured_allocations == 0);
 }
+
+TEST_CASE("Main pose transitions follow live targets and keep differences independent",
+          "[runtime][animation][pose]")
+{
+    auto asset = rig();
+    VariableControl control;
+    control.variable = "pick";
+    control.kind = VariableControlKind::Linear;
+    asset.variable_controls = {control};
+    Timeline clip;
+    clip.label = "move";
+    clip.tracks = {{"pick", {{0, 2, field(8.0f), field(0.0f)}, {5, 0, {}, {}}}}};
+    asset.timelines.push_back(clip);
+    const std::array sources{runtime::VariableSourceDefinition{"gaze", {"pick"}}};
+    auto compiled = runtime::compile_playback(asset, runtime::PhysicsMode::Enabled, sources);
+    REQUIRE(compiled.program);
+    runtime::PlaybackInstance player(*compiled.program);
+    const auto id = compiled.program->scene().find_variable("pick");
+    const auto gaze = compiled.program->animation().find_variable_source("gaze");
+    const auto get = [&] { return player.values()[id.value - 1].value; };
+    REQUIRE(player.transition_difference(gaze, id, 1));
+    REQUIRE(player.begin_transition({PoseKind::Parameters, 4, PoseCurve::Linear}));
+    REQUIRE(player.play(compiled.program->animation().find_timeline("move"),
+                        runtime::TimelinePlayMode::Parallel));
+    REQUIRE(get() == 1.0f);
+    REQUIRE(player.step());
+    REQUIRE(get() == 1.5f);
+    REQUIRE(player.step());
+    REQUIRE(get() == 3.0f);
+    REQUIRE(player.begin_transition({PoseKind::Parameters, 4, PoseCurve::Smooth}));
+    REQUIRE(player.transition(id, 10));
+    REQUIRE(get() == 3.0f);
+    REQUIRE(player.transition_difference(gaze, id, 2));
+    REQUIRE(get() == 4.0f);
+    REQUIRE(player.step());
+    REQUIRE(get() == 5.25f);
+    player.set_playback_state(runtime::PlaybackState::Paused);
+    REQUIRE(player.step());
+    REQUIRE(get() == 5.25f);
+    player.set_playback_state(runtime::PlaybackState::Running);
+    REQUIRE(player.step());
+    REQUIRE(get() == 8.0f);
+    REQUIRE(player.begin_transition({}));
+    REQUIRE(get() == 12.0f);
+    REQUIRE_FALSE(player.begin_transition({PoseKind::Parameters, 3600001}));
+    player.reset();
+    REQUIRE(get() == 0.0f);
+}
+
+TEST_CASE("Mesh transitions share topology, track placement and retarget without allocating",
+          "[runtime][scene][pose]")
+{
+    auto asset = rig();
+    MorphMesh mesh;
+    mesh.positions = {0, 0, 8, 0, 0, 4};
+    mesh.uv = {0, 0, 1, 0, 0, 1};
+    mesh.indices = {2, 0, 1};
+    for (auto i : {1u, 2u})
+    {
+        auto& node = asset.parts[i].layers[0];
+        node.type = kMorphLayer;
+        node.mesh_division = 0;
+        node.morph = std::make_shared<const MorphMesh>(mesh);
+    }
+    const auto compile = [&]
+    { return runtime::compile_geometry_scene(asset, runtime::MeshTransitions::Enabled); };
+    auto& target = asset.parts[2].layers[0];
+    target.frame_list[0].content.data.opa = field(0.0f);
+    auto compiled =
+        runtime::compile_playback(asset, compile(), runtime::PhysicsMode::DisabledDiagnostic, {});
+    REQUIRE(compiled.program);
+    const auto pick = compiled.program->scene().find_variable("pick");
+    runtime::PlaybackInstance player(*compiled.program);
+    const PoseTransition blend{PoseKind::Mesh, 4, PoseCurve::Linear};
+    const auto verify = [&](float x, float y, float alpha)
+    {
+        REQUIRE(player.prepare_frame());
+        const auto frame = player.frame();
+        REQUIRE(frame.vertices.size() == 3);
+        near({frame.vertices[0].x, frame.vertices[0].y}, {x, y});
+        REQUIRE(frame.vertices[0].color[3] == alpha);
+        REQUIRE(frame.indices[0] == 2);
+    };
+    REQUIRE(player.begin_transition(blend));
+    REQUIRE(player.transition(pick, 1));
+    verify(12, 23, 1);
+    REQUIRE(player.step());
+    REQUIRE(player.step());
+    REQUIRE(player.set_origin({2, 3}));
+    REQUIRE(player.set_scale(2));
+    verify(19, 40, .5f);
+    REQUIRE(player.set_origin({5, 6}));
+    REQUIRE(player.set_scale(4));
+    REQUIRE(player.frame().vertices.empty());
+    REQUIRE(player.begin_transition(blend));
+    REQUIRE(player.transition(pick, 0));
+    verify(39, 80, .5f);
+    REQUIRE(player.set_origin({2, 3}));
+    REQUIRE(player.set_scale(2));
+    REQUIRE(player.step());
+    REQUIRE(player.step());
+    verify(22.5f, 44.5f, .75f);
+    REQUIRE(player.step());
+    REQUIRE(player.step());
+    verify(26, 49, 1);
+    REQUIRE(player.begin_transition(blend));
+    REQUIRE(player.transition(pick, 1));
+    REQUIRE(player.advance(4.0 / 60));
+    REQUIRE(player.prepare_frame());
+    REQUIRE(player.frame().vertices.empty());
+    REQUIRE(player.begin_transition(blend));
+    REQUIRE(player.transition(pick, 0));
+    REQUIRE(player.step());
+    verify(26, 49, .25f);
+    measured_allocations = 0;
+    measure_allocations = true;
+    bool ok = true;
+    for (int i = 0; i < 100; ++i)
+        ok = ok && player.begin_transition(blend) &&
+             player.transition(pick, static_cast<float>(i % 2)) && player.step() &&
+             player.prepare_frame();
+    measure_allocations = false;
+    REQUIRE(ok);
+    REQUIRE(measured_allocations == 0);
+    player.reset();
+    verify(26, 49, 1);
+
+    mesh.indices = {1, 0, 2};
+    target.morph = std::make_shared<const MorphMesh>(mesh);
+    const auto mismatched = compile();
+    REQUIRE_FALSE(mismatched.scene);
+    REQUIRE(mismatched.errors.at(0).find("topology") != std::string::npos);
+    asset.parts[2].layers.clear();
+    // The entire drawable can be absent from the other motion bank.
+    auto sparse =
+        runtime::compile_playback(asset, compile(), runtime::PhysicsMode::DisabledDiagnostic, {});
+    REQUIRE(sparse.program);
+    runtime::PlaybackInstance fading(*sparse.program);
+    REQUIRE(fading.begin_transition(blend));
+    REQUIRE(fading.transition(sparse.program->scene().find_variable("pick"), 1));
+    REQUIRE(fading.step());
+    REQUIRE(fading.prepare_frame());
+    REQUIRE(fading.frame().vertices.size() == 3);
+    REQUIRE(fading.frame().vertices[0].x == 12.0f);
+    REQUIRE(fading.frame().vertices[0].color[3] == .75f);
+    REQUIRE(fading.advance(3.0 / 60));
+    REQUIRE(fading.prepare_frame());
+    REQUIRE(fading.frame().vertices.empty());
+}
+
+TEST_CASE("Outgoing mesh keeps the shared mask when its bank disappears", "[runtime][pose]")
+{
+    auto asset = rig();
+    auto mesh = std::make_shared<MorphMesh>();
+    mesh->positions = {0, 0, 8, 0, 0, 4};
+    mesh->uv = {0, 0, 1, 0, 0, 1};
+    mesh->indices = {0, 1, 2};
+    for (auto i : {1u, 2u})
+    {
+        auto& source = asset.parts[i].layers[0];
+        source.type = kMorphLayer;
+        source.mesh_division = 0;
+        source.morph = mesh;
+        source.frame_list[0].content.data.opa = field(0.0f);
+    }
+    asset.icons.emplace("atlas/b", IconRect{"atlas", 8, 0, 8, 4, 3, 1});
+    auto fill = sprite();
+    fill.icon = field(std::string{"b"});
+    auto mask = layer("clip", 12, {});
+    mask.stencil_type = 5;
+    mask.stencil_composite_mask_layers = {"sprite"};
+    auto color = layer("fill", kMorphLayer, fill);
+    color.mesh_division = 0;
+    color.morph = mesh;
+    mask.children.push_back(color);
+    asset.parts[1].layers.push_back(mask);
+    auto compiled = runtime::compile_playback(
+        asset, runtime::compile_geometry_scene(asset, runtime::MeshTransitions::Enabled));
+    REQUIRE(compiled.program);
+    runtime::PlaybackInstance player(*compiled.program);
+    const auto pick = compiled.program->scene().find_variable("pick");
+    REQUIRE(player.begin_transition({PoseKind::Mesh, 4, PoseCurve::Linear}));
+    REQUIRE(player.transition(pick, 1));
+    REQUIRE(player.advance(2.0 / 60));
+    REQUIRE(player.prepare_frame());
+    const auto frame = player.frame();
+    REQUIRE(frame.commands.size() == 1);
+    REQUIRE(frame.mask_commands.size() == 1);
+    const auto& stencil = frame.vertices[frame.indices[frame.mask_commands[0].first_index]];
+    near({stencil.x, stencil.y}, {8.5f, 18.5f});
+    REQUIRE(frame.vertices[frame.indices[frame.commands[0].first_index]].color[3] == .5f);
+    REQUIRE(player.advance(2.0 / 60));
+    REQUIRE(player.prepare_frame());
+    REQUIRE(player.frame().mask_commands.empty());
+}

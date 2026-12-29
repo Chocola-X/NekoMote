@@ -57,6 +57,7 @@ TEST_CASE("Session assets preserve authored bindings and reject corrupt rules", 
 {
     SessionFile file;
     auto j = session_document();
+    bool valid = false;
     SECTION("valid")
     {
         file.write(j);
@@ -67,7 +68,43 @@ TEST_CASE("Session assets preserve authored bindings and reject corrupt rules", 
         REQUIRE(result.asset.reactions[0].action.main_timeline == "喜ぶ00");
         REQUIRE(result.asset.reactions[0].action.variables[0].author_frames == 7.2f);
         REQUIRE(result.asset.reactions[0].beats[0].author_tick == 10);
-        return;
+        valid = true;
+    }
+    SECTION("pose transition")
+    {
+        auto& t = j["session"]["reactions"][0]["action"]["transition"];
+        t = {{"kind", "mesh"}, {"ticks", 12}, {"curve", "smooth"}};
+        SECTION("valid blend")
+        {
+            file.write(j);
+            const auto result = nekomote::asset_io::load_session_asset(file.path);
+            REQUIRE(result.ok);
+            const auto& reaction = result.asset.reactions[0];
+            REQUIRE(reaction.action.transition.kind == nekomote::model::PoseKind::Mesh);
+            REQUIRE(reaction.action.transition.ticks == 12);
+            REQUIRE(reaction.recovery.transition.ticks == 0);
+            valid = true;
+        }
+        SECTION("invalid mode")
+        {
+            t["kind"] = "texture";
+        }
+        SECTION("invalid curve")
+        {
+            t["curve"] = "unknown";
+        }
+        SECTION("zero duration")
+        {
+            t["ticks"] = 0;
+        }
+        SECTION("fractional duration")
+        {
+            t["ticks"] = .5;
+        }
+        SECTION("missing kind")
+        {
+            t.erase("kind");
+        }
     }
     SECTION("empty attachment list")
     {
@@ -127,7 +164,7 @@ TEST_CASE("Session assets preserve authored bindings and reject corrupt rules", 
             REQUIRE(keys.front().time == 1.0f);
             REQUIRE(keys.front().vertices[0].x == -2.0f);
             REQUIRE(keys.front().vertices[2].y == 1.0f);
-            return;
+            valid = true;
         }
         SECTION("truncated pose")
         {
@@ -172,6 +209,8 @@ TEST_CASE("Session assets preserve authored bindings and reject corrupt rules", 
     {
         j["session"]["reactions"][0]["action"]["difference_slots"] = {"idle"};
     }
+    if (valid)
+        return;
     file.write(j);
     const auto result = nekomote::asset_io::load_session_asset(file.path);
     REQUIRE_FALSE(result.ok);

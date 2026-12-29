@@ -142,10 +142,14 @@ def encode_voice(source, output, number):
     return path, (frames * 60 + rate - 1) // rate
 
 
-def action(label='', choice=0):
-    # Removing the idle slot on entry makes recovery restart at the pose
-    # baked into the end of the action, independent of the time of the tap.
-    return dict(main_timeline=label, difference_slots=['', '', '', '' if choice else 'play', '', ''],
+_RECOVERY_TICKS = 18
+
+
+def action(label='', choice=0, ticks=_RECOVERY_TICKS):
+    # Keep the idle phase running behind the selected take. The selector and
+    # sample cursor are discrete controls, so blend the resulting meshes.
+    return dict(main_timeline=label, difference_slots=['', '', '', 'play', '', ''],
+                transition=dict(kind='mesh', ticks=ticks, curve='smooth'),
                 variables=[dict(label='choice', target=choice, author_frames=0, easing=0)])
 
 
@@ -165,9 +169,10 @@ def assemble(output, rules, parts, clips, bindings):
         clip.update(diff=0, loop_begin=-1, loop_end=-1, last_time=duration+2)
         timelines.append(clip)
         rules['reactions'].append(dict(
-            label=binding.label, zones=binding.zones, action=action(binding.label, bank),
+            label=binding.label, zones=binding.zones,
+            action=action(binding.label, bank, min(12, size)),
             recovery=action(), audio_path=path, beats=[], duration_ticks=duration,
-            recovery_ticks=0))
+            recovery_ticks=_RECOVERY_TICKS))
     keys = [author.key(i, src='takes', icon=p['name'], opa=255) for i, p in enumerate(parts)]
     selector = author.layer(0, 'select', keys, 'choice', len(parts)-1)
     variables = dict(choice=len(parts)-1, perform=max(p['last_time']-1 for p in parts[1:]))

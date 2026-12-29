@@ -82,7 +82,10 @@ struct PlaybackInstance::Impl
     Vec2 origin{}, physics_origin{}, previous_drag_origin{};
     Vec2 previous_drag_velocity{};
     std::uint64_t ticks{0};
-    bool faulted{false}, dirty{true}, frame_ready{false}, drag_driven{false};
+    model::PoseTransition transition;
+    std::uint32_t elapsed{0};
+    // Placement invalidates the presented frame but not its model-space pose.
+    bool faulted{false}, pose_dirty{true}, frame_ready{false}, drag_driven{false};
     explicit Impl(const PlaybackProgram::Impl& data, AnimationConfig config,
                   std::span<const AtlasView> atlases)
         : geometry(*data.scene, atlases), animation(*data.animation, config)
@@ -98,7 +101,7 @@ struct PlaybackInstance::Impl
         if (physics)
             for (const auto v : physics->values())
                 output[v.id.value - 1] = v;
-        dirty = true;
+        pose_dirty = true;
         frame_ready = false;
     }
     PlaybackStatus fail(PlaybackStatus status) noexcept
@@ -155,6 +158,40 @@ PlaybackStatus PlaybackInstance::queue_difference_transition(VariableSourceId so
 float PlaybackInstance::difference_value(VariableSourceId source, ParamId id) const noexcept
 {
     return impl_->faulted ? 0 : impl_->animation.difference_value(source, id);
+}
+PlaybackStatus PlaybackInstance::begin_transition(model::PoseTransition transition) noexcept
+{
+    auto& data = *impl_;
+    if (data.faulted)
+        return {PlaybackError::Faulted, {}, {}, {}};
+    if (!transition.valid())
+        return {PlaybackError::InvalidTransition, {}, {}, {}};
+    if (transition.ticks && transition.kind == model::PoseKind::Mesh)
+    {
+        if (data.pose_dirty)
+            if (auto status = prepare_frame(); !status)
+                return status;
+        if (auto status = data.geometry.capture_mesh_pose(); !status)
+            return {PlaybackError::Geometry, {}, status, {}};
+    }
+    else if (transition.ticks)
+        data.animation.capture_parameters();
+
+    if (data.transition.ticks && (!transition.ticks || data.transition.kind != transition.kind))
+    {
+        if (data.transition.kind == model::PoseKind::Mesh)
+            data.geometry.set_mesh_weight(1);
+        else
+        {
+            data.animation.cancel_parameter_blend();
+            data.compose();
+        }
+        data.pose_dirty = true;
+        data.frame_ready = false;
+    }
+    data.transition = transition;
+    data.elapsed = 0;
+    return {};
 }
 PlaybackStatus PlaybackInstance::play(TimelineId id, TimelinePlayMode mode) noexcept
 {
@@ -226,7 +263,6 @@ PlaybackStatus PlaybackInstance::set_origin(Vec2 origin) noexcept
     data.previous_drag_velocity = {};
     if (!data.drag_driven)
         data.physics_origin = origin;
-    data.dirty = true;
     data.frame_ready = false;
     return {};
 }
@@ -240,7 +276,6 @@ PlaybackStatus PlaybackInstance::drag_origin(Vec2 origin) noexcept
         return {PlaybackError::Geometry, {}, status, {}};
     data.drag_driven = true;
     data.origin = origin;
-    data.dirty = true;
     data.frame_ready = false;
     return {};
 }
@@ -252,7 +287,6 @@ PlaybackStatus PlaybackInstance::set_scale(float scale) noexcept
     const auto status = data.geometry.set_scale(scale);
     if (!status)
         return {PlaybackError::Geometry, {}, status, {}};
-    data.dirty = true;
     data.frame_ready = false;
     return {};
 }
@@ -267,6 +301,19 @@ PlaybackStatus PlaybackInstance::step_tick(PhysicsInputs inputs, float drag_frac
         return {PlaybackError::Faulted, {}, {}, {}};
     if (data.state == PlaybackState::Paused)
         return {};
+    if (data.transition.ticks)
+    {
+        const float t =
+            static_cast<float>(++data.elapsed) / static_cast<float>(data.transition.ticks);
+        const float weight =
+            data.transition.curve == model::PoseCurve::Smooth ? t * t * (3 - 2 * t) : t;
+        if (data.transition.kind == model::PoseKind::Mesh)
+            data.geometry.set_mesh_weight(weight);
+        else
+            data.animation.set_parameter_weight(weight);
+        if (data.elapsed == data.transition.ticks)
+            data.transition = {};
+    }
     const auto animated = data.animation.step();
     if (!animated)
         return data.fail({PlaybackError::Animation, animated, {}, {}});
@@ -365,6 +412,8 @@ void PlaybackInstance::reset() noexcept
 {
     auto& data = *impl_;
     data.animation.reset();
+    data.transition = {};
+    data.geometry.set_mesh_weight(1);
     if (data.physics)
         data.physics->reset();
     data.faulted = false;
@@ -381,7 +430,7 @@ PlaybackStatus PlaybackInstance::prepare_frame() noexcept
     auto& data = *impl_;
     if (data.faulted)
         return {PlaybackError::Faulted, {}, {}, {}};
-    if (!data.dirty && data.frame_ready)
+    if (data.frame_ready)
         return {};
     for (const auto v : data.output)
         if (const auto status = data.geometry.set_parameter(v.id, v.value); !status)
@@ -390,7 +439,7 @@ PlaybackStatus PlaybackInstance::prepare_frame() noexcept
         return data.fail({PlaybackError::Geometry, {}, status, {}});
     if (const auto status = data.geometry.build_frame(); !status)
         return data.fail({PlaybackError::Geometry, {}, status, {}});
-    data.dirty = false;
+    data.pose_dirty = false;
     data.frame_ready = true;
     return {};
 }

@@ -130,6 +130,10 @@ class AnimationInstance
     std::uint64_t tick_count() const noexcept;
 
   private:
+    friend class PlaybackInstance;
+    void capture_parameters() noexcept;
+    void set_parameter_weight(float weight) noexcept;
+    void cancel_parameter_blend() noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

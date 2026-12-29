@@ -104,6 +104,12 @@ struct GeometryNodeObservation
     std::array<float, 4> domain_inverse{};
     Patch unit_patch{}, world_patch{};
 };
+// Opt in only for scenes whose mesh banks share a fixed drawable layout.
+enum class MeshTransitions
+{
+    Disabled,
+    Enabled
+};
 enum class GeometryEvaluation
 {
     Frame,
@@ -133,14 +139,16 @@ class GeometryScene
     std::unique_ptr<Impl> impl_;
     explicit GeometryScene(std::unique_ptr<Impl> impl);
     friend class GeometryInstance;
-    friend GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset);
+    friend GeometryCompileResult compile_geometry_scene(const model::ModelAsset&, MeshTransitions);
 };
 struct GeometryCompileResult
 {
     std::unique_ptr<const GeometryScene> scene;
     std::vector<std::string> errors;
 };
-GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset);
+GeometryCompileResult
+compile_geometry_scene(const model::ModelAsset& asset,
+                       MeshTransitions transitions = MeshTransitions::Disabled);
 // Scene must outlive this instance. Instances own all variable/pose/frame state;
 // calls are single-threaded. Spans expire at the next evaluate/build_frame call.
 class GeometryInstance
@@ -184,6 +192,9 @@ class GeometryInstance
     std::optional<GeometryNodeObservation> observe_node(NodeId id) const noexcept;
 
   private:
+    friend class PlaybackInstance;
+    GeometryStatus capture_mesh_pose() noexcept;
+    void set_mesh_weight(float weight) noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
