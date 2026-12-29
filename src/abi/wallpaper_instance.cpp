@@ -426,6 +426,7 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
             throw std::runtime_error("candidate frame preparation failed");
     }
     const bool switching = controller_.switch_state() == application::SwitchState::Pending;
+    const auto group_alpha = switching ? GroupAlpha::Variable : GroupAlpha::Unit;
     if (backend_ == WallpaperBackend::OpenGL)
     {
         auto next = renderer_ ? std::make_unique<render_gl::Renderer>(renderer_->create_peer())
@@ -436,7 +437,8 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
             next->upload_texture(id, image, region);
         if (output_width_ > 0 && output_height_ > 0)
         {
-            next->prepare_centered(candidate.instance->frame(), output_width_, output_height_);
+            next->prepare_centered(candidate.instance->frame(), output_width_, output_height_,
+                                   group_alpha);
         }
         std::unique_ptr<render_gl::Renderer> empty_background;
         if (!background_renderer_)
@@ -461,7 +463,8 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
         for (const auto& [id, image, region] : candidate.textures)
             next->upload_texture(id, image, region);
         if (output_width_ > 0 && output_height_ > 0)
-            next->prepare_centered(candidate.instance->frame(), output_width_, output_height_);
+            next->prepare_centered(candidate.instance->frame(), output_width_, output_height_,
+                                   group_alpha);
         std::unique_ptr<render_vk::Renderer> empty_background;
         if (!vk_background_renderer_)
         {
@@ -684,13 +687,16 @@ nekomote_error WallpaperInstance::render_frame()
     RenderFrame bg_frame{};
     if (controller_.has_background())
         bg_frame = controller_.current_instance()->background_frame();
-    const float fade_alpha = controller_.fade_alpha();
+    const float fade_alpha = controller_.switch_state() == application::SwitchState::Idle
+                                 ? 1.f
+                                 : controller_.fade_alpha();
+    const auto group_alpha = fade_alpha == 1.f ? GroupAlpha::Unit : GroupAlpha::Variable;
     const float cx = static_cast<float>(w) * .5f;
     const float cy = static_cast<float>(h) * .5f;
 
     if (backend_ == WallpaperBackend::OpenGL)
     {
-        renderer_->prepare_centered(controller_.current_instance()->frame(), w, h);
+        renderer_->prepare_centered(controller_.current_instance()->frame(), w, h, group_alpha);
         if (in_crossfade)
             previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
         const render_gl::Target target{render_target_fbo_, w, h};
@@ -713,18 +719,13 @@ nekomote_error WallpaperInstance::render_frame()
         }
         else
         {
-            renderer_->render(
-                target,
-                {cx, cy, 1, clear,
-                 controller_.switch_state() == application::SwitchState::Idle ? 1.0f : fade_alpha,
-                 controller_.mirror()},
-                tc);
+            renderer_->render(target, {cx, cy, 1, clear, fade_alpha, controller_.mirror()}, tc);
         }
     }
 #if defined(NEKOMOTE_HAS_VULKAN)
     else
     {
-        vk_renderer_->prepare_centered(controller_.current_instance()->frame(), w, h);
+        vk_renderer_->prepare_centered(controller_.current_instance()->frame(), w, h, group_alpha);
         if (in_crossfade)
             vk_previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
         const render_vk::Target target = vk_target_;
@@ -747,12 +748,7 @@ nekomote_error WallpaperInstance::render_frame()
         }
         else
         {
-            vk_renderer_->render(
-                target,
-                {cx, cy, 1, clear,
-                 controller_.switch_state() == application::SwitchState::Idle ? 1.0f : fade_alpha,
-                 controller_.mirror()},
-                tc);
+            vk_renderer_->render(target, {cx, cy, 1, clear, fade_alpha, controller_.mirror()}, tc);
         }
     }
 #endif

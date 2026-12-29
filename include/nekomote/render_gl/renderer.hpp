@@ -67,8 +67,11 @@ class Renderer
     void prepare(RenderFrame frame);
     // Combined preparation and resize for a horizontally centered, unit-scale
     // view (either mirror direction). Recheck every frame. A compact target
-    // grows once if the pose goes beyond it and stays full until output resize.
-    void prepare_centered(RenderFrame frame, int width, int height);
+    // grows if the pose goes beyond it.
+    // Unit permits omission of the group colour attachment. Prepare again
+    // with Variable before applying a fade. ProtectedStraight always isolates.
+    void prepare_centered(RenderFrame frame, int width, int height,
+                          GroupAlpha alpha = GroupAlpha::Variable);
     // Explicit resource-retirement boundary after a successful prepare, before
     // render. Keeps textures referenced by normal or mask commands in that
     // prepared frame; drops the other local bindings. Shared images survive

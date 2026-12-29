@@ -346,7 +346,7 @@ struct Renderer::Impl
     GLuint vao{0}, vbo{0}, ebo{0};
     ColorComposition composition{ColorComposition::PremultipliedOver};
     std::shared_ptr<Intermediate> color_target, mask_target;
-    int output_width{0};
+    int output_width{0}, output_height{0};
     bool centered_ready{false};
     float horizontal_extent{0};
     struct AtlasImage
@@ -754,12 +754,17 @@ std::size_t Renderer::release_unused_textures()
     }
     return released;
 }
-void Renderer::prepare_centered(RenderFrame frame, int width, int height)
+void Renderer::prepare_centered(RenderFrame frame, int width, int height, GroupAlpha alpha)
 {
     prepare(frame);
     auto& p = *impl_;
     if (p.composition == ColorComposition::PremultipliedOver || width <= 0 || height <= 0)
         return;
+    if (p.composition == ColorComposition::PremultipliedGroup && alpha == GroupAlpha::Unit)
+    {
+        resize_intermediates(width, height, 0);
+        return;
+    }
     if (p.color_target && p.output_width == width && p.color_target->height == height &&
         p.color_target->width == width)
         return;
@@ -790,57 +795,63 @@ void Renderer::resize_intermediates(int width, int height, int color_width)
     auto& p = *impl_;
     if (p.composition == ColorComposition::PremultipliedOver || width <= 0 || height <= 0)
         return;
-    if (p.color_target && p.output_width == width && p.color_target->height == height)
+    const bool same_size = p.output_width == width && p.output_height == height;
+    if (same_size)
     {
-        if (p.color_target->width < color_width)
-            p.color_target = intermediate(width, height, GL_UNSIGNED_BYTE, p.shared->api);
-        return;
-    }
-    auto previous_color = p.shared->last_color.lock();
-    auto previous_mask = p.shared->last_mask.lock();
-    if (previous_color && previous_mask && previous_color->width == color_width &&
-        previous_color->height == height && previous_mask->width == floor_power_two(width))
-    {
-        p.output_width = width;
-        p.color_target = std::move(previous_color);
-        p.mask_target = std::move(previous_mask);
-        return;
+        if (!color_width)
+        {
+            p.color_target.reset();
+            return;
+        }
+        if (p.color_target && p.color_target->width >= color_width)
+            return;
     }
     GLint maximum = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
     if (width > maximum || height > maximum)
         throw std::runtime_error("output exceeds GPU texture dimensions");
-    auto color = intermediate(color_width, height, GL_UNSIGNED_BYTE, p.shared->api);
-    if (p.es2())
+    auto color = color_width ? p.shared->last_color.lock() : nullptr;
+    if (color_width && (!color || color->width != color_width || color->height != height))
     {
-        for (const GLenum channel : {GL_RED_BITS, GL_GREEN_BITS, GL_BLUE_BITS, GL_ALPHA_BITS})
+        color = intermediate(color_width, height, GL_UNSIGNED_BYTE, p.shared->api);
+        if (p.es2())
         {
-            GLint bits = 0;
-            glGetIntegerv(channel, &bits);
-            if (bits != 8)
-                throw std::runtime_error("OpenGL ES 2.0 requires RGBA8 color storage");
+            for (const GLenum channel : {GL_RED_BITS, GL_GREEN_BITS, GL_BLUE_BITS, GL_ALPHA_BITS})
+            {
+                GLint bits = 0;
+                glGetIntegerv(channel, &bits);
+                if (bits != 8)
+                    throw std::runtime_error("OpenGL ES 2.0 requires RGBA8 color storage");
+            }
         }
     }
-    // Each independent union needs the reference five-bit storage precision.
-    auto mask = intermediate(floor_power_two(width), floor_power_two(height),
-                             GL_UNSIGNED_SHORT_5_5_5_1, p.shared->api);
-    constexpr std::array<GLenum, 3> legacy_bits{GL_RED_BITS, GL_GREEN_BITS, GL_BLUE_BITS};
-    constexpr std::array<GLenum, 3> attachment_bits{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,
-                                                    GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
-                                                    GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE};
-    for (std::size_t i = 0; i < legacy_bits.size(); ++i)
+    const auto mask_width = floor_power_two(width);
+    const auto mask_height = floor_power_two(height);
+    auto mask = same_size ? p.mask_target : p.shared->last_mask.lock();
+    if (!mask || mask->width != mask_width || mask->height != mask_height)
     {
-        GLint bits = 0;
-        if (p.legacy())
-            glGetIntegerv(legacy_bits[i], &bits);
-        else
-            glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                                  attachment_bits[i], &bits);
-        if (bits != 5)
-            throw std::runtime_error("five-bit RGB mask coverage attachment unsupported");
+        // Each independent union needs the reference five-bit storage precision.
+        mask = intermediate(mask_width, mask_height, GL_UNSIGNED_SHORT_5_5_5_1, p.shared->api);
+        constexpr std::array<GLenum, 3> legacy_bits{GL_RED_BITS, GL_GREEN_BITS, GL_BLUE_BITS};
+        constexpr std::array<GLenum, 3> attachment_bits{GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,
+                                                        GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
+                                                        GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE};
+        for (std::size_t i = 0; i < legacy_bits.size(); ++i)
+        {
+            GLint bits = 0;
+            if (p.legacy())
+                glGetIntegerv(legacy_bits[i], &bits);
+            else
+                glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                      attachment_bits[i], &bits);
+            if (bits != 5)
+                throw std::runtime_error("five-bit RGB mask coverage attachment unsupported");
+        }
     }
     p.output_width = width;
-    p.shared->last_color = color;
+    p.output_height = height;
+    if (color)
+        p.shared->last_color = color;
     p.shared->last_mask = mask;
     p.color_target = std::move(color);
     p.mask_target = std::move(mask);
@@ -862,8 +873,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     const bool straight = p.composition == ColorComposition::ProtectedStraight;
     const bool grouped = p.composition == ColorComposition::PremultipliedGroup;
     const bool isolated = straight || (grouped && view.alpha < 1);
-    if ((straight || grouped) && (!p.color_target || p.output_width != target.width ||
-                                  p.color_target->height != target.height))
+    if ((straight || grouped) &&
+        (!p.mask_target || p.output_width != target.width || p.output_height != target.height ||
+         (isolated && !p.color_target)))
         throw std::runtime_error("group composition requires explicit output resize");
     const bool compact = isolated && p.color_target->width < target.width;
     if (compact && (!p.centered_ready || view.origin_x != static_cast<float>(target.width) * 0.5f ||

@@ -131,13 +131,14 @@ class BackendRenderer
             vk_->release_unused_textures();
 #endif
     }
-    void prepare_centered(RenderFrame frame, int width, int height)
+    void prepare_centered(RenderFrame frame, int width, int height,
+                          GroupAlpha alpha = GroupAlpha::Variable)
     {
         if (gl_)
-            gl_->prepare_centered(frame, width, height);
+            gl_->prepare_centered(frame, width, height, alpha);
 #if defined(NEKOMOTE_HAS_VULKAN)
         if (vk_)
-            vk_->prepare_centered(frame, width, height);
+            vk_->prepare_centered(frame, width, height, alpha);
 #endif
     }
 #if defined(NEKOMOTE_HAS_VULKAN)

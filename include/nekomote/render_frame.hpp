@@ -39,6 +39,14 @@ enum class ColorComposition
     // and apply opacity once after all of its overlapping layers are drawn.
     PremultipliedGroup
 };
+// At unit global alpha, PremultipliedGroup needs only the mask attachment.
+// Variable reserves storage for a later fade. ProtectedStraight always isolates.
+enum class GroupAlpha
+{
+    Unit,
+    Variable
+};
+
 struct MaskTag
 {
 };

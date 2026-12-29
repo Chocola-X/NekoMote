@@ -577,10 +577,13 @@ TEST_CASE("Premultiplied groups restore the host after masking and fade only onc
     RenderFrame frame{vertices, std::span(kIndices).first(6),
                       commands, ColorComposition::PremultipliedGroup,
                       sources,  masks};
-    renderer.prepare_centered(frame, 64, 64);
     const render_gl::Target target{output.framebuffer, 64, 64};
-    for (const auto alpha : {1.f, .5f, 0.f, 1.f})
+    for (const auto alpha : {1.f, .5f, 0.f, 1.f, .5f})
     {
+        renderer.prepare_centered(frame, 64, 64,
+                                  alpha == 1.f ? GroupAlpha::Unit : GroupAlpha::Variable);
+        if (alpha == 1.f)
+            REQUIRE_THROWS(renderer.render(target, {0, 0, 1, {}, .5f}));
         render_gl::View view;
         view.alpha = alpha;
         renderer.render(target, view);

@@ -1610,6 +1610,47 @@ TEST_CASE("Vulkan peers reuse masked outputs in order across fades and independe
     REQUIRE(f.host.validation_errors() == 0);
 }
 
+TEST_CASE("Vulkan direct masked groups release and reacquire their fade attachment",
+          "[gpu][vulkan][peer]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {226, 95, 50, 230}});
+    const std::array<DrawCommand, 1> commands{
+        {{TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::None, MaskId{1}}}};
+    const std::array<DrawCommand, 1> source{{{TextureId{1}, 6, 6}}};
+    const std::array<MaskDefinition, 1> masks{{{0, 1}}};
+    std::array<RenderVertex, 8> vertices{};
+    const auto content = quad(-44, 0, 44, 60);
+    const auto mask = quad(-24, 16, 24, 48);
+    std::copy(content.begin(), content.end(), vertices.begin());
+    std::copy(mask.begin(), mask.end(), vertices.begin() + 4);
+    const RenderFrame frame{vertices, std::span(kIndices).first(12),
+                            commands, ColorComposition::PremultipliedGroup,
+                            source,   masks};
+    for (int width : {800, 128})
+    {
+        f.ensure_output(width, 64);
+        const float center = static_cast<float>(width) / 2;
+        for (float alpha : {1.f, .5f, 1.f, .75f})
+        {
+            f.host.wait_ready();
+            f.gl->prepare(frame);
+            f.gl->resize_output(width, 64);
+            f.gl->render({f.framebuffer, width, 64}, {center, 0, 1, {}, alpha});
+            f.vk->prepare_centered(frame, width, 64,
+                                   alpha == 1.f ? GroupAlpha::Unit : GroupAlpha::Variable);
+            const auto target = f.host.begin_frame(width, 64, false);
+            if (alpha == 1.f)
+                REQUIRE_THROWS(f.vk->render(target, {center, 0, 1, {}, .5f}));
+            f.vk->render(target, {center, 0, 1, {}, alpha});
+            const auto images = f.capture();
+            require_same_picture(images);
+            REQUIRE(pixel(images.second, width / 2, 32)[3] > 0);
+            REQUIRE(pixel(images.second, width / 2 + 39, 32)[3] == 0);
+        }
+    }
+}
+
 TEST_CASE("Vulkan compact groups keep the full projection as peers grow or change views",
           "[gpu][vulkan][peer]")
 {

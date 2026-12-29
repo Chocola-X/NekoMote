@@ -479,7 +479,9 @@ GpuCandidate prepare_candidate_gpu(application::CandidateCpu& candidate, const G
         result.gpu.current_background_path = background;
     }
     check(candidate.instance->prepare_frame(), candidate.program.get(), candidate.name);
-    result.gpu.renderer->prepare_centered(candidate.instance->frame(), width, height);
+    result.gpu.renderer->prepare_centered(candidate.instance->frame(), width, height,
+                                          current.renderer ? GroupAlpha::Variable
+                                                           : GroupAlpha::Unit);
     if (result.gpu.background_renderer)
         result.gpu.background_renderer->prepare(candidate.instance->background_frame());
     result.gpu.audio_clips = candidate.audio_clips();
@@ -1293,10 +1295,14 @@ int run(int argc, char** argv)
         controller.prepare_frame();
         check(controller.last_error(), controller.current_program(),
               controller.current_character_name());
-        gpu.renderer->prepare_centered(controller.current_instance()->frame(), w, h);
         const bool in_crossfade =
             controller.switch_state() == application::SwitchState::CrossFade &&
             controller.previous_instance();
+        const float fade_alpha = controller.switch_state() == application::SwitchState::Idle
+                                     ? 1.f
+                                     : controller.fade_alpha();
+        gpu.renderer->prepare_centered(controller.current_instance()->frame(), w, h,
+                                       fade_alpha == 1.f ? GroupAlpha::Unit : GroupAlpha::Variable);
         if (in_crossfade)
             gpu.previous_renderer->prepare_centered(controller.previous_instance()->frame(), w, h);
         if (w != last_width || h != last_height)
@@ -1338,7 +1344,6 @@ int run(int argc, char** argv)
         }
         const auto target_contents = !bg_frame.commands.empty() ? player::BackendContents::Preserve
                                                                 : player::BackendContents::Clear;
-        const float fade_alpha = controller.fade_alpha();
         if (in_crossfade)
         {
             gpu.previous_renderer->render({static_cast<float>(w) * .5f, static_cast<float>(h) * .5f,
@@ -1351,11 +1356,9 @@ int run(int argc, char** argv)
         }
         else
         {
-            gpu.renderer->render(
-                {static_cast<float>(w) * .5f, static_cast<float>(h) * .5f, 1, clear,
-                 controller.switch_state() == application::SwitchState::Idle ? 1.0f : fade_alpha,
-                 controller.mirror()},
-                target_contents, w, h);
+            gpu.renderer->render({static_cast<float>(w) * .5f, static_cast<float>(h) * .5f, 1,
+                                  clear, fade_alpha, controller.mirror()},
+                                 target_contents, w, h);
         }
         if (touch_overlay)
             touch_overlay->render(*controller.current_instance(), w, h);

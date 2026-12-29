@@ -144,7 +144,10 @@ class Renderer
     // Combined preparation and resize for a horizontally centered, unit-scale
     // view (either mirror direction). Recheck every frame. A compact colour
     // image grows on demand. Use resize_output for unrestricted views.
-    void prepare_centered(RenderFrame frame, int width, int height);
+    // Unit permits omission of the group colour attachment. Prepare again
+    // with Variable before applying a fade. ProtectedStraight always isolates.
+    void prepare_centered(RenderFrame frame, int width, int height,
+                          GroupAlpha alpha = GroupAlpha::Variable);
     // Explicit resource-retirement boundary after a successful prepare, before
     // render. Keeps textures referenced by normal or mask commands in that
     // prepared frame; drops the other local bindings. Shared images survive

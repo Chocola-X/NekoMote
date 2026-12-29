@@ -310,19 +310,26 @@ struct Renderer::Impl
     struct Attachments
     {
         Image color, mask;
-        int logical_width{0};
+        int logical_width{0}, logical_height{0};
         VkFramebuffer color_framebuffer{VK_NULL_HANDLE}, mask_framebuffer{VK_NULL_HANDLE};
         VkImageLayout color_layout{VK_IMAGE_LAYOUT_UNDEFINED},
             mask_layout{VK_IMAGE_LAYOUT_UNDEFINED};
 
         bool matches(int width, int height) const noexcept
         {
-            return logical_width == width && color.height == height;
+            return logical_width == width && logical_height == height;
         }
-        ~Attachments()
+        void release_color() noexcept
         {
             if (color_framebuffer)
                 vkDestroyFramebuffer(color.device, color_framebuffer, nullptr);
+            color_framebuffer = VK_NULL_HANDLE;
+            color = {};
+            color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
+        ~Attachments()
+        {
+            release_color();
             if (mask_framebuffer)
                 vkDestroyFramebuffer(mask.device, mask_framebuffer, nullptr);
         }
@@ -838,12 +845,17 @@ std::size_t Renderer::release_unused_textures()
     }
     return released;
 }
-void Renderer::prepare_centered(RenderFrame frame, int width, int height)
+void Renderer::prepare_centered(RenderFrame frame, int width, int height, GroupAlpha alpha)
 {
     prepare(frame);
     const auto& p = *impl_;
     if (p.composition == ColorComposition::PremultipliedOver || width <= 0 || height <= 0)
         return;
+    if (p.composition == ColorComposition::PremultipliedGroup && alpha == GroupAlpha::Unit)
+    {
+        resize_intermediates(width, height, 0);
+        return;
+    }
     // Keep the origin, projection and the entire mask grid unchanged. Reserve
     // both mirror positions and the same two-pixel margin as clip().
     int color_width = width;
@@ -872,7 +884,16 @@ void Renderer::resize_intermediates(int width, int height, int color_width)
         return;
     const bool same_size = p.output && p.output->matches(width, height);
     if (same_size && p.output->color.width >= color_width)
+    {
+        // Keep the attachment while another peer may still use it. Once
+        // exclusive again, invalidate this renderer's cached descriptor too.
+        if (!color_width && p.output->color_framebuffer && p.output.use_count() == 1)
+        {
+            p.output->release_color();
+            p.blit_width = 0;
+        }
         return;
+    }
     if (!p.descriptor_pool)
         throw std::runtime_error("reserve resources before protected output resize");
     if (static_cast<std::uint32_t>(width) > p.shared->max_texture_size ||
@@ -901,22 +922,21 @@ void Renderer::resize_intermediates(int width, int height, int color_width)
     {
         output = std::make_shared<Impl::Attachments>();
         output->logical_width = width;
+        output->logical_height = height;
         output->mask = create_image(p.ctx.device, p.ctx.physical_device, floor_power_two(width),
                                     floor_power_two(height), p.shared->mask_format, usage);
         output->mask_framebuffer = make_fb(output->mask, p.shared->mask_pass);
     }
     if (output->color.width < color_width)
     {
-        // Only grow. Create the replacement and its framebuffer before
+        // Create the replacement and its framebuffer before
         // changing a shared output so other peers remain usable on failure.
         auto color = create_image(p.ctx.device, p.ctx.physical_device, color_width, height,
                                   VK_FORMAT_R8G8B8A8_UNORM, usage);
         const auto fb = make_fb(color, p.shared->color_pass);
-        if (output->color_framebuffer)
-            vkDestroyFramebuffer(p.ctx.device, output->color_framebuffer, nullptr);
+        output->release_color();
         output->color_framebuffer = fb;
         output->color = std::move(color);
-        output->color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
     p.shared->last_output = output;
     p.output = std::move(output);
@@ -948,7 +968,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     const bool grouped = p.composition == ColorComposition::PremultipliedGroup;
     const bool isolated = straight || (grouped && view.alpha < 1);
     auto* output = p.output.get();
-    if ((straight || grouped) && (!output || !output->matches(target.width, target.height)))
+    if ((straight || grouped) && (!output || !output->matches(target.width, target.height) ||
+                                  (isolated && !output->color_framebuffer)))
         throw std::runtime_error("group composition requires explicit output resize");
     const bool top_left = target.origin == TargetOrigin::TopLeft;
     const auto target_clip = [&](Clip rect)
@@ -1068,7 +1089,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     if (isolated)
     {
         // A later peer can grow the shared colour image after our prepare.
-        // Its width increases strictly within the lifetime of one output.
+        // A release during exclusive use resets our cached binding.
         if (p.blit_width != output->color.width)
         {
             p.write_descriptor_set(p.blit_set, output->color.view, output->color.view,
