@@ -481,6 +481,69 @@ TEST_CASE("Geometry key intervals follow jumps reversals and inactive boundaries
     }
 }
 
+TEST_CASE("Node observations drop the previous surface on rigid and inactive keys",
+          "[runtime][scene]")
+{
+    auto input = rig();
+    auto pose = sprite();
+    pose.coord = field(std::array<float, 3>{2, 3, 0});
+    auto root = layer("switch", 0, pose);
+    root.parameterize = field(0);
+    root.parameter = {{"mode", 0, 3, 3, 0, true}};
+    MeshData mesh;
+    std::array<float, 32> coordinates{};
+    const auto neutral = runtime::identity_patch();
+    for (std::size_t i = 0; i < neutral.size(); ++i)
+    {
+        coordinates[i * 2] = neutral[i].x + .25f;
+        coordinates[i * 2 + 1] = neutral[i].y;
+    }
+    mesh.bp = field(coordinates);
+    root.frame_list.front().time = 1;
+    root.frame_list.front().content.data.mesh = field(mesh);
+    root.frame_list.push_back({2, 2, field(pose)});
+    root.frame_list.push_back({3, 2, {}});
+    input.parts[0].layers = {root};
+    const auto compiled = runtime::compile_geometry_scene(input);
+    REQUIRE(compiled.scene);
+    runtime::GeometryInstance instance(*compiled.scene);
+    const auto mode = compiled.scene->find_variable("mode");
+    REQUIRE(instance.set_parameter(mode, 1));
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.primitives().size() == 1);
+    const auto id = instance.primitives().front().node;
+    const auto curved = instance.observe_node(id);
+    REQUIRE(curved);
+    REQUIRE(curved->mesh);
+    REQUIRE(curved->domain_inverse[0] != 0.0f);
+    REQUIRE(curved->world_patch != runtime::Patch{});
+    for (float value : {2.f, 3.f, 0.f, 1.f, 0.f, 2.f, 1.f, 3.f})
+    {
+        REQUIRE(instance.set_parameter(mode, value));
+        REQUIRE(instance.evaluate());
+        REQUIRE(instance.build_frame());
+        const auto observed = instance.observe_node(id);
+        REQUIRE(observed);
+        REQUIRE(observed->active == (value == 1 || value == 2));
+        REQUIRE(observed->mesh == (value == 1));
+        if (observed->mesh)
+        {
+            REQUIRE(observed->world_patch == curved->world_patch);
+            continue;
+        }
+        REQUIRE(observed->domain_corner == Vec2{});
+        REQUIRE(observed->domain_inverse == std::array<float, 4>{});
+        REQUIRE(observed->world_patch == runtime::Patch{});
+        REQUIRE(observed->unit_patch == neutral);
+        if (!observed->active)
+        {
+            REQUIRE(observed->domain_size == Vec2{});
+            REQUIRE(observed->domain_origin == Vec2{});
+            REQUIRE(observed->world == std::array<float, 6>{1, 0, 0, 1, 0, 0});
+        }
+    }
+}
+
 TEST_CASE("Locator evaluation retains anchors errors and full frame boundary", "[runtime][scene]")
 {
     using namespace runtime;

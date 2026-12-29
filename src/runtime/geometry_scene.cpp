@@ -523,6 +523,8 @@ struct State
     NodeId next_curve;
     int child_sync{0};
     RigidTransform world;
+    // The patch and its domain are valid only when transform.mesh is present.
+    // attachment_offset is valid only for an excluded curve.
     const detail::PreparedPatch* world_patch{nullptr};
     Vec2 domain_corner{}, attachment_offset{};
     std::array<float, 4> domain_inverse{};
@@ -986,7 +988,7 @@ struct GeometryInstance::Impl
     // boundaries contain the current authored time; reverse/jump uses binary search.
     std::vector<std::size_t> key_cursors;
     // Only mesh nodes read/write these controls. Keep the larger prepared data
-    // out of the state traversed and cleared for every node on every evaluation.
+    // out of the state traversed for every node on every evaluation.
     // Sized once; pointers in State stay valid for this instance's lifetime.
     std::vector<PatchState> patches;
     std::vector<GeometryPrimitive> primitives;
@@ -1302,8 +1304,9 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
             continue;
         }
         instance.selected[i] = 1;
+        // Overwrite the pose first. Inactive nodes have no derived state, and
+        // active nodes write each field before its first use in this pass.
         auto& state = instance.states[i];
-        state = {};
         float time = 0;
         if (n.binding.variable.valid() && n.binding.enabled)
         {
@@ -1340,6 +1343,8 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
                                              : interpolate(left, *key, time, scene.neutral,
                                                            instance.patches, n.patch_slot);
         }
+        else
+            state.pose = {};
         if (!state.pose.active)
         {
             i = n.subtree_end - 1;
@@ -1692,7 +1697,8 @@ std::optional<GeometryNodeObservation> GeometryInstance::observe_node(NodeId id)
         !instance.scene.locator_dependencies[id.value])
         return std::nullopt;
     const State empty{};
-    const auto& s = instance.selected[id.value] ? instance.states[id.value] : empty;
+    const auto& state = instance.states[id.value];
+    const auto& s = instance.selected[id.value] && state.pose.active ? state : empty;
     GeometryNodeObservation result;
     result.parent = instance.scene.nodes[id.value].parent;
     result.transform_parent = s.transform_parent;
@@ -1701,13 +1707,15 @@ std::optional<GeometryNodeObservation> GeometryInstance::observe_node(NodeId id)
     result.mesh = s.transform.mesh != nullptr;
     result.world = {
         s.world.a, s.world.b, s.world.c, s.world.d, s.world.translation.x, s.world.translation.y};
-    result.domain_corner = s.domain_corner;
-    result.domain_inverse = s.domain_inverse;
-    result.unit_patch = s.transform.mesh ? *s.transform.mesh : instance.scene.neutral;
-    if (s.world_patch)
+    result.unit_patch = result.mesh ? *s.transform.mesh : instance.scene.neutral;
+    if (result.mesh)
+    {
+        result.domain_corner = s.domain_corner;
+        result.domain_inverse = s.domain_inverse;
         for (std::size_t i = 0; i < s.world_patch->size(); ++i)
             result.world_patch[i] = {static_cast<float>((*s.world_patch)[i].x),
                                      static_cast<float>((*s.world_patch)[i].y)};
+    }
     if (s.transform.resource.valid())
     {
         const auto& r = instance.scene.resources[s.transform.resource.value].rect;
