@@ -1,88 +1,122 @@
 # 给 Live2D 转换模型配置触摸反应
 
-先完成[转换和预览](live2d-import.md#转换和预览)，分别检查待机和反应动作。只想把待机加入资产库时，按[资产库目录](live2d-import.md#放入资产库)复制即可。本例演示点击脸部后播放一次 `wave`，结束时回到 `idle01`，不依赖角色包私有的事件表。
+用 `--interactions` 把待机和指定的反应编译进同一份 `model.nkm`。它适合使用已知触摸区域、动作和可选语音制作壁纸。若只想逐段检查动作，先看[独立预览](live2d-import.md#转换和预览)。
 
-播放器在**当前模型**里查找时间线。预览目录的 `model.nkm` 只含待机，给它的会话添加一条指向 `bank001.nkm` 中 `take001` 的反应不会加载另一个文件。需要在制作时把两段动作放进同一个模型，并在会话里绑定触摸区域和恢复规则。
+## 先确定名称
 
-## 最小可运行示例
-
-在仓库根目录、已激活转换环境的 Bash 中运行。沿用主指南的 `model`、`work` 和 `player`。把 `actions` 和两个源动作名换成实际路径。示例直接调用仓库当前的 [Python 制作函数](../tools/live2d_import/author.py)，适合放进自己的资产组装脚本。先用新目录调试，成功后再放进资产库。
+从仓库根目录运行。按[转换指南](live2d-import.md#转换和预览)准备离线依赖和播放器。下面假设已准备 `idle01.motion3.json` 和 `wave.motion3.json`。替换为实际文件名，动作名不含双后缀。
 
 ```bash
+model='source/hero.model3.json'
 actions='source/actions'
-bundle="$work/interactive"
-python3 - "$model" "$actions/idle01.motion3.json" "$actions/wave.motion3.json" "$bundle" <<'PY'
-import json, sys, tempfile
-from pathlib import Path
-sys.path.insert(0, 'tools')
-from live2d_import import author as a, cubism, geometry, tracking
-
-model, idle_path, wave_path, dest = map(Path, sys.argv[1:])
-dest.mkdir(parents=True)
-refs = json.loads(model.read_text(encoding='utf-8-sig'))['FileReferences']
-cubism.live2d.enableLog(False)
-cubism.live2d.init()
-core = cubism.Core(model.parent / refs['Moc'])
-tiles = geometry.make_tiles(core, [model.parent / t for t in refs['Textures']])
-sheets = geometry.atlas(tiles, dest)
-rig = tracking.measure(core, tiles)
-warnings = set()
-idle = a.MotionBank(core, tiles, warnings)
-actions = a.MotionBank(core, tiles, warnings)
-with tempfile.TemporaryDirectory(dir=dest) as tmp:
-    _, idle_length = idle.append(cubism.blocks(core, model, idle_path, Path(tmp), warnings))
-    start, length = actions.append(cubism.blocks(core, model, wave_path, Path(tmp), warnings))
-
-# choice 决定显示哪个部件。phase 循环推进待机，perform 只推进本次反应。
-selector = a.layer(-1, 'select', [
-    a.key(0, src='takes', icon='idle', opa=255),
-    a.key(1, src='takes', icon='actions', opa=255),
-], 'choice', 1)
-wave = a.timeline('wave', 'perform', length, start)
-wave.update(diff=0, loop_begin=-1, loop_end=-1)
-a.save(dest / 'model.nkm', core.canvas, sheets, a.part('base', [selector], idle_length),
-       rig=rig, recorded_lips=any(a.recorded_lips(p) for p in (idle_path, wave_path)),
-       extra_parts=[idle.finish('idle'), actions.finish('actions', 'perform')],
-       timelines=[a.timeline('play', 'phase', idle_length), wave],
-       extra_variables={'choice': 1, 'perform': actions.end - 1})
-
-def switch(label, choice):
-    return dict(main_timeline=label, difference_slots=['', '', '', 'play', '', ''],
-                variables=[dict(label='choice', target=choice, author_frames=0, easing=0)])
-
-doc = a.session(model.name.removesuffix('.model3.json'), rig.eye)
-session = doc['session']
-session['interaction']['regions'].append(dict(name='face', center=[0, rig.eye or 0], radius=[100, 100]))
-session['reactions'].append(dict(label='wave', zones=['face'], action=switch('wave', 1),
-                                 recovery=switch('', 0), beats=[], audio_path='',
-                                 duration_ticks=2 * length, recovery_ticks=12))
-(dest / 'session.nks.json').write_text(json.dumps(doc, indent=2) + '\n', encoding='utf-8')
-print(sorted(warnings))
+work=$(mktemp -d experiments/interactive-XXXXXX)
+player=build/dev/bin/nekomote_player
+python3 tools/import_live2d.py "$model" "$work/preview" --motions "$actions"
+python3 - "$work/preview/motions.json" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1], encoding='utf-8'))
+print('动作', list(report['motions']))
+print('网格 ID 和触摸名称', report['hit_areas'])
+print('近似项和缺失引用', report['approximations'])
 PY
+```
+
+若 `.model3.json` 的 `FileReferences.Motions` 已声明所需动作，去掉两次转换命令中的 `--motions "$actions"`。使用入口列表时，清单的 `groups` 还会列出原分组。已有名称和绑定关系时可以跳过预览转换。
+
+## 一次生成可交互型号
+
+例如模型的 `HitAreas` 包含 `{"Name":"Face","Id":"HitAreaFace"}`，点击脸部播放一次挥手。配置键可以填 `Name` 或具体的 `Id`。同名的左右手会一起绑定，精确匹配的 ID 优先。
+
+```bash
+cat > "$work/interactions.json" <<'JSON'
+{
+  "idle": "idle01",
+  "reactions": {
+    "Face": [{"motion": "wave", "label": "greet"}]
+  }
+}
+JSON
+bundle="$work/assets/characters/hero/default"
+python3 tools/import_live2d.py "$model" "$bundle" \
+    --motions "$actions" --interactions "$work/interactions.json"
+"$player" --assets "$work/assets" --character hero/default --fit --no-save \
+    --config "$work/launch.json" --state "$work/panel.json" --show-touch-regions
+```
+
+输出型号目录必须尚不存在。更换服装时为每个模型入口选择独立的新目录。单独复制型号时保留 `model.nkm`、`session.nks.json`、全部 `sheet*.png` 和生成的 `audio/`。清单 `motions.json` 用于核查，播放器不读取它。
+
+- 命令行 `--idle` 优先于配置中的 `idle`。都省略时按[默认规则](live2d-import.md#选择动作)选择。反应需使用其他动作。
+- 每条反应必须有 `motion`。可选的 `label` 在整个会话内唯一，保留名为 `play`。省略时自动使用区域名加下划线和序号，例如 `Face_1`。
+- 只编译待机与实际绑定的动作。同一动作可以在不同区域或同一区域重复使用，形变数据只保存一次。清单的 `reactions` 给出标签对应的源动作，`motions` 给出组内起点和持续 tick。实际反应时长看会话的 `duration_ticks`。
+- 工具不猜测点击后要播放的动作，也不扫描应用的台词、语音包或事件脚本。未知区域、动作、重复标签或音频转换失败会中止发布。
+
+## 多条反应和语音
+
+同一区域的数组可包含多条反应。每次命中由会话随机选择一条，允许连续选中同一条。以下片段替换上例中的 `reactions` 值。
+
+```json
+{
+  "Face": [
+    {"motion": "wave", "audio": "voices/hello.ogg"},
+    {"motion": "wave", "audio": "voices/hello-again.wav"},
+    {"motion": "nod"}
+  ]
+}
+```
+
+音频相对路径以配置文件所在目录为基准。提供 `audio` 时需安装 `ffmpeg` 和 `ffprobe`。工具读取首条音轨并转成 16 位 FLAC，支持单声道或双声道，保留采样率。同一输入路径只转换一次。没有配音时省略 `audio`，无需安装音频工具。录有口型的反应组保留原曲线，其他组在探测到嘴部响应时可使用会话的音量驱动。
+
+## 没有可用的 HitAreas
+
+可以显式提供静态椭圆。以下完整配置声明一个自定义区域，中心和半径均为模型坐标，示例值需在播放器里校准。自定义名称不能与已有区域的 ID 或名称冲突。原始网格在重叠时优先。
+
+```json
+{
+  "idle": "idle01",
+  "ellipses": {"badge": {"center": [20, 160], "radius": [80, 60]}},
+  "reactions": {"badge": [{"motion": "wave", "label": "greet"}]}
+}
 ```
 
 ## 检查命中和恢复
 
-```bash
-"$player" --model "$bundle/model.nkm" --session "$bundle/session.nks.json" \
-    --mute --fit --no-save --show-touch-regions
-```
-
-示例只有一个区域，脸部显示为红色。短按并松开，检查动作只播一次、结束后回到待机、再次点击可重新触发。按住 300 ms 会进入拖拽。若点击无效，先用以下命令绕过命中检测，检查反应本身。
+在播放器中短按并松开，逐一检查各区域中心、重叠边界、左右手、缩放与镜像。反应播放时不接受新触摸。只想排查动作本身时可跳过命中检测。
 
 ```bash
 "$player" --model "$bundle/model.nkm" --session "$bundle/session.nks.json" \
-    --mute --fit --no-save --reaction wave --steps 20 --capture "$work/reaction.png"
+    --mute --fit --no-save --reaction greet --steps 20 --capture "$work/reaction.png"
 ```
 
-- **校正区域**。`center` 和 `radius` 使用模型坐标。示例只用眼线估计 Y，X 和半径是占位值。根据叠加图修改生成的会话，再把量好的值写回组装脚本。区域名可自定义。若有 `HitAreas`，优先保留原始网格和顺序，按下文核对每套服装。
-- **增加动作**。在 `finish` 之前为每段反应调用 `actions.append`。用各自返回的 `start`、`length` 创建唯一的时间线和反应。`start` 是组内起点，`length` 是这段动作的采样间隔数，持续时间为 `2 * length` 个 tick。多个动作共享这组基底，不能把其他组已经编码的权重直接拼进来。
-- **增加语音**。把 FLAC 放入型号目录的 `audio/`，用相对路径填写 `audio_path`，去掉 `--mute` 验收。若语音更长，同时延长 `duration_ticks` 和主时间线的 `last_time`，让反应覆盖整段语音。示例只要任一动作已录口型，就对整个模型禁用额外的 `face_talk`。需要按音量驱动时应选用未录口型的动作，并先确认模型探测到了嘴部响应。
-- **发布**。本例直接写入 `bundle`，失败时可能留有部分文件。验收通过后将整个目录复制为 `assets/characters/hero/interactive/`，与其他型号并列。背景和语音目录见[资产格式](asset-format.md)，反应槽位和验收方法见[接入待机和触摸](model-authoring.md#7-接入待机和触摸)。
+触摸反应在原动作末尾增加 9 个 30 Hz 样本（0.30 秒）。工具把动作末尾的参数平滑插值到待机首个样本的参数，逐个交给 Core 求值，包含已采样的物理参数。反应结束后从起点重播待机。语音更长时保持末姿直到音频结束。这个离线过渡适用于反应结束后回到固定待机，无法根据点击瞬间的任意姿态实时混合入场，也没有重建 Cubism 运行时的全部淡入淡出规则。
+
+检查动作结束前后连续几帧，并在不同待机时刻重复触发。只增加 `recovery_ticks` 会延长等待时间，不能产生姿态过渡。旧交互模型需要从原始文件重新转换。
 
 ## 还原源模型的触摸区域
 
-1. 逐项读取 `HitAreas`。以 `Id` 区分网格，以 `Name` 匹配外部事件。同名事件可能对应左右手两块网格，不能用单值字典按事件名去重。保留源文件的区域顺序作为重叠优先级，缺少网格或动作时单独报告。
-2. 在 `core.names` 中按 `Id` 找到下标 `i`。三角形索引取 `core.faces[i].flatten().tolist()`，坐标取 `core.xy[i] * core.scale`。命中网格可能完全透明，不要只扫描裁出的图块。
-3. 需要跟随待机时，在 `idle.append` 消费采样块期间提取 `xy[:, core.offsets[i]:core.offsets[i+1]]`。这些坐标已经转换到模型单位。用待机第一个姿态作 `vertices`，其余按 `phase` 的样本序号写[变形键](asset-format.md#交互会话-v2)。分块时累加前面所有样本数。检查简化后的顶点误差和循环边界。
-4. 对每条反应，将对应事件的所有网格 ID 写入 `zones`。逐块测试，检查左右手、重叠边缘、缩放和镜像。反应播放和恢复期间不再接受触摸。若源应用另有优先级或命中算法，需要单独对照。
+标准 `HitAreas` 给出区域名称和可绘制对象 ID。它没有规定点击后应播放哪个动作。先列出当前型号中实际存在的网格，再按制作意图绑定反应。下面的检查在默认姿态下运行，沿用主指南的 `model`。
+
+```bash
+python3 - "$model" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, 'tools')
+from live2d_import import cubism
+
+model = Path(sys.argv[1])
+doc = json.loads(model.read_text(encoding='utf-8-sig'))
+cubism.live2d.enableLog(False)
+cubism.live2d.init()
+core = cubism.Core(model.parent / doc['FileReferences']['Moc'])
+drawables = {name: i for i, name in enumerate(core.names)}
+for area in doc.get('HitAreas', []):
+    name, key = area['Name'], area['Id']
+    i = drawables.get(key)
+    if i is None or not len(core.faces[i]):
+        print(name, key, '无可用三角网格')
+        continue
+    xy = core.xy[i] * core.scale
+    print(name, key, len(core.faces[i]), '个三角形', xy.min(0), xy.max(0))
+PY
+```
+
+命中网格可能完全透明。工具按源文件顺序保留有三角形的区域，采样待机中的顶点位置，并以 `phase` 写入[会话变形键](asset-format.md#交互会话-v2)。区域跟随录制的待机，不额外叠加鼠标视线偏移。包围盒只用于检查，判定使用原三角形。没有绑定反应的区域不会在播放器中激活。

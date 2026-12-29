@@ -286,7 +286,7 @@ build/dev/bin/nekomote_player --model experiments/hero/model.nkm \
     --session experiments/hero/session.nks.json --mute --no-save --fit
 ```
 
-播放使用支持三角网格图层的新版 NekoMote，无需 SDK。指南还介绍了如何[按动作名预览](docs/live2d-import.md#查看清单和单独播放)、[加入资产库](docs/live2d-import.md#放入资产库)和[配置点击反应](docs/live2d-wallpaper.md)。
+播放使用支持三角网格图层的新版 NekoMote，无需 SDK。动作放在其他目录时，在转换命令末尾加 `--motions 目录 --idle 待机动作名`，动作名不含 `.motion3.json`。该目录会替换入口的动作列表，需包含待机。没有动作时会生成默认姿态。加 `--interactions interactions.json` 可按区域绑定动作和可选语音，直接生成交互型号。详见[常见输入情况](docs/live2d-import.md#先按手里的文件选择流程)、[按动作名预览](docs/live2d-import.md#查看清单和单独播放)、[加入资产库](docs/live2d-import.md#放入资产库)和[配置点击反应](docs/live2d-wallpaper.md)。
 
 ### 规范资产目录结构
 

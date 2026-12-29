@@ -12,6 +12,13 @@ MAGIC = b'NKMMPK01'
 DECODED_LIMIT = 512 * 1024 * 1024
 
 
+def pack_touch_keys(keys, count):
+    """Pack the time and XY pairs of each key, preserving runtime float precision."""
+    row = struct.Struct(f'>{1 + 2 * count}f')
+    return b''.join(row.pack(time, *(v for x, y in pose for v in (x, y)))
+                    for time, pose in keys).hex()
+
+
 def pack(value):
     if value is None:
         return b'\xc0'

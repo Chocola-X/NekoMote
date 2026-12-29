@@ -15,11 +15,17 @@ def read(path):
 
 
 def write(path, value):
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    session = path.name.endswith('.nks.json')
+    data = json.dumps(value, ensure_ascii=False, allow_nan=False,
+                      **({'separators': (',', ':')} if session else {'indent': 2})) + '\n'
+    if session and len(data.encode()) > 4 * 1024 * 1024:
+        raise ValueError(f'{path.name}: session exceeds 4 MiB, reduce hit meshes or reactions')
+    path.write_text(data, encoding='utf-8')
 
 
 def discover(model, directory):
-    refs = read(model)['FileReferences']
+    document = read(model)
+    refs = document['FileReferences']
     folder = model.parent
     if directory:
         if not directory.is_dir():
@@ -40,7 +46,7 @@ def discover(model, directory):
         if name in motions and motions[name].resolve() != path.resolve():
             raise ValueError(f'duplicate motion name: {name}')
         motions[name] = path
-    return refs, motions or {'rest': None}
+    return document, motions or {'rest': None}
 
 
 def select_idle(motions, idle):
@@ -73,10 +79,16 @@ def motion_groups(motions, idle, recorded_lips):
 
 
 def convert(args, output, scratch):
-    from live2d_import import cubism, geometry, author, tracking
+    from live2d_import import cubism, geometry, author, tracking, interactions
 
-    refs, motions = discover(args.model, args.motions)
-    idle = select_idle(motions, args.idle)
+    model, motions = discover(args.model, args.motions)
+    refs = model['FileReferences']
+    config = read(args.interactions) if args.interactions else {}
+    if not isinstance(config, dict):
+        raise ValueError('interactions must be an object')
+    if 'idle' in config and (not isinstance(config['idle'], str) or not config['idle']):
+        raise ValueError('interactions/idle: expected motion name')
+    idle = select_idle(motions, args.idle or config.get('idle'))
     folder = args.model.parent
     cubism.live2d.enableLog(False)
     cubism.live2d.init()
@@ -89,51 +101,98 @@ def convert(args, output, scratch):
     core = cubism.Core(folder / refs['Moc'])
     if any(t < 0 or t >= len(refs['Textures']) for t in core.textures):
         raise ValueError('model references a missing texture index')
+    warnings = {key + ': not baked' for key in ('Pose', 'Expressions') if refs.get(key)}
+    areas = interactions.hit_areas(model, core, warnings)
+    bindings = []
+    ellipses = interactions.ellipses(config, areas)
+    if args.interactions:
+        targets = {**areas, **{e['name']: [] for e in ellipses}}
+        bindings = interactions.reactions(config, args.interactions.parent, targets, motions, idle)
+        selected = {r.motion for r in bindings} | {idle}
+        motions = {name: path for name, path in motions.items() if name in selected}
     tiles = geometry.make_tiles(core, [folder / p for p in refs['Textures']])
     sheets = geometry.atlas(tiles, output)
+    seams = geometry.seams(core, tiles)
+    rig = tracking.measure(core, tiles, seams)
     name = args.model.name.removesuffix('.model3.json')
-    rig = tracking.measure(core, tiles)
     report = dict(model=name, idle=idle, tracking=sorted(rig.channels), sample_hz=30,
-                  parameters=len(core.parameters), drawables=core.count, motions={})
-    warnings = {key + ': not baked' for key in ('Pose', 'Expressions') if refs.get(key)}
-    report['banks'] = {}
+                  parameters=len(core.parameters), drawables=core.count, motions={}, banks={},
+                  hit_areas=areas, stitched_drawables=len(seams))
+    if not args.motions:
+        report['groups'] = {group: [Path(item['File']).name.removesuffix('.motion3.json')
+                                    for item in items]
+                            for group, items in refs.get('Motions', {}).items()}
+    bound = {z for binding in bindings for z in binding.zones}
+    touch = interactions.TouchTracks(core, [z for z in areas if not bindings or z in bound])
+    idle_pose = core.values.copy()
+    parts, takes, lip_parts = [], {}, set()
 
     def publish(bank, clips, lips):
+        if bindings:
+            index = len(parts)
+            part_name = f'actions{index}' if index else 'idle'
+            parts.append(bank.finish(part_name, 'perform' if index else 'phase'))
+            if lips:
+                lip_parts.add(part_name)
+            for label, start, length in clips:
+                takes[label] = index, start, length
+                report['motions'][label] = dict(part=part_name, start=start, ticks=length*2)
+            return
         filename = 'model.nkm' if not report['banks'] else f"bank{len(report['banks']):03d}.nkm"
         timelines = []
         for label, start, length in clips:
             clip = 'play' if label == idle else f"take{len(report['motions']):03d}"
             session = 'session.nks.json' if label == idle else clip + '.nks.json'
             timelines.append(author.timeline(clip, 'phase', length, start))
-            write(output / session, author.session(name, rig.eye, clip))
+            doc = author.session(name, rig.eye, clip)
+            if label == idle:
+                doc['session']['interaction']['regions'] = touch.regions()
+            write(output / session, doc)
             report['motions'][label] = dict(file=filename, session=session, timeline=clip,
                                             ticks=length*2)
         report['banks'][filename] = author.save(output / filename, core.canvas, sheets,
                                                 bank.finish(), rig=rig, recorded_lips=lips,
                                                 timelines=timelines)
 
-    def samples(path):
-        return cubism.blocks(core, args.model, path, scratch, warnings)
+    def samples(label, path):
+        if label == idle:
+            return touch.capture(cubism.blocks(core, args.model, path, scratch, warnings,
+                                               capture=idle_pose))
+        return cubism.blocks(core, args.model, path, scratch, warnings,
+                             return_to=idle_pose if bindings else None)
 
+    number = 0
     for group, lips in motion_groups(motions, idle, author.recorded_lips):
-        bank = author.MotionBank(core, tiles, warnings)
+        bank = author.MotionBank(core, tiles, warnings, seams)
         clips = []
         for label, path in group:
-            number = len(report['motions']) + len(clips) + 1
+            number += 1
             print(f'[{number}/{len(motions)}] {label}', flush=True)
             try:
-                start, length = bank.append(samples(path))
+                start, length = bank.append(samples(label, path))
             except geometry.RankLimit:
                 if not clips:
                     raise
                 # Only resample this take. Its physics must start from rest.
                 publish(bank, clips, lips)
-                bank = author.MotionBank(core, tiles, warnings)
+                bank = author.MotionBank(core, tiles, warnings, seams)
                 clips = []
-                start, length = bank.append(samples(path))
+                start, length = bank.append(samples(label, path))
             clips.append((label, start, length))
         publish(bank, clips, lips)
         del bank
+    if bindings:
+        doc = author.session(name, rig.eye)
+        rules = doc['session']
+        rules['interaction']['regions'] = touch.regions() + [e for e in ellipses if e['name'] in bound]
+        base, variables, timelines = interactions.assemble(output, rules, parts, takes, bindings)
+        report['banks']['model.nkm'] = author.save(
+            output / 'model.nkm', core.canvas, sheets, base, rig=rig, extra_parts=parts,
+            timelines=timelines, extra_variables=variables, lip_parts=lip_parts,
+            recorded_lips=len(lip_parts) == len(parts))
+        write(output / 'session.nks.json', doc)
+        report['return_ticks'] = cubism.RETURN_SAMPLES * 2
+        report['reactions'] = {r.label: r.motion for r in bindings}
     report['approximations'] = sorted(warnings)
     write(output / 'motions.json', report)
     for warning in sorted(warnings):
@@ -146,6 +205,7 @@ def main():
     parser.add_argument('output', type=Path, help='new output directory')
     parser.add_argument('--motions', type=Path, help='override model motion list with this directory')
     parser.add_argument('--idle', help='default motion basename without .motion3.json')
+    parser.add_argument('--interactions', type=Path, help='bind HitAreas to motions and audio in one model')
     args = parser.parse_args()
     if os.path.lexists(args.output):
         parser.error(f'{args.output}: output already exists')

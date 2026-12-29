@@ -3,17 +3,9 @@
 import argparse
 import json
 from pathlib import Path
-import struct
 import tempfile
 
-from model_container import read_payload, write_payload
-
-
-def pack_touch_keys(keys, count):
-    """Pack the time and XY pairs of each key, preserving runtime float precision."""
-    row = struct.Struct(f'>{1 + 2 * count}f')
-    return b''.join(row.pack(time, *(v for x, y in pose for v in (x, y)))
-                    for time, pose in keys).hex()
+from model_container import pack_touch_keys, read_payload, write_payload
 
 
 def convert_session(path, output):

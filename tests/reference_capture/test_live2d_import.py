@@ -215,6 +215,36 @@ class GeometryTests(unittest.TestCase):
         restored = uv + np.einsum('kt,vkc->tvc', weights, deltas)
         np.testing.assert_allclose(restored, np.concatenate((a, b, a)), atol=.1)
 
+    def test_full_basis_can_fit_peak_error_without_another_direction(self):
+        from live2d_import import geometry
+        from unittest.mock import patch
+        shape = geometry.ShapeBasis((100, 100))
+        shape.append(0, np.array([[0, 0], [3, 1]], dtype='f'))
+        basis = shape.basis.copy()
+        # The least-squares residual (-.12, .36) misses the .34 limit,
+        # but moving a little along (3, 1) brings both coordinates inside.
+        points = np.array([[0, 0], [2.88, 1.36]], dtype='f')
+        with patch.object(geometry, '_MAX_RANK', 1):
+            shape.append(2, points)
+        np.testing.assert_array_equal(shape.basis, basis)
+        times, weights = shape.keys[-1]
+        np.testing.assert_array_equal(times, [2, 3])
+        np.testing.assert_allclose(weights @ basis, points, atol=.34, rtol=0)
+
+    def test_large_motion_uses_full_precision_before_rejecting_rounding_error(self):
+        from live2d_import.geometry import ShapeBasis
+        for shift in (4600, 7200):
+            shape = ShapeBasis((100, 100))
+            points = np.array([[0, 0], [shift, shift], [1, -1]], dtype='f')
+            shape.append(0, points)
+            if shift == 7200:
+                with self.assertRaisesRegex(ValueError, 'weight rounding error'):
+                    shape.encode(np.zeros((1, 2)), np.array([]))
+                continue
+            data = shape.encode(np.zeros((1, 2)), np.array([]))
+            deltas = np.frombuffer(data['deltas'], '<f4').reshape(2, 2)
+            np.testing.assert_allclose(unpack_weights(data) @ deltas, points, atol=.1, rtol=0)
+
     def test_signed_weight_columns_cross_byte_boundaries(self):
         from live2d_import.geometry import pack_weights
         values = np.array([[0, -64, -32768, -1], [0, 63, 32767, 0]], dtype=np.int16)
@@ -334,3 +364,196 @@ class GeometryTests(unittest.TestCase):
             self.assertEqual(mesh['rank'], 1)
             self.assertEqual(unpack_weights(mesh).shape, (2, 1))
             self.assertEqual(result['model']['timelines'][0]['loop_end'], 2)
+
+
+@unittest.skipIf(np is None, 'optional Live2D import dependencies unavailable')
+class WallpaperTests(unittest.TestCase):
+    def test_border_keeps_original_texels_for_bilinear_sampling(self):
+        from live2d_import import geometry
+        from PIL import Image
+        uv = np.array([[0, 1], [1, 1], [0, 0]], dtype='f')
+        core = SimpleNamespace(uv=[uv], textures=np.array([0]), flags=[0],
+                               faces=[np.array([[0, 1, 2]])])
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'sheet.png'
+            image = Image.new('RGBA', (16, 16), (30, 50, 70, 255))
+            image.putpixel((9, 8), (111, 22, 33, 128))
+            image.save(path)
+            tile = geometry.make_tiles(core, [path])[0]
+            self.assertEqual(tile.image.getpixel((10, 9)), (111, 22, 33, 128))
+            self.assertEqual(tile.image.getpixel((14, 14))[3], 0)
+
+    def test_touch_maps_both_hands_and_keeps_motion_across_blocks(self):
+        from live2d_import import interactions
+        core = SimpleNamespace(names=['L', 'R'], offsets=[0, 3, 6],
+                               faces=[np.array([[0, 1, 2]])]*2)
+        model = dict(HitAreas=[dict(Name='hand', Id=z) for z in ('R', 'L', 'missing')])
+        warnings = set()
+        areas = interactions.hit_areas(model, core, warnings)
+        self.assertIn('missing', next(iter(warnings)))
+        rules = {'reactions': {'hand': [{'motion': 'wave'}, {'motion': 'shake'}]}}
+        choices = interactions.reactions(rules, Path('.'), areas, ['wave', 'shake'], 'idle')
+        self.assertEqual([r.zones for r in choices], [('R', 'L')]*2)
+        tracks = interactions.TouchTracks(core, areas)
+        points = np.zeros((4, 6, 2), dtype='f')
+        points[:, 3:, 0] = np.arange(4)[:, None]
+        list(tracks.capture([(points[:2],), (points[2:],)]))
+        moving, still = tracks.regions()
+        self.assertEqual(moving['name'], 'R')
+        self.assertEqual(moving['variable'], 'phase')
+        keys = np.frombuffer(bytes.fromhex(moving['keys']), '>f4').reshape(-1, 7)
+        self.assertEqual(keys[-1, :2].tolist(), [3, 3])
+        self.assertNotIn('keys', still)
+
+    def test_binding_rejects_bad_inputs(self):
+        from live2d_import.interactions import reactions
+        for mapping, error in [
+                ({'head': [{'motion': 'wave'}]}, 'no matching'),
+                ({'hand': [{'motion': 'typo'}]}, 'unknown'),
+                ({'hand': [{'motion': 'idle'}]}, 'idle'),
+                ({'hand': [{'motion': 'wave', 'audio': 'no-file.wav'}]}, 'missing audio'),
+                ({'hand': [{'motion': 'wave', 'label': 'play'}]}, 'duplicate'),
+                ({'hand': [{'motion': 'wave', 'label': 'same'}]*2}, 'duplicate')]:
+            with self.subTest(mapping=mapping), self.assertRaisesRegex(ValueError, error):
+                reactions(dict(reactions=mapping), Path('.'), {'L': ['hand']},
+                          ['idle', 'wave'], 'idle')
+
+    def test_action_restarts_idle_and_shares_take_and_long_voice(self):
+        from live2d_import import author, interactions
+        from unittest.mock import patch
+        parts = [author.part('idle', [], 30), author.part('a', [], 56)]
+        rules = {'reactions': []}
+        audio = Path('voice.ogg')
+        bindings = [interactions.Reaction(label, ('face',), 'nod', sound)
+                    for label, sound in [('a', audio), ('b', audio), ('c', None)]]
+        with patch.object(interactions, 'encode_voice', return_value=('audio/a.flac', 80)) as enc:
+            base, variables, timelines = interactions.assemble(
+                Path('.'), rules, parts, {'nod': (1, 24, 32)}, bindings)
+        enc.assert_called_once()
+        self.assertEqual(variables, dict(choice=1, perform=56))
+        self.assertEqual(len(base['layers'][0]['frame_list']), 2)
+        self.assertEqual([r['duration_ticks'] for r in rules['reactions']], [80, 80, 65])
+        for rule, clip in zip(rules['reactions'], timelines[1:]):
+            self.assertEqual(clip['loop_end'], -1)
+            self.assertEqual(clip['last_time'], rule['duration_ticks'] + 2)
+            self.assertEqual(clip['tracks'][0]['keys'][0]['value']['value'], 24)
+            self.assertNotIn('play', rule['action']['difference_slots'])
+            self.assertEqual(rule['recovery']['difference_slots'][3], 'play')
+            self.assertEqual(rule['recovery']['variables'][0]['target'], 0)
+
+    def test_shared_edge_is_continuous_after_fit_and_quantization(self):
+        from live2d_import import author, geometry
+        from PIL import Image
+        uv = [np.array(x, dtype='f') for x in (
+            [[0, 0], [1, 0], [0, 1]], [[0, 1], [1, 0], [1, 1]])]
+        core = SimpleNamespace(uv=uv, xy=uv, textures=[0, 0], scale=100,
+                               faces=[np.array([[0, 1, 2]])]*2, offsets=[0, 3, 6],
+                               names=['a', 'b'], flags=[0, 0], masks=[np.array([])]*2)
+        tiles = {i: geometry.Tile(Image.new('RGBA', (110, 110)), uv[i], 'sheet')
+                 for i in range(2)}
+        seams = geometry.seams(core, tiles)
+        self.assertEqual(seams[0].members, (0, 1))
+        core.textures[1] = 1
+        self.assertFalse(geometry.seams(core, tiles))
+        core.textures[1] = 0
+        core.xy = [uv[0], uv[1]+1]
+        self.assertFalse(geometry.seams(core, tiles))
+        points = np.tile(np.concatenate(uv)*100, (20, 1, 1))
+        t = np.arange(20)
+        points[:, [2, 3], 0] += (np.sin(t*.8)*5)[:, None]
+        points[:, 3, 0] += .0001
+        points[:, 5, 1] += t**2
+        bank = author.MotionBank(core, tiles, set(), seams)
+        bank.append([(points, np.ones((20, 2)), np.array([[0, 1]]*20))])
+        meshes = [layer['morph'] for layer in bank.finish()['layers']]
+        self.assertEqual(meshes[0]['times'], meshes[1]['times'])
+
+        def poses(mesh):
+            origin = np.frombuffer(mesh['positions'], '<f4').reshape(3, 2)
+            basis = np.frombuffer(mesh['deltas'], '<f4').reshape(3, -1, 2)
+            return origin + np.einsum('kr,vrd->kvd', unpack_weights(mesh), basis)
+
+        left, right = map(poses, meshes)
+        np.testing.assert_array_equal(left[:, [2, 1]], right[:, [0, 1]])
+        self.assertGreater(np.ptp(right[:, 2, 1]), 350)
+
+    def test_stitched_tracking_does_not_inherit_unrelated_near_match(self):
+        from live2d_import import author, tracking
+        sprites = [dict(author.layer(i, f'mesh{i}', []), morph={}) for i in range(3)]
+        take = author.part('base', sprites, 1)
+        rig = tracking.Tracking(stitched={1, 2}, offsets={
+            i: {'body_UD': {1: (x, 0, 0)}} for i, x in enumerate([1.01, 1., 1.])})
+        author.bind_tracking(take, rig, False)
+        self.assertEqual([[child['label'] for child in layer['children']] for layer in take['layers']],
+                         [['mesh0'], ['mesh1', 'mesh2']])
+
+    def test_ellipse_requires_unique_name_and_positive_radii(self):
+        from live2d_import.interactions import ellipses
+        entry = dict(center=[10, -12], radius=[44, 25])
+        config = dict(ellipses={'badge': entry})
+        self.assertEqual(ellipses(config, {}), [dict(name='badge', **entry)])
+        with self.assertRaisesRegex(ValueError, 'unique name'):
+            ellipses(config, {'HitArea': ['badge']})
+        entry['radius'][0] = 0
+        with self.assertRaisesRegex(ValueError, 'positive'):
+            ellipses(config, {})
+
+    def test_return_uses_sampled_idle_parameters_across_block_boundary(self):
+        # Exercise the real sampler loop without installing or shipping the SDK.
+        import importlib.util
+        from unittest.mock import patch
+        path = Path(import_live2d.__file__).parent/'live2d_import'/'cubism.py'
+        spec = importlib.util.spec_from_file_location('live2d_import.test_sampler', path)
+        cubism = importlib.util.module_from_spec(spec)
+
+        class Actor:
+            def LoadModelJson(self, path, use_motions):
+                self.value = 0
+
+            def GetParamIds(self):
+                return ['x']
+
+            def LoadExtraMotion(self, group, path):
+                return 0
+
+            def StartMotion(self, group, index):
+                pass
+
+            def UpdateMotion(self, seconds):
+                self.value += 1
+
+            def UpdatePhysics(self, seconds):
+                pass
+
+            def GetParamValueByIndex(self, i):
+                return self.value
+
+        class Core:
+            parameters = ['x']
+            values = np.array([0.], dtype='f')
+            count = 1
+            offsets = [0, 1]
+            scale = 1
+
+            def update(self):
+                x = self.values[0]
+                self.xy = [np.array([[x, x*x]], dtype='f')]
+                self.opacity, self.order = [x / 256], [int(x)]
+
+        with patch.dict(sys.modules, live2d=SimpleNamespace(Model=Actor)):
+            spec.loader.exec_module(cubism)
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder/'wave.motion3.json'
+            path.write_text(json.dumps(dict(Version=3, Meta=dict(Duration=255/30, CurveCount=1),
+                                            Curves=[dict(Target='Parameter', Id='x')])))
+            start = np.zeros(1, dtype='f')
+            raw, tail = cubism.blocks(Core(), path, path, folder, set(), capture=start,
+                                      return_to=np.array([2.], dtype='f'))
+            self.assertEqual(start[0], 1)
+            self.assertEqual(raw[0][-1, 0, 0], 256)
+            self.assertTrue(np.all(np.diff(tail[0][:, 0, 0]) < 0))
+            np.testing.assert_allclose(tail[0][:, 0, 1], tail[0][:, 0, 0]**2)
+            np.testing.assert_array_equal(tail[0][-1, 0], [2, 4])
+            self.assertEqual(tail[1][-1, 0], 2/256)
+            self.assertEqual(tail[2][-1, 0], 2)

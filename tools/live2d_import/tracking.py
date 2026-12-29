@@ -25,6 +25,7 @@ class Tracking:
     eye: float | None = None
     offsets: dict = field(default_factory=dict)
     channels: set = field(default_factory=set)
+    stitched: set = field(default_factory=set)
 
 
 def rigid_delta(points, target, rotate):
@@ -41,10 +42,17 @@ def rigid_delta(points, target, rotate):
     return float(shift[0]), float(shift[1]), math.degrees(angle)
 
 
-def measure(core, tiles):
-    result = Tracking()
+def measure(core, tiles, seams=None):
+    seams = seams or {}
+    result = Tracking(stitched=set(seams))
     rest = core.values.copy()
-    geometry = {i: core.xy[i] * core.scale for i in tiles}
+
+    def positions(i):
+        if i in seams:
+            return np.concatenate([core.xy[j] for j in seams[i].members]) * core.scale
+        return core.xy[i] * core.scale
+
+    geometry = {i: positions(i) for i in tiles if i not in seams or i == seams[i].members[0]}
     visible = core.opacity.copy()
     eye_heights = []
     try:
@@ -64,7 +72,7 @@ def measure(core, tiles):
                 core.values[index] += abs(fraction) * (end - rest[index])
                 core.update()
                 for i, points in geometry.items():
-                    target = core.xy[i] * core.scale
+                    target = positions(i)
                     if np.linalg.norm((target - points).mean(0)) < core.canvas[1] * 0.000025:
                         continue
                     rotate = channel.endswith('_slant') or channel == 'hairX'
@@ -79,6 +87,8 @@ def measure(core, tiles):
     finally:
         core.values[:] = rest
         core.update()
+    for i, seam in seams.items():
+        result.offsets[i] = result.offsets.get(seam.members[0], {})
     if result.channels.intersection(v[0] for v in GAZE.values()):
         result.eye = float(np.median(eye_heights)) if eye_heights else 0.
     return result

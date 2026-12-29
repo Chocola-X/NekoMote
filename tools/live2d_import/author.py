@@ -5,7 +5,7 @@ import msgpack
 import numpy as np
 
 from model_container import write_payload
-from .geometry import RankLimit, ShapeBasis
+from .geometry import RankLimit, ShapeBasis, mesh_streams
 from .tracking import GAZE, Tracking
 
 
@@ -50,7 +50,8 @@ class MotionBank:
     sample units. Only the caller knows which actions will be triggered together.
     """
 
-    def __init__(self, core, tiles, warnings):
+    def __init__(self, core, tiles, warnings, seams=None):
+        self.seams = seams or {}
         self.core, self.tiles, self.warnings = core, tiles, warnings
         self.shapes = {}
         self.states = {}
@@ -67,11 +68,19 @@ class MotionBank:
                        for j in self.core.masks[i].flat}
             if not sources.issubset(self.tiles):
                 raise ValueError(f'missing mask geometry: {sources.difference(self.tiles)}')
-            for i in used | sources:
+            active = used | sources
+            for i in list(active):
+                if i in self.seams:
+                    active.update(self.seams[i].members)
+            for i in active:
+                seam = self.seams.get(i)
+                if seam and i != seam.members[0]:
+                    continue
                 tile = self.tiles[i]
                 if i not in self.shapes:
                     self.shapes[i] = ShapeBasis(tile.image.size)
-                points = xy[:, self.core.offsets[i]:self.core.offsets[i+1]]
+                points = (seam.sample(xy, self.core.offsets) if seam else
+                          xy[:, self.core.offsets[i]:self.core.offsets[i+1]])
                 try:
                     self.shapes[i].append(self.end, points)
                 except ValueError as exc:
@@ -79,6 +88,7 @@ class MotionBank:
                     if isinstance(exc, RankLimit):
                         self._truncate(start)
                     raise type(exc)(f'{self.core.names[i]} at {sample}: {exc}') from exc
+            for i in active:
                 # Animate coverage and depth independently of shape. Retain
                 # both sides of every change so short occlusions survive.
                 a, z = alpha[:, i], order[:, i]
@@ -87,7 +97,7 @@ class MotionBank:
                 states = self.states.setdefault(i, [])
                 for t in times:
                     states.append((int(self.end+t), int(a[t]), int(z[t])))
-            for i in self.states.keys() - used - sources:
+            for i in self.states.keys() - active:
                 states = self.states[i]
                 if states[-1][1]:
                     states.append((self.end, 0, states[-1][2]))
@@ -105,11 +115,12 @@ class MotionBank:
             shape.truncate(start)
             if not shape.keys:
                 del self.shapes[i]
-                self.states.pop(i, None)
-                continue
+        for i in list(self.states):
             states = self.states[i]
             while states and states[-1][0] >= start:
                 states.pop()
+            if not states:
+                del self.states[i]
         self.end = start
 
     def finish(self, name='base', variable='phase'):
@@ -117,10 +128,11 @@ class MotionBank:
             raise ValueError('no visible textured meshes in this motion bank')
         layers = []
         core = self.core
-        sources = {int(j) for i in self.shapes if not core.flags[i] & 8
+        sources = {int(j) for i in self.states if not core.flags[i] & 8
                    for j in core.masks[i].flat}
         length = self.end - 1
-        for i, shape in sorted(self.shapes.items()):
+        joined = {}
+        for i in sorted(self.states):
             tile = self.tiles[i]
             # Repeated holds across blocks and clips only need their two ends.
             # Collinear alpha ramps can be interpolated exactly by the player.
@@ -138,7 +150,15 @@ class MotionBank:
             frames = [key(t, src=tile.sheet, icon=f'mesh{i}', coord=[0, 0, z], opa=a,
                           bm=19 if core.flags[i] & 2 else 0) for t, a, z in states]
             node = layer(i, f'mesh{i}', frames, variable, length)
-            node.update(type=_MORPH_LAYER, morph=shape.encode(tile.uv, core.faces[i]))
+            seam = self.seams.get(i)
+            if seam:
+                leader = seam.members[0]
+                if leader not in joined:
+                    joined[leader] = self.shapes[leader].encode_shape()
+                morph = mesh_streams(joined[leader], tile.uv, core.faces[i], seam.ranges[i])
+            else:
+                morph = self.shapes[i].encode(tile.uv, core.faces[i])
+            node.update(type=_MORPH_LAYER, morph=morph)
             if core.flags[i] & 1:
                 self.warnings.add(f'{core.names[i]}: additive highlight approximated with white coverage')
             if len(core.masks[i]):
@@ -228,7 +248,8 @@ def bind_tracking(take, rig, recorded_lips):
             bucket = root['children']
             previous = []
         chain = []
-        offsets = rig.offsets.get(sprite['original_index'], {})
+        index = sprite['original_index']
+        offsets = rig.offsets.get(index, {})
         for channel, response in reversed(offsets.items()):
             mouth = channel == 'face_talk'
             if mouth and recorded_lips:
@@ -236,7 +257,10 @@ def bind_tracking(take, rig, recorded_lips):
             depth = len(chain)
             if depth < len(previous):
                 name, ref, parent = previous[depth]
-                if name == channel and same_transform(ref, response):
+                # A near match with an unrelated neighbor would reopen a seam
+                # when the other half is under a different parent or mask.
+                if name == channel and (ref == response if index in rig.stitched
+                                        else same_transform(ref, response)):
                     chain.append(previous[depth])
                     bucket = parent['children']
                     continue
@@ -268,7 +292,7 @@ def hair_spring():
 
 
 def save(path, canvas, sheets, base, *, rig=None, recorded_lips=False,
-         extra_parts=(), timelines=None, extra_variables=None):
+         extra_parts=(), timelines=None, extra_variables=None, lip_parts=()):
     rig = rig or Tracking()
     length = base['last_time'] - 1
     variables = {'phase': length, **(extra_variables or {})}
@@ -283,7 +307,7 @@ def save(path, canvas, sheets, base, *, rig=None, recorded_lips=False,
         variables.update(hairX=30, hairY=30)
         springs.append(hair_spring())
     for take in parts:
-        bind_tracking(take, rig, recorded_lips)
+        bind_tracking(take, rig, recorded_lips or take['name'] in lip_parts)
     if springs:
         anchor = layer(len(base['layers']), 'hairPin', [key(0, opa=255)])
         anchor.update(type=1, export_self=1)

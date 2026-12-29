@@ -1,8 +1,9 @@
 """Triangle texture extraction and error-bounded morph target fitting."""
 from dataclasses import dataclass
+from itertools import combinations
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 
 def simplify(points, tolerance):
@@ -92,12 +93,86 @@ def make_tiles(core, paths):
             draw = ImageDraw.Draw(coverage)
             for polygon in (uv - lo)[core.faces[i]]:
                 draw.polygon(list(map(tuple, polygon)), fill=255)
+            # Bilinear samples on a shared UV edge reach one texel beyond
+            # its polygon. Preserve source alpha there, including diagonal taps.
+            coverage = coverage.filter(ImageFilter.MaxFilter(3))
             tile.putalpha(Image.composite(tile.getchannel('A'), Image.new('L', tile.size), coverage))
             if tile.getchannel('A').getbbox():
                 tiles[int(i)] = Tile(bleed(tile, core.flags[i] & 1), (uv - lo) / tile.size)
     if not tiles:
         raise ValueError('no visible texture triangles')
     return tiles
+
+
+# Model pixels. Account for float32 differences at coincident endpoints.
+_SEAM_EPSILON = .002
+
+
+@dataclass
+class Seam:
+    members: tuple
+    ranges: dict
+    pairs: np.ndarray
+
+    def sample(self, xy, offsets):
+        points = np.concatenate([xy[:, offsets[i]:offsets[i+1]] for i in self.members], axis=1)
+        # Core can differ by a few float ULPs across a glued edge. Keep actual
+        # separations (e.g. animated glue strength) instead of welding all poses.
+        a, b = self.pairs.T
+        close = np.max(abs(points[:, a] - points[:, b]), axis=2) <= _SEAM_EPSILON
+        points[:, b] = np.where(close[:, :, None], points[:, a], points[:, b])
+        return points
+
+
+def seams(core, tiles):
+    """Find connected strips sharing texture edges and rest-pose endpoints."""
+    edges = {}
+    links = []
+    groups = {i: {i} for i in tiles}
+    for i in tiles:
+        uv = core.uv[i]
+        faces = core.faces[i]
+        # Internal edges belong to two triangles of this same drawable.
+        sides = np.concatenate([np.roll(faces, j, axis=1) for j in range(3)])
+        boundary, first, counts = np.unique(np.sort(sides[:, :2], axis=1), axis=0,
+                                             return_index=True, return_counts=True)
+        for (a, b), k in zip(boundary[counts == 1], first[counts == 1]):
+            x, y = tuple(uv[a]), tuple(uv[b])
+            if x > y:
+                a, b, x, y = b, a, y, x
+            dx, dy = uv[b] - uv[a]
+            ex, ey = uv[sides[k, 2]] - uv[a]
+            side = dx * ey - dy * ex
+            if side:
+                edges.setdefault((core.textures[i], x, y), []).append((i, int(a), int(b), side))
+    candidates = (pair for edge in edges.values() for pair in combinations(edge, 2))
+    for (i, a, b, u), (j, c, d, v) in candidates:
+        if (u > 0) == (v > 0):
+            continue
+        delta = (core.xy[i][[a, b]] - core.xy[j][[c, d]]) * core.scale
+        if i == j or np.max(abs(delta)) > _SEAM_EPSILON:
+            continue
+        links.extend([(i, a, j, c), (i, b, j, d)])
+        if groups[i] is not groups[j]:
+            merged = groups[i] | groups[j]
+            for k in merged:
+                groups[k] = merged
+    result = {}
+    for i, group in groups.items():
+        if len(group) < 2 or i in result:
+            continue
+        members = tuple(sorted(group))
+        ranges = {}
+        start = 0
+        for j in members:
+            end = start + len(core.uv[j])
+            ranges[j] = slice(start, end)
+            start = end
+        pairs = sorted({(ranges[k].start + a, ranges[j].start + b)
+                        for k, a, j, b in links if k in group})
+        seam = Seam(members, ranges, np.array(pairs))
+        result.update(dict.fromkeys(group, seam))
+    return result
 
 
 def atlas(tiles, output):
@@ -191,7 +266,9 @@ class ShapeBasis:
             if abs(residual.flat[peak]) <= self.tolerance / 2:
                 break
             if len(self.basis) == _MAX_RANK:
-                raise RankLimit('shape rank exceeds 64; split the motion set')
+                weights = self._refine(rows[keep] - self.origin)
+                self.keys.append((start + keep, weights))
+                return
             axis = residual[peak // rows.shape[1]].copy()
             axis -= (axis @ self.basis.T) @ self.basis
             norm = np.linalg.norm(axis)
@@ -206,6 +283,22 @@ class ShapeBasis:
             weights = np.column_stack([weights, *columns])
         self.keys.append((start + keep, weights))
 
+    def _refine(self, offsets):
+        # Orthogonal projection minimizes squared error, but acceptance depends
+        # on the worst coordinate. Project excess error back into the same span.
+        # Aim slightly inside the limit to avoid approaching it asymptotically.
+        limit = self.tolerance / 2
+        target = limit * .875
+        weights = offsets @ self.basis.T
+        residual = offsets - weights @ self.basis
+        for _ in range(32):
+            excess = residual - np.clip(residual, -target, target)
+            weights += excess @ self.basis.T
+            residual = offsets - weights @ self.basis
+            if np.max(np.abs(residual)) <= limit:
+                return weights
+        raise RankLimit(f'shape rank exceeds {_MAX_RANK}; split the motion set')
+
     def truncate(self, start):
         """Discard blocks of an incomplete take, including any new directions."""
         while self.keys and self.keys[-1][0][0] >= start:
@@ -214,6 +307,9 @@ class ShapeBasis:
             self.basis = self.basis[:self.keys[-1][1].shape[1]]
 
     def encode(self, uv, indices):
+        return mesh_streams(self.encode_shape(), uv, indices)
+
+    def encode_shape(self):
         rank = len(self.basis)
         widths = []
         times, weights, deltas = b"", b"", b""
@@ -227,18 +323,34 @@ class ShapeBasis:
             for keys, block in self.keys:
                 values[first:first+len(keys), :block.shape[1]] = block
                 first += len(keys)
-            scales = np.max(abs(values), axis=0) / 32767
+            minimum = np.max(abs(values), axis=0) / 32767
             # Spend unused precision on a coarser binary grid. The sum of
             # absolute weighted displacements bounds error at every vertex.
             step = .15 / np.max(np.sum(abs(self.basis), axis=0))
-            scales = np.maximum(scales, step)
-            packed = np.rint(values / scales).clip(-32767, 32767)
+            scales = np.maximum(minimum, step)
             scaled = self.basis * scales[:, None]
             if np.max(np.sum(np.abs(scaled), axis=0)) * .5 > .1:
-                raise ValueError('weight rounding error exceeds 0.1 model pixel')
+                # Wide motion ranges can consume the spare rounding budget.
+                # Keep full precision in that case, before rejecting the mesh.
+                scales = np.where(minimum > 0, minimum, step)
+                scaled = self.basis * scales[:, None]
+                if np.max(np.sum(np.abs(scaled), axis=0)) * .5 > .1:
+                    raise ValueError('weight rounding error exceeds 0.1 model pixel')
+            packed = np.rint(values / scales).clip(-32767, 32767)
             deltas = scaled.reshape(rank, -1, 2).transpose(1, 0, 2).astype("<f4").tobytes()
             widths, weights = pack_weights(packed.astype(np.int16))
         return dict(positions=self.origin.astype("<f4", copy=False).tobytes(),
-                    uv=uv.astype("<f4", copy=False).tobytes(),
-                    indices=indices.astype("<u4", copy=False).tobytes(), rank=rank,
-                    times=times, weight_bits=widths, weights=weights, deltas=deltas)
+                    rank=rank, times=times, weight_bits=widths, weights=weights, deltas=deltas)
+
+
+def mesh_streams(shape, uv, indices, span=None):
+    """Keep coefficients and quantization identical along shared boundaries."""
+    mesh = dict(shape, uv=uv.astype('<f4', copy=False).tobytes(),
+                indices=indices.astype('<u4', copy=False).tobytes())
+    if span is not None:
+        # Each position is two little-endian float32s, deltas are vertex-major.
+        lo, hi = 8 * span.start, 8 * span.stop
+        rank = shape['rank']
+        mesh.update(positions=shape['positions'][lo:hi],
+                    deltas=shape['deltas'][lo*rank:hi*rank])
+    return mesh

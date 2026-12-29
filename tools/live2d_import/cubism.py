@@ -88,7 +88,18 @@ class Core:
                 if n else np.empty((0, width), dtype=dtype) for i, n in enumerate(counts)]
 
 
-def blocks(core, model_path, motion, scratch, warnings):
+# Nine samples at 30 Hz. Ease parameters (including sampled physics)
+# before Core computes vertices, masks, draw order and opacity.
+RETURN_SAMPLES = 9
+
+
+def return_pose(last, idle, step):
+    t = step / RETURN_SAMPLES
+    weight = t * t * (3 - 2 * t)
+    return (1 - weight) * last + weight * idle
+
+
+def blocks(core, model_path, motion, scratch, warnings, *, capture=None, return_to=None):
     """One fresh physics state per take. Sample at 30 Hz for a 60 Hz NekoMote clock."""
     actor = live2d.Model()
     actor.LoadModelJson(str(model_path), False)
@@ -128,16 +139,25 @@ def blocks(core, model_path, motion, scratch, warnings):
     capacity = min(256, (16 << 20) // max(1, stride))
     if capacity < 2:
         raise ValueError(f'{motion}: model exceeds geometry workspace')
-    for start in range(0, frames, capacity):
-        count = min(capacity, frames - start)
+    total = frames + (RETURN_SAMPLES if return_to is not None else 0)
+    for start in range(0, total, capacity):
+        count = min(capacity, total - start)
         xy = np.empty((count, core.offsets[-1], 2), dtype='f')
         opacity = np.empty((count, core.count), dtype='f')
         order = np.empty((count, core.count), dtype='i')
         for frame in range(count):
-            if motion:
-                actor.UpdateMotion(1 / 30)
-                actor.UpdatePhysics(1 / 30)
-            core.values[:] = [actor.GetParamValueByIndex(i) for i in range(len(core.parameters))]
+            index = start + frame
+            if index < frames:
+                if motion:
+                    actor.UpdateMotion(1 / 30)
+                    actor.UpdatePhysics(1 / 30)
+                core.values[:] = [actor.GetParamValueByIndex(i) for i in range(len(core.parameters))]
+                if index == 0 and capture is not None:
+                    capture[:] = core.values
+                if index == frames - 1 and return_to is not None:
+                    last = core.values.copy()
+            else:
+                core.values[:] = return_pose(last, return_to, index - frames + 1)
             core.update()
             np.concatenate(core.xy, out=xy[frame])
             xy[frame] *= core.scale
