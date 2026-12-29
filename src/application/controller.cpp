@@ -114,18 +114,20 @@ const AssetCatalog& WallpaperController::catalog() const noexcept
 void WallpaperController::load_config(const fs::path& path)
 {
     config_path_ = path;
-    // First launch means no config file exists yet. Pick the first background
-    // deterministically (catalog order) instead of leaving a black wallpaper;
-    // an existing config with an explicitly cleared background keeps the empty
-    // state. Hosts scan assets before loading the config, so the catalog is
-    // available here.
-    std::error_code ec;
-    const bool first_launch = !fs::exists(path, ec);
-    config_ = WallpaperConfig::load(path);
-    if (first_launch && config_.background.empty() && !catalog_.backgrounds.empty())
-    {
-        config_.background = catalog_.backgrounds.front().name;
-    }
+    const auto& backgrounds = catalog_.backgrounds;
+    config_ =
+        WallpaperConfig::load(path, backgrounds.empty() ? std::string{} : backgrounds.front().name);
+    if (backgrounds.empty())
+        return;
+
+    // A panel file may outlive its asset library. Keep an explicit clear for
+    // the current library, but don't inherit a blank wallpaper from another one.
+    const bool missing =
+        !config_.background.empty() && !catalog_.find_background(config_.background);
+    const bool foreign_clear = config_.background.empty() && !catalog_.characters.empty() &&
+                               !catalog_.find_character(config_.character);
+    if (missing || foreign_clear)
+        config_.background = backgrounds.front().name;
 }
 
 void WallpaperController::save_config(const fs::path& path) const

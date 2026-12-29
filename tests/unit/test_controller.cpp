@@ -1034,6 +1034,10 @@ TEST_CASE("First launch without config picks the first background", "[controller
 {
     const auto root = fs::temp_directory_path() / "nekomote_first_launch_bg_test";
     fs::remove_all(root);
+    const auto suit = root / "characters" / "a" / "suit";
+    fs::create_directories(suit);
+    std::ofstream(suit / "model.nkm").put('x');
+    std::ofstream(suit / "session.nks.json") << "{}";
     fs::create_directories(root / "backgrounds" / "dynamic" / "BG_22");
     std::ofstream(root / "backgrounds" / "BG_07A.png").put('x');
     std::ofstream(root / "backgrounds" / "BG_13A.png").put('x');
@@ -1055,11 +1059,55 @@ TEST_CASE("First launch without config picks the first background", "[controller
         REQUIRE_FALSE(fs::exists(config_path));
     }
 
+    SECTION("a library without backgrounds starts with only the character")
+    {
+        fs::remove_all(root / "backgrounds");
+        WallpaperController c;
+        REQUIRE(c.scan_assets(root));
+        c.load_config(config_path);
+        REQUIRE(c.config().background.empty());
+        REQUIRE_FALSE(fs::exists(config_path));
+    }
+
+    SECTION("other preferences alone do not disable the default")
+    {
+        std::ofstream(config_path) << R"({"version":1,"fps":90})";
+        WallpaperController c;
+        c.scan_assets(root);
+        c.load_config(config_path);
+        REQUIRE(c.config().fps == 90);
+        REQUIRE(c.config().background == "BG_07A");
+        REQUIRE(WallpaperConfig::load(config_path).background.empty());
+    }
+
+    SECTION("a saved background is retained only if present in the scanned catalog")
+    {
+        WallpaperController c;
+        c.scan_assets(root);
+        std::ofstream(config_path) << R"({"version":1,"background":"BG_13A"})";
+        c.load_config(config_path);
+        REQUIRE(c.config().background == "BG_13A");
+        fs::remove(root / "backgrounds/BG_13A.png");
+        c.scan_assets(root);
+        c.load_config(config_path);
+        REQUIRE(c.config().background == "BG_07A");
+        REQUIRE(WallpaperConfig::load(config_path).background == "BG_13A");
+    }
+
+    SECTION("a cleared background from a different library does not start the new one blank")
+    {
+        std::ofstream(config_path) << R"({"version":1,"character":"other/suit","background":""})";
+        WallpaperController c;
+        REQUIRE(c.scan_assets(root));
+        c.load_config(config_path);
+        REQUIRE(c.config().background == "BG_07A");
+    }
+
     SECTION("existing config with cleared background keeps the empty state")
     {
         {
             std::ofstream f(config_path);
-            f << R"({"version":1,"character":"a","background":""})";
+            f << R"({"version":1,"character":"a/suit","background":""})";
         }
         WallpaperController c;
         c.scan_assets(root);
@@ -1408,6 +1456,32 @@ TEST_CASE("Initial model output and background setup perform no preference write
     REQUIRE(controller.poll_background());
     controller.confirm_background(0, nekomote::TextureId{1}, nekomote::TextureId{1}, 1, 1, 0);
     REQUIRE(WallpaperConfig::load(panel).background == "first");
+}
+
+TEST_CASE("A user-selected background survives reopening the panel file", "[controller][config]")
+{
+    LayoutFixture fixture;
+    const auto panel = fixture.path / "panel.json";
+    fs::create_directory(fixture.path / "backgrounds");
+    std::ofstream(fixture.path / "backgrounds/first.png").put('x');
+    std::ofstream(fixture.path / "backgrounds/second.png").put('x');
+    {
+        WallpaperController controller;
+        controller.scan_assets(fixture.path);
+        controller.load_config(panel);
+        REQUIRE(controller.config().background == "first");
+        fixture.install(controller);
+        controller.request_switch_background(1);
+        const auto request = controller.poll_background();
+        REQUIRE(request);
+        REQUIRE(request->background_index == 1);
+        REQUIRE_FALSE(fs::exists(panel));
+        controller.confirm_background(1, nekomote::TextureId{1}, nekomote::TextureId{2}, 1, 1, 0);
+    }
+    WallpaperController reopened;
+    reopened.scan_assets(fixture.path);
+    reopened.load_config(panel);
+    REQUIRE(reopened.config().background == "second");
 }
 
 TEST_CASE("Queued background changes persist only the latest user choice", "[controller][config]")

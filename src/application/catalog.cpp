@@ -353,7 +353,8 @@ AssetCatalog AssetCatalog::scan(const fs::path& assets_dir)
             }
             if (bg.phases.empty())
                 continue;
-            std::sort(bg.phases.begin(), bg.phases.end(), [](const auto& a, const auto& b)
+            std::sort(bg.phases.begin(), bg.phases.end(),
+                      [](const auto& a, const auto& b)
                       { return a.start_minutes < b.start_minutes; });
             catalog.backgrounds.push_back(std::move(bg));
         }
@@ -380,9 +381,10 @@ const BackgroundEntry* AssetCatalog::find_background(const std::string& name) co
     return nullptr;
 }
 
-WallpaperConfig WallpaperConfig::load(const fs::path& path)
+WallpaperConfig WallpaperConfig::load(const fs::path& path, std::string default_background)
 {
     WallpaperConfig config;
+    config.background = std::move(default_background);
     const auto json = config_io::read(path);
     if (json.is_discarded())
         return config;

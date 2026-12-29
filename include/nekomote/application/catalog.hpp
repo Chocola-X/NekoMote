@@ -130,8 +130,8 @@ struct BackgroundEntry
 
     BackgroundEntry() = default;
     BackgroundEntry(std::string n, LocalizedName dn, std::filesystem::path p)
-        : name(std::move(n)), names(std::move(dn)), type(BackgroundType::Static),
-          phases{{std::move(p), 0}}
+        : name(std::move(n)), names(std::move(dn)),
+          type(BackgroundType::Static), phases{{std::move(p), 0}}
     {
     }
     BackgroundEntry(std::string n, std::filesystem::path p)
@@ -186,7 +186,9 @@ struct WallpaperConfig
     float sidebar_y{8};
     bool sidebar_free{false};
     float background_fade_seconds{1.0f};
-    static WallpaperConfig load(const std::filesystem::path& path);
+    // Applied only when the file or field is absent. An explicit empty string clears it.
+    static WallpaperConfig load(const std::filesystem::path& path,
+                                std::string default_background = {});
     void save(const std::filesystem::path& path) const;
 };
 } // namespace nekomote::application

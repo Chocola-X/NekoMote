@@ -1313,7 +1313,8 @@ TEST_CASE("UI batches consecutive text, solid rects and arrows into minimal GPU 
 }
 
 #ifdef NEKOMOTE_HAS_ABI
-TEST_CASE("Wallpaper ABI initializes UI after a late output size", "[gpu][abi][integration]")
+TEST_CASE("Wallpaper ABI initializes the background and UI with early or late output size",
+          "[gpu][abi][integration]")
 {
     const auto source = std::filesystem::absolute("assets/characters/chocola/date-a");
     if (!std::filesystem::exists(source / "model.nkm"))
@@ -1341,9 +1342,24 @@ TEST_CASE("Wallpaper ABI initializes UI after a late output size", "[gpu][abi][i
     REQUIRE(
         asset_io::write_png(assets.path / "icons/toggle.png", ImageRgba8{1, 1, {255, 0, 255, 255}})
             .empty());
+    bool early_size = false;
+    int expected_background = 0;
+    SECTION("Qt Quick supplies the output size before loading a different library")
     {
-        std::ofstream config(assets.path / "panel.json");
-        config
+        early_size = true;
+        std::ofstream(assets.path / "panel.json")
+            << R"({"version":1,"character":"other/suit","background":"old","fit":true,"fps":120})";
+    }
+    SECTION("Qt Quick starts a library without backgrounds on black")
+    {
+        early_size = true;
+        expected_background = -1;
+        std::filesystem::remove(assets.path / "backgrounds/bg.png");
+        std::ofstream(assets.path / "panel.json") << R"({"version":1,"fps":120})";
+    }
+    SECTION("late output size with a saved background")
+    {
+        std::ofstream(assets.path / "panel.json")
             << R"({"version":1,"character":"chocola/date-a","background":"bg","fit":true,"fps":120})";
     }
     Context context;
@@ -1358,7 +1374,10 @@ TEST_CASE("Wallpaper ABI initializes UI after a late output size", "[gpu][abi][i
     REQUIRE(nekomote_wallpaper_set_no_save(wallpaper.get(), 1) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_set_muted(wallpaper.get(), 1) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_set_assets_dir(wallpaper.get(), assets.path.c_str()) == NEKOMOTE_OK);
+    if (early_size)
+        REQUIRE(nekomote_wallpaper_set_output_size(wallpaper.get(), 64, 64) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_load_initial(wallpaper.get()) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_current_background(wallpaper.get()) == expected_background);
     REQUIRE(nekomote_wallpaper_fps_limit(wallpaper.get()) == 120);
     REQUIRE(nekomote_wallpaper_pointer_move(wallpaper.get(), 0, 0, UINT64_MAX) ==
             NEKOMOTE_ERROR_INVALID_INPUT);
@@ -1371,11 +1390,16 @@ TEST_CASE("Wallpaper ABI initializes UI after a late output size", "[gpu][abi][i
             NEKOMOTE_ERROR_INVALID_INPUT);
     REQUIRE(nekomote_wallpaper_mouse_button(wallpaper.get(), 0, NEKOMOTE_MOUSE_PRESS, UINT64_MAX) ==
             NEKOMOTE_ERROR_INVALID_INPUT);
-    REQUIRE(nekomote_wallpaper_set_output_size(wallpaper.get(), 64, 64) == NEKOMOTE_OK);
+    if (!early_size)
+        REQUIRE(nekomote_wallpaper_set_output_size(wallpaper.get(), 64, 64) == NEKOMOTE_OK);
     nekomote_wallpaper_set_render_target(wallpaper.get(), output.framebuffer);
     for (int generation = 0; generation < 2; ++generation)
     {
         REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+        const auto corner = pixel(reader.capture({output.framebuffer, 64, 64}), 1, 1);
+        REQUIRE(corner[0] == 0);
+        REQUIRE(corner[1] == (expected_background < 0 ? 0 : 180));
+        REQUIRE(corner[2] == 0);
         REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), 0) == NEKOMOTE_OK);
         const auto icon = pixel(reader.capture({output.framebuffer, 64, 64}), 34, 30);
         REQUIRE(icon[0] > 200);

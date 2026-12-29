@@ -1313,8 +1313,7 @@ int run(int argc, char** argv)
             last_width = w;
             last_height = h;
         }
-        const std::array<float, 4> clear = o.transparent ? std::array<float, 4>{0, 0, 0, 0}
-                                                         : std::array<float, 4>{.06f, .07f, .1f, 1};
+        const std::array<float, 4> clear{0, 0, 0, o.transparent ? 0.f : 1.f};
 #if defined(NEKOMOTE_HAS_VULKAN)
         if (o.vulkan() && vk_host)
         {

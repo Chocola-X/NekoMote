@@ -657,7 +657,7 @@ nekomote_error WallpaperInstance::render_frame()
                               controller_.previous_instance();
     const int w = output_width_;
     const int h = output_height_;
-    const std::array<float, 4> clear = {0.06f, 0.07f, 0.10f, 1.0f};
+    constexpr std::array<float, 4> clear{0, 0, 0, 1};
     RenderFrame bg_frame{};
     if (controller_.has_background())
         bg_frame = controller_.current_instance()->background_frame();
