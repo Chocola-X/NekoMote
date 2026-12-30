@@ -27,6 +27,28 @@ struct Bounds
     }
 };
 
+// Use one pair of lanes for each referenced XY position. Equal values
+// retain the earlier operand, including signed zero.
+class PositionBounds
+{
+  public:
+    void include(float x, float y) noexcept
+    {
+        const Position point{x, y};
+        low_ = point < low_ ? point : low_;
+        high_ = point > high_ ? point : high_;
+    }
+    Bounds bounds() const noexcept
+    {
+        return {low_[0], low_[1], high_[0], high_[1]};
+    }
+
+  private:
+    using Position [[gnu::vector_size(2 * sizeof(float))]] = float;
+    static constexpr float kInfinity = std::numeric_limits<float>::infinity();
+    Position low_{kInfinity, kInfinity}, high_{-kInfinity, -kInfinity};
+};
+
 // Reduce each vertex component independently. This avoids a serial reduction
 // over all eight components and lets the compiler use packed comparisons.
 // Bounds are needed for straight-alpha composition and retained surfaces.
@@ -36,7 +58,7 @@ Bounds validate_vertices(std::span<const RenderVertex> vertices)
     static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
     constexpr std::uint32_t exponent = 0x7f800000u;
     std::array<std::uint32_t, 8> invalid{};
-    Bounds bounds;
+    PositionBounds bounds;
     for (const auto& vertex : vertices)
     {
         std::array<std::uint32_t, 8> words;
@@ -49,7 +71,7 @@ Bounds validate_vertices(std::span<const RenderVertex> vertices)
     }
     if (std::any_of(invalid.begin(), invalid.end(), [](auto v) { return v != 0; }))
         throw std::runtime_error("nonfinite vertex");
-    return bounds;
+    return bounds.bounds();
 }
 
 enum class GeometryBounds

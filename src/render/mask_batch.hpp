@@ -41,13 +41,13 @@ inline void collect_mask_bounds(const RenderFrame& frame, std::vector<MaskBounds
         auto& range = recent[(command.first_index / 3) % recent.size()];
         if (range.first != command.first_index || range.count != command.index_count)
         {
-            Bounds extent;
+            PositionBounds extent;
             for (auto index : frame.indices.subspan(command.first_index, command.index_count))
             {
                 const auto& vertex = frame.vertices[index];
                 extent.include(vertex.x, vertex.y);
             }
-            range = {command.first_index, command.index_count, extent};
+            range = {command.first_index, command.index_count, extent.bounds()};
         }
         group.include(range.extent.left, range.extent.top);
         group.include(range.extent.right, range.extent.bottom);
