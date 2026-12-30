@@ -44,6 +44,42 @@ constexpr std::size_t kMaximumMaskMembers = 1000000;
 {
     return detail::evaluate_precise(patch, u, v);
 }
+
+// Only the double-precision patch walk is vectorized. Moving the domain
+// projection into this function can remove its intermediate Float32 rounding.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+[[gnu::target("avx"), gnu::noinline]] std::array<std::array<double, 2>, 4>
+evaluate_four(const detail::PreparedPatch& patch,
+              const std::array<detail::PatchControl, 4>& uv) noexcept
+{
+    using Four [[gnu::vector_size(4 * sizeof(double))]] = double;
+    const auto bx = detail::bernstein(Four{uv[0].x, uv[1].x, uv[2].x, uv[3].x});
+    const auto by = detail::bernstein(Four{uv[0].y, uv[1].y, uv[2].y, uv[3].y});
+    Four xs{}, ys{};
+    for (std::size_t y = 0; y < 4; ++y)
+        for (std::size_t x = 0; x < 4; ++x)
+        {
+            const auto& point = patch[4 * y + x];
+            const auto weight = bx[x] * by[y];
+            xs += point.x * weight;
+            ys += point.y * weight;
+        }
+    return {{{xs[0], ys[0]}, {xs[1], ys[1]}, {xs[2], ys[2]}, {xs[3], ys[3]}}};
+}
+#endif
+
+template <std::size_t Count>
+auto evaluate_grid(const detail::PreparedPatch& patch,
+                   const std::array<detail::PatchControl, Count>& uv) noexcept
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if constexpr (Count == 4)
+        if (__builtin_cpu_supports("avx"))
+            return evaluate_four(patch, uv);
+#endif
+    return detail::evaluate_batch(patch, uv);
+}
+
 struct ResourceTag
 {
 };
@@ -1500,7 +1536,7 @@ struct GeometryInstance::Impl
             const auto local = local_uv(s, points[i]);
             uv[i] = {local.x, local.y};
         }
-        const auto mapped = detail::evaluate_batch(s.domain->world, uv);
+        const auto mapped = evaluate_grid(s.domain->world, uv);
         for (std::size_t i = 0; i < Count; ++i)
             points[i] = {static_cast<float>(mapped[i][0]), static_cast<float>(mapped[i][1])};
     }

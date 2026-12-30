@@ -3642,6 +3642,57 @@ TEST_CASE("Paired clamp preserves transient values until each binding time is sa
     REQUIRE(sample.position.x == reference.at("binding_stores")[0].at("stored").get<float>());
 }
 
+TEST_CASE("Curved grid vertices and individual hit samples agree through both row tails",
+          "[runtime][scene]")
+{
+    auto asset = rig();
+    asset.parts.resize(1);
+    // Integer grid points keep the saved corner projection exact. The enclosing
+    // curve still projects to non-binary UVs, including points beyond its edge.
+    asset.icons["atlas/a"] = {"atlas", 5, 2, 18, 18, 3, 1};
+    auto sprite_layer = layer("sprite", 0, sprite());
+    sprite_layer.mesh_division = 10;
+    auto patch = runtime::identity_patch();
+    patch[5] = {0.125f, 0.8125f};
+    patch[10] = {0.9375f, 0.375f};
+    std::array<float, 32> controls{};
+    for (std::size_t i = 0; i < patch.size(); ++i)
+    {
+        controls[2 * i] = patch[i].x;
+        controls[2 * i + 1] = patch[i].y;
+    }
+    MeshData mesh;
+    mesh.bp = field(controls);
+    FrameContent surface;
+    surface.src = field(std::string{"blank"});
+    surface.icon = field(std::string{"19:23:0:0"});
+    surface.mesh = field(mesh);
+    auto parent = layer("surface", 0, surface);
+    parent.mesh_sync_child_mask = 8;
+    parent.children = {sprite_layer};
+    asset.parts[0].layers = {parent};
+
+    auto compiled = runtime::compile_geometry_scene(asset);
+    REQUIRE(compiled.scene);
+    runtime::GeometryInstance instance(*compiled.scene);
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.primitives().size() == 1);
+    const auto node = instance.primitives()[0].node;
+    REQUIRE(instance.build_frame());
+    const auto vertices = instance.frame().vertices;
+    REQUIRE(vertices.size() == 7 * 7);
+    REQUIRE(vertices[24].x != 6.0f);
+    for (std::size_t i = 0; i < vertices.size(); ++i)
+    {
+        const Vec2 pixel{5.0f + 3.0f * static_cast<float>(i % 7),
+                         2.0f + 3.0f * static_cast<float>(i / 7)};
+        const auto expected = instance.sample_atlas_point(node, pixel);
+        CAPTURE(i);
+        REQUIRE(vertices[i].x == expected.x);
+        REQUIRE(vertices[i].y == expected.y);
+    }
+}
+
 TEST_CASE("Saved world corners and propagated identity surfaces match submitted reference grids",
           "[runtime][scene]")
 {

@@ -11,10 +11,11 @@ struct PatchControl
 };
 using PreparedPatch = std::array<PatchControl, 16>;
 
-inline std::array<double, 4> bernstein(double t) noexcept
+template <class T>
+inline std::array<T, 4> bernstein(const T& t) noexcept
 {
-    const double s = 1 - t;
-    return {s * s * s, 3 * t * s * s, 3 * t * t * s, t * t * t};
+    const T s = 1.0 - t;
+    return {s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t};
 }
 
 // Keep the same row-major double accumulation for stored float controls and
