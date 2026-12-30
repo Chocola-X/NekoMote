@@ -65,8 +65,8 @@ def run_worker(args):
             if "[validation]" in log or "validation errors=0 warnings=0" not in log:
                 raise RuntimeError(f"{name}: validation warning/error or missing 0/0 summary")
 
-    def check(name, command, *, success=True, contains=None, vulkan=False):
-        completed = subprocess.run(command, env=env, capture_output=True, text=True,
+    def check(name, command, *, success=True, contains=None, vulkan=False, client_env=None):
+        completed = subprocess.run(command, env=client_env or env, capture_output=True, text=True,
                                    timeout=args.timeout, stdin=subprocess.DEVNULL)
         log = completed.stdout + completed.stderr
         (root / f"{name}.log").write_text(log, encoding="utf-8")
@@ -149,6 +149,16 @@ def run_worker(args):
             raise RuntimeError("identical Vulkan fixed-step runs differed")
 
         # No --capture: this path exercises swapchain submission/presentation.
+        if args.retry_preload:
+            retry_env = dict(env, LD_PRELOAD=str(args.retry_preload),
+                             NEKOMOTE_TEST_PRESENT_RETRY="1")
+            check("present-retry", common + ["--backend", "vulkan", "--frames", "1"],
+                  vulkan=True, client_env=retry_env, contains="confirmed successful retry")
+            if args.abi_host:
+                check("abi-present-retry", [str(args.abi_host), "--model", str(model),
+                      "--session", str(session), "--backend", "vulkan", "--width", "640",
+                      "--height", "480", "--steps", "1", "--mute", "--no-save"],
+                      vulkan=True, client_env=retry_env, contains="confirmed successful retry")
         for mode, expected in (("passthrough", "input_rectangles=0"),
                                ("interactive", "input_rectangles=1")):
             name = "present-" + mode
@@ -241,6 +251,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=executable)
     parser.add_argument("--probe", required=True, type=executable)
+    parser.add_argument("--retry-preload", type=lambda value: pathlib.Path(value).resolve(strict=True),
+                        help="optional diagnostic present OUT_OF_DATE interposer (Vulkan only)")
     parser.add_argument("--abi-host", type=executable, help="optional migrated C host regression")
     parser.add_argument("--importer", required=True, type=executable)
     parser.add_argument("--compositor", required=True, type=executable)

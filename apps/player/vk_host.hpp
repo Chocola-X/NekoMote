@@ -139,7 +139,7 @@ class VkHost
         }
         return result;
     }
-    void present()
+    bool present()
     {
         const auto regions =
             host_.direct_frame && host_.incremental_swapchain ? history_.damage() : std::nullopt;
@@ -155,8 +155,10 @@ class VkHost
                                      static_cast<int>(r.extent.height)};
             }
         }
-        if (vk_host_c_present(&host_, regions ? &damage : nullptr) < 0)
+        const int result = vk_host_c_present(&host_, regions ? &damage : nullptr);
+        if (result < 0)
             throw std::runtime_error("cannot present Vulkan frame");
+        return result == 0;
     }
     ImageRgba8 capture(int width, int height)
     {

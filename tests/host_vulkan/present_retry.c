@@ -1,4 +1,4 @@
-/* Diagnostic interposer: emulate a present that never commits a Wayland buffer.
+/* Diagnostic interposer: emulate a present that never commits a surface buffer.
  * Only loaded by the isolated GPU test; never linked into a production binary. */
 #include <dlfcn.h>
 #include <stdio.h>
@@ -25,5 +25,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
         if (!present)
             return VK_ERROR_INITIALIZATION_FAILED;
     }
-    return present(queue, info);
+    const VkResult result = present(queue, info);
+    if (injected == 1 && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
+    {
+        fprintf(stderr, "[present_retry] confirmed successful retry\n");
+        injected = 2;
+    }
+    return result;
 }

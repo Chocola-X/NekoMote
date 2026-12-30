@@ -1611,8 +1611,12 @@ int run(int argc, char** argv)
         if (o.vulkan())
         {
 #if defined(NEKOMOTE_HAS_VULKAN)
-            if (vk_host)
-                vk_host->present();
+            if (vk_host && !vk_host->present())
+            {
+                // OUT_OF_DATE did not present a frame. Retry even while paused.
+                surface.presentation_dirty = true;
+                continue;
+            }
 #endif
         }
         else

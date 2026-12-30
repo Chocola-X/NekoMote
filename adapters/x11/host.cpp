@@ -283,6 +283,7 @@ class Host::Impl
     uint64_t rendered_frames_ = 0;
     Clock::time_point last_frame_{}, next_frame_{};
     bool idle_wait_{false};
+    bool retry_frame_{false};
 };
 
 void Host::Impl::initialize_display()
@@ -873,13 +874,18 @@ void Host::Impl::sample_gaze(Clock::time_point now)
 void Host::Impl::render()
 {
     const auto now = Clock::now();
-    const double dt = options_.frames
-                          ? 1.0 / 60.0
-                          : std::min(std::chrono::duration<double>(now - last_frame_).count(), .25);
-    sample_gaze(now);
-    check(nekomote_wallpaper_advance(wallpaper_, dt), "advance wallpaper");
+    double dt = 0;
+    if (!retry_frame_)
+    {
+        dt = options_.frames
+                 ? 1.0 / 60.0
+                 : std::min(std::chrono::duration<double>(now - last_frame_).count(), .25);
+        sample_gaze(now);
+        check(nekomote_wallpaper_advance(wallpaper_, dt), "advance wallpaper");
+    }
     const bool paused = nekomote_wallpaper_paused(wallpaper_) != 0;
-    if (paused && options_.capture.empty() && !nekomote_wallpaper_needs_render(wallpaper_))
+    if (!retry_frame_ && paused && options_.capture.empty() &&
+        !nekomote_wallpaper_needs_render(wallpaper_))
     {
         // Keep polling asynchronous/session work, but leave the last presented
         // framebuffer untouched while the paused presentation is stable.
@@ -906,12 +912,21 @@ void Host::Impl::render()
 #if defined(NEKOMOTE_HAS_VULKAN)
     if (options_.backend == GraphicsBackend::Vulkan)
     {
-        if (vk_host_c_present_wallpaper(&vk_host_, wallpaper_) < 0)
+        const int result = vk_host_c_present_wallpaper(&vk_host_, wallpaper_);
+        if (result < 0)
             throw std::runtime_error("cannot present Vulkan frame");
+        if (result > 0)
+        {
+            // No surface commit. Redraw even when paused, without a second simulation step.
+            retry_frame_ = true;
+            last_frame_ = next_frame_ = now;
+            return;
+        }
     }
     else
 #endif
         glXSwapBuffers(display_, window_);
+    retry_frame_ = false;
     ++rendered_frames_;
     last_frame_ = now;
     const int fps = nekomote_wallpaper_fps_limit(wallpaper_);

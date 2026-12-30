@@ -748,6 +748,7 @@ int main(int argc, char** argv)
     long frame_count = 0;
     int exit_code = 0;
     int captured = 0;
+    int retry_frame = 0;
 
     while (!glfwWindowShouldClose(window))
     {
@@ -761,7 +762,9 @@ int main(int argc, char** argv)
         glfwPollEvents();
 
         double dt;
-        if (fixed_mode)
+        if (retry_frame)
+            dt = 0;
+        else if (fixed_mode)
             dt = FIXED_DT;
         else
         {
@@ -772,7 +775,7 @@ int main(int argc, char** argv)
                 dt = 0.25;
         }
 
-        if (!check("advance", nekomote_wallpaper_advance(wp, dt)))
+        if (!retry_frame && !check("advance", nekomote_wallpaper_advance(wp, dt)))
         {
             exit_code = 1;
             break;
@@ -838,12 +841,16 @@ int main(int argc, char** argv)
 #if defined(NEKOMOTE_HAS_VULKAN)
         if (use_vulkan)
         {
-            if (vk_host_c_present_wallpaper(&vk_host, wp) < 0)
+            const int result = vk_host_c_present_wallpaper(&vk_host, wp);
+            if (result < 0)
             {
                 fprintf(stderr, "[abi_host] vk_present failed\n");
                 exit_code = 1;
                 break;
             }
+            retry_frame = result > 0;
+            if (retry_frame)
+                continue;
         }
         else
 #endif
