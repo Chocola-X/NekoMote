@@ -594,6 +594,51 @@ TEST_CASE("Locator evaluation retains anchors errors and full frame boundary", "
     }
 }
 
+TEST_CASE("Locator passes preserve selector-dependent validation without exported anchors",
+          "[runtime][scene]")
+{
+    using namespace runtime;
+    auto asset = rig();
+    auto& selected = asset.parts[2].layers.front();
+    GeometryError expected = GeometryError::UnsupportedTransform;
+    SECTION("discretization on a nested binding")
+    {
+        selected.parameterize = field(0);
+        selected.parameter = {{"secondary", 0, 1, 1, 2, true}};
+        expected = GeometryError::UnsupportedDiscretization;
+    }
+    SECTION("unknown sprite attribute")
+    {
+        auto icon = asset.icons.at("atlas/a");
+        icon.attr = 3;
+        asset.icons.emplace("atlas/invalid", icon);
+        selected.frame_list.front().content.data.icon = field(std::string{"invalid"});
+    }
+    SECTION("an unsupported transform on a helper with a sprite descendant")
+    {
+        auto helper = layer("helper", 2, FrameContent{});
+        helper.frame_list.front().type = 1;
+        helper.children.push_back(selected);
+        selected = std::move(helper);
+    }
+    const auto compiled = compile_geometry_scene(asset);
+    REQUIRE(compiled.scene);
+    REQUIRE(compiled.scene->locators().empty());
+    GeometryInstance full(*compiled.scene), partial(*compiled.scene);
+    const auto pick = compiled.scene->find_variable("pick");
+    for (const float value : {0.0f, 1.0f, 0.0f, 1.0f})
+    {
+        REQUIRE(full.set_parameter(pick, value));
+        REQUIRE(partial.set_parameter(pick, value));
+        const auto a = full.evaluate();
+        const auto b = partial.evaluate(GeometryEvaluation::Locators);
+        REQUIRE(a.error == (value == 1 ? expected : GeometryError::None));
+        REQUIRE(b.error == a.error);
+        REQUIRE(b.node == a.node);
+        REQUIRE(b.parameter == a.parameter);
+    }
+}
+
 TEST_CASE("Locator evaluation preserves unrelated combination validation", "[runtime][scene]")
 {
     using namespace runtime;

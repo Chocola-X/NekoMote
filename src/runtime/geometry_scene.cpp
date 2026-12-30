@@ -52,6 +52,11 @@ struct Resource
     model::IconRect rect;
     const model::Part* motion{nullptr}; // compile-only; cleared before returning the scene
     bool parameter_driven{false};
+
+    bool supported_attribute() const noexcept
+    {
+        return kind != ResourceKind::Sprite || rect.attr == 0 || rect.attr == 1 || rect.attr == 2;
+    }
 };
 struct Pose
 {
@@ -63,6 +68,11 @@ struct Pose
     ResourceId resource;
     BlendMode blend{BlendMode::Over};
     bool active{false}, unsupported{false};
+
+    bool has_rigid_motion() const noexcept
+    {
+        return translation != Vec2{} || angle_degrees != 0;
+    }
 };
 struct Key
 {
@@ -76,6 +86,17 @@ struct Binding
     float begin{0}, end{0};
     int division{0}, discretization{0};
     bool enabled{false};
+
+    bool supported_discretization() const noexcept
+    {
+        return discretization == 0 || discretization == 1;
+    }
+};
+enum class LocatorUse : std::uint8_t
+{
+    None,
+    Validate,
+    Transform
 };
 struct Node
 {
@@ -89,6 +110,7 @@ struct Node
     std::vector<std::string> mask_sources;
     ResourceId guard;
     Binding binding;
+    LocatorUse locator{LocatorUse::None};
     std::vector<Key> keys;
     std::shared_ptr<const model::MorphMesh> morph;
     int type{0}, division{0}, priority{0}, maximum_division{0}, child_sync{0};
@@ -126,7 +148,6 @@ struct CompiledData
     std::vector<Clamp> clamps;
     std::vector<CompiledMask> masks;
     std::vector<GeometryLocator> locators;
-    std::vector<bool> locator_dependencies;
     std::size_t mask_command_capacity{0};
     std::vector<std::string> diagnostics;
     std::size_t vertex_capacity{0}, index_capacity{0};
@@ -387,6 +408,24 @@ struct Compiler
         data.nodes[id.value].subtree_end = static_cast<std::uint32_t>(data.nodes.size());
     }
 };
+bool needs_pose_validation(const Node& node, const CompiledData& data) noexcept
+{
+    const auto& binding = node.binding;
+    if ((binding.variable.valid() && binding.enabled && !binding.supported_discretization()) ||
+        (node.has_sprites && node.unsupported))
+        return true;
+    // Interpolation can select either endpoint's unsupported flags.
+    // Zero translation and rotation at both endpoints remain zero.
+    for (const auto& key : node.keys)
+    {
+        const auto& pose = key.pose;
+        if ((node.has_sprites && pose.unsupported) ||
+            !data.resources[pose.resource.value].supported_attribute() ||
+            (node.combine && pose.has_rigid_motion()))
+            return true;
+    }
+    return false;
+}
 // Mesh identity is the atlas resource, independent of draw order, wrapping
 // transforms, node expansion and the compression basis chosen for each bank.
 void compile_mesh_layout(CompiledData& data)
@@ -860,11 +899,20 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
             node.mask = group->second;
         }
         data->masks = std::move(grouped_masks);
+        // The physics pass only needs world transforms for exported anchors.
+        // Retain the full path to any other node that could fail pose selection
+        // or combination, so even errors on an unrelated branch keep their order.
         for (std::size_t i = data->nodes.size() - 1; i > 0; --i)
         {
-            const auto& n = data->nodes[i];
-            if (n.has_sprites)
-                data->nodes[n.parent.value].has_sprites = true;
+            auto& node = data->nodes[i];
+            auto& parent = data->nodes[node.parent.value];
+            if (node.has_sprites)
+                parent.has_sprites = true;
+            if (node.exported_locator)
+                node.locator = LocatorUse::Transform;
+            else if (node.locator == LocatorUse::None && needs_pose_validation(node, *data))
+                node.locator = LocatorUse::Validate;
+            parent.locator = std::max(parent.locator, node.locator);
         }
         for (std::size_t i = 1; i < data->nodes.size(); ++i)
         {
@@ -929,14 +977,6 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
             if (data->nodes[i].exported_locator)
                 data->locators.push_back(
                     {NodeId{static_cast<std::uint32_t>(i)}, data->nodes[i].source_label});
-        // All transform/combination selection still runs during evaluation, so
-        // only locator ancestors need the world matrices and prepared curves.
-        data->locator_dependencies.resize(data->nodes.size());
-        for (std::size_t i = 1; i < data->nodes.size(); ++i)
-            if (data->nodes[i].exported_locator)
-                for (NodeId id{static_cast<std::uint32_t>(i)}; id.valid();
-                     id = data->nodes[id.value].parent)
-                    data->locator_dependencies[id.value] = true;
         result.scene = std::unique_ptr<const GeometryScene>(new GeometryScene(std::move(data)));
     }
     catch (const std::runtime_error& e)
@@ -1364,7 +1404,8 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
         const NodeId id{static_cast<std::uint32_t>(i)};
         const auto& n = scene.nodes[i];
         const auto& parent = instance.states[n.parent.value];
-        if (n.guard.valid() && n.guard != parent.pose.resource)
+        if ((scope == GeometryEvaluation::Locators && n.locator == LocatorUse::None) ||
+            (n.guard.valid() && n.guard != parent.pose.resource))
         {
             i = n.subtree_end - 1;
             continue;
@@ -1377,7 +1418,7 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
         if (n.binding.variable.valid() && n.binding.enabled)
         {
             double value = instance.parameters[n.binding.variable.value];
-            if (n.binding.discretization != 0 && n.binding.discretization != 1)
+            if (!n.binding.supported_discretization())
                 return {GeometryError::UnsupportedDiscretization, id, n.binding.variable};
             // Mode one truncates the authored variable before range clipping,
             // including negative values and fractional range endpoints.
@@ -1429,8 +1470,7 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
         state.depth = state.pose.depth + parent.depth;
         state.opacity = state.pose.opacity * (n.parent.valid() ? parent.opacity : 1);
         const auto& r = scene.resources[state.pose.resource.value];
-        if (r.kind == ResourceKind::Sprite && r.rect.attr != 0 && r.rect.attr != 1 &&
-            r.rect.attr != 2)
+        if (!r.supported_attribute())
             return {GeometryError::UnsupportedTransform, id, {}};
         state.density = parent.density;
         if (state.pose.mesh && r.rect.width > 0 && n.division > 0)
@@ -1440,7 +1480,7 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
         bool combined = false;
         if (n.combine && n.parent.valid() && same_domain(r, parent_domain))
         {
-            if (state.pose.translation != Vec2{} || state.pose.angle_degrees != 0)
+            if (state.pose.has_rigid_motion())
                 return {GeometryError::UnsupportedCombination, id, {}};
             // A position-synchronized parent has already changed the helper's
             // rigid origin. Its patch must not also be added to the helper.
@@ -1466,9 +1506,8 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
                 combined = true;
             }
         }
-        // Outside the closure, selected poses and all evaluate-time errors above
-        // remain checked. No descendant in the closure can depend on this state.
-        if (scope == GeometryEvaluation::Locators && !scene.locator_dependencies[i])
+        // Validation-only paths need poses and combination state but no world matrices.
+        if (scope == GeometryEvaluation::Locators && n.locator != LocatorUse::Transform)
             continue;
         // Rigid parents accumulate before any curve. Curves are evaluated in
         // placed world coordinates, with saved control points and saved UVs.
@@ -1762,7 +1801,7 @@ std::optional<GeometryNodeObservation> GeometryInstance::observe_node(NodeId id)
     if (!instance.evaluated || !id.valid() || id.value >= instance.states.size())
         return std::nullopt;
     if (instance.evaluation == GeometryEvaluation::Locators &&
-        !instance.scene.locator_dependencies[id.value])
+        instance.scene.nodes[id.value].locator != LocatorUse::Transform)
         return std::nullopt;
     const State empty{};
     const auto& state = instance.states[id.value];
