@@ -2,6 +2,7 @@
 
 #include <nekomote/asset_io/asset_file.hpp>
 
+#include <cstdint>
 #include <istream>
 #include <stdexcept>
 #include <string>
@@ -43,6 +44,9 @@ class ModelStream final : public nlohmann::json_sax<Json>
     };
     std::vector<Context> stack_;
     MeshFrameInput* binary_{nullptr};
+    // Between key() and binary() only. The SAX reader still sees the
+    // original field type, and structural checks run before ownership moves.
+    std::vector<std::uint8_t> pending_binary_;
     std::vector<model::Part> parts_;
 
     static bool records(Kind kind)
@@ -198,6 +202,8 @@ class ModelStream final : public nlohmann::json_sax<Json>
         if (key != "weights" && key != "deltas" && key != "times" && key != "positions" &&
             key != "uv" && key != "indices")
             throw std::runtime_error("unexpected binary morph field: " + key);
+        if (!pending_binary_.empty())
+            bytes.swap(pending_binary_);
         return scalar(Json::binary(std::move(bytes)));
     }
     bool start_object(std::size_t) override
@@ -226,6 +232,8 @@ class ModelStream final : public nlohmann::json_sax<Json>
         if (binary_ && value == "frame_list" && stack_.back().kind == Kind::Layer &&
             stack_.size() <= kMaxDepth - kMeshDepth)
             binary_->read_prefix(stack_.back().frames);
+        else if (binary_ && stack_.back().kind == Kind::Morph)
+            binary_->read_binary(pending_binary_);
         stack_.back().key = std::move(value);
         return true;
     }

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -24,6 +25,14 @@ class Cursor
     std::size_t remaining() const
     {
         return bytes_.size();
+    }
+
+    bool binary(std::uint32_t& size)
+    {
+        if (bytes_.empty())
+            return false;
+        const auto tag = pop();
+        return tag >= 0xc4 && tag <= 0xc6 && integer(1u << (tag - 0xc4), size);
     }
 
     bool array(std::uint32_t& size)
@@ -200,6 +209,41 @@ MeshFrameInput::int_type MeshFrameInput::underflow()
     if (egptr() == gptr())
         refill();
     return egptr() == gptr() ? traits_type::eof() : traits_type::to_int_type(*gptr());
+}
+
+void MeshFrameInput::read_binary(std::vector<std::uint8_t>& payload)
+{
+    if (egptr() - gptr() < kHeader)
+        refill();
+    const std::string_view input(gptr(), static_cast<std::size_t>(egptr() - gptr()));
+    Cursor cursor(input);
+    std::uint32_t length;
+    if (!cursor.binary(length) || !length)
+        return;
+    gbump(static_cast<int>(input.size() - cursor.remaining()));
+    // Never allocate an unchecked bin32 length. Further growth is bounded
+    // by bytes actually decompressed from the container.
+    constexpr std::uint32_t kInitialLimit = 64 * 1024;
+    payload.reserve(std::min(length, kInitialLimit));
+    while (length)
+    {
+        if (egptr() == gptr())
+        {
+            refill();
+            if (egptr() == gptr())
+                throw std::runtime_error("truncated morph binary data");
+        }
+        const auto n = std::min(length, static_cast<std::uint32_t>(egptr() - gptr()));
+        const auto* p = reinterpret_cast<const std::uint8_t*>(gptr());
+        payload.insert(payload.end(), p, p + n);
+        gbump(static_cast<int>(n));
+        length -= n;
+    }
+    // Return the empty suffix to the SAX reader. It still processes a
+    // binary value at this key and performs the usual structural checks.
+    gbump(-2);
+    gptr()[0] = static_cast<char>(0xc4);
+    gptr()[1] = 0;
 }
 
 void MeshFrameInput::read_prefix(std::vector<model::LayerFrame>& frames)

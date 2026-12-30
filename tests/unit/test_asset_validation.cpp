@@ -11,6 +11,9 @@
 #include <iterator>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 #include "asset_json.hpp"
 #include "mesh_frame_input.hpp"
@@ -833,6 +836,59 @@ TEST_CASE("Malformed physical source data fails with the original field path", "
     REQUIRE(imported.report.errors[0].find(expected) != std::string::npos);
 }
 
+TEST_CASE("Streamed morph bytes consume exactly the declared field", "[asset][stream]")
+{
+    using nekomote::asset_io::MeshFrameInput;
+    // Put a bin32 header across the lookahead boundary, followed immediately
+    // by a scalar. Also end a field at or one byte past a buffer boundary.
+    std::vector<std::uint8_t> expected(65539);
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        expected[i] = static_cast<std::uint8_t>(i * 17);
+    const auto field = Json::to_msgpack(Json::binary(expected));
+    for (std::size_t offset : {0u, 16376u, 16377u, 16381u, 16383u, 16384u})
+    {
+        CAPTURE(offset);
+        std::string input(offset, 'x');
+        input.append(reinterpret_cast<const char*>(field.data()), field.size());
+        input.push_back(42);
+        std::stringbuf bytes(input);
+        MeshFrameInput stream(bytes);
+        std::istream reader(&stream);
+        reader.ignore(static_cast<std::streamsize>(offset));
+        std::vector<std::uint8_t> payload;
+        stream.read_binary(payload);
+        REQUIRE(payload == expected);
+        const auto suffix = Json::from_msgpack(reader, false);
+        REQUIRE(suffix.is_binary());
+        REQUIRE(suffix.get_binary().empty());
+        REQUIRE(reader.get() == 42);
+        REQUIRE(reader.get() == std::char_traits<char>::eof());
+    }
+
+    // The compressed container may itself be well-formed. Do not allocate
+    // a forged 4 GiB length or accept the available prefix as a complete value.
+    std::stringbuf truncated(std::string("\xc6\xff\xff\xff\xff\x01", 6));
+    MeshFrameInput stream(truncated);
+    std::vector<std::uint8_t> payload;
+    REQUIRE_THROWS_AS(stream.read_binary(payload), std::runtime_error);
+
+    // Unrecognized encodings and incomplete headers stay with the SAX
+    // parser. Even failed lookahead must leave the first byte intact.
+    for (const auto& input : {std::string("\xc7\x01\x03\x00", 4), std::string("\xc6\x00", 2),
+                              std::string("\xc4\x00", 2), std::string("4")})
+    {
+        std::stringbuf source(input);
+        MeshFrameInput peek(source);
+        std::vector<std::uint8_t> empty;
+        peek.read_binary(empty);
+        REQUIRE(empty.empty());
+        std::string actual(input.size(), '\0');
+        REQUIRE(peek.sgetn(actual.data(), static_cast<std::streamsize>(actual.size())) ==
+                static_cast<std::streamsize>(actual.size()));
+        REQUIRE(actual == input);
+    }
+}
+
 TEST_CASE("Triangle assets validate topology and binary shape tracks", "[asset]")
 {
     Workspace workspace;
@@ -870,6 +926,48 @@ TEST_CASE("Triangle assets validate topology and binary shape tracks", "[asset]"
     auto& record = document["model"]["parts"][0]["layers"][0]["morph"];
     REQUIRE(record["weights"].get_binary()[0] == 255);
     REQUIRE(record["weights"].get_binary()[2] == 2);
+    std::string expected_error;
+    SECTION("bin16 and bin32 columns preserve bytes and alignment across buffer boundaries")
+    {
+        // Times are bin32, weights are bin16 and all other columns remain bin8.
+        mesh->times.resize(17017);
+        mesh->weights.resize(mesh->times.size() * 2 + 2);
+        for (std::size_t i = 0; i < mesh->times.size(); ++i)
+        {
+            mesh->times[i] = static_cast<std::uint32_t>(i * 3);
+            mesh->weights[2 * i] = static_cast<std::uint8_t>(i);
+            mesh->weights[2 * i + 1] = static_cast<std::uint8_t>(i >> 8);
+        }
+        record["times"] = nekomote::model::morph_bytes(mesh->times);
+        record["weights"] = nekomote::model::morph_bytes(mesh->weights);
+        write(path, document);
+        const auto decoded = nekomote::asset_io::load_asset(path);
+        REQUIRE(decoded.ok);
+        const auto& shape = decoded.asset.parts[0].layers[0].morph;
+        REQUIRE(shape);
+        REQUIRE(shape->times == mesh->times);
+        REQUIRE(shape->weights == mesh->weights);
+        REQUIRE(shape->deltas == mesh->deltas);
+        REQUIRE(shape->uv == mesh->uv);
+        REQUIRE(shape->indices == mesh->indices);
+        return;
+    }
+    SECTION("an empty binary column remains distinct from null")
+    {
+        record["rank"] = 0;
+        record["deltas"] = record["weights"] = record["times"] =
+            Json::binary(std::vector<std::uint8_t>{});
+        record["weight_bits"] = Json::array();
+        write(path, document);
+        REQUIRE(nekomote::asset_io::load_asset(path).ok);
+        record["weights"] = nullptr;
+        expected_error = "invalid morph stream: weights";
+    }
+    SECTION("MessagePack extension records cannot substitute for a binary column")
+    {
+        record["weights"] = Json::binary(mesh->weights, 1);
+        expected_error = "unexpected binary asset record";
+    }
     SECTION("bad index")
     {
         record["indices"].get_binary()[8] = 3;
@@ -907,4 +1005,6 @@ TEST_CASE("Triangle assets validate topology and binary shape tracks", "[asset]"
     result = nekomote::asset_io::load_asset(path);
     REQUIRE_FALSE(result.ok);
     REQUIRE_FALSE(result.errors.empty());
+    if (!expected_error.empty())
+        REQUIRE(result.errors.front().find(expected_error) != std::string::npos);
 }
