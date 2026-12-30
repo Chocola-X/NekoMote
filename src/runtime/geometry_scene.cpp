@@ -4,18 +4,27 @@
 #include <fast_float/fast_float.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numbers>
 #include <set>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "patch_evaluation.hpp"
 
@@ -24,6 +33,8 @@ namespace nekomote::runtime
 namespace
 {
 constexpr int kMaximumMeshDivision = 256;
+constexpr int kMaximumExpandedNodes = 100000;
+constexpr std::size_t kMaximumMaskMembers = 1000000;
 
 // GCC/LTO can fold the polynomial into the vertex loop after locator evaluation
 // is introduced, increasing build_frame cost. Keep the measured kernel boundary;
@@ -100,21 +111,18 @@ enum class LocatorUse : std::uint8_t
 };
 struct Node
 {
-    std::string label, source_label;
-    std::uint32_t scope{0};
+    std::string_view label;
     NodeId parent;
     std::uint32_t subtree_end{0};
     std::uint32_t patch_slot{0};
     MaskId mask;
     int stencil_type{0};
-    std::vector<std::string> mask_sources;
     ResourceId guard;
     Binding binding;
     LocatorUse locator{LocatorUse::None};
-    std::vector<Key> keys;
+    std::span<const Key> keys;
     std::shared_ptr<const model::MorphMesh> morph;
     int type{0}, division{0}, priority{0}, maximum_division{0}, child_sync{0};
-    float maximum_density{0};
     bool combine{false}, unsupported{false}, has_sprites{false}, mask_source{false};
     bool exported_locator{false}, partial_locator_origin{false}, neutral_locator_origin{false};
     bool inherit_shape{true};
@@ -129,7 +137,7 @@ struct Clamp
 struct CompiledMask
 {
     NodeId node;
-    std::vector<NodeId> members;
+    std::uint32_t first{}, count{};
     bool resolved{true};
 };
 struct DrawCapacity
@@ -158,6 +166,27 @@ struct DrawCapacity
         commands = std::max(commands, other.commands);
     }
 };
+// A block owns consecutive keys or patches. Recursive motion expansion
+// can exceed the asset count, so never grow already published storage.
+template <class T>
+struct FrameBlocks
+{
+    std::vector<std::vector<T>> blocks;
+    std::vector<T>& available(std::size_t count, std::size_t& remaining)
+    {
+        if (blocks.empty() || count > blocks.back().capacity() - blocks.back().size())
+        {
+            constexpr std::size_t kBlockLimit = 4096;
+            // Repeated references can exhaust the source count early.
+            constexpr std::size_t kExtraBlock = 16;
+            const auto request = remaining ? std::min(remaining, kBlockLimit) : kExtraBlock;
+            auto& block = blocks.emplace_back();
+            block.reserve(std::max(count, request));
+        }
+        remaining -= std::min(remaining, count);
+        return blocks.back();
+    }
+};
 struct CompiledData
 {
     ColorComposition composition{ColorComposition::ProtectedStraight};
@@ -166,13 +195,46 @@ struct CompiledData
     std::vector<ParamId> mirrored_parameters;
     std::vector<TextureBinding> textures;
     std::vector<Resource> resources{1};
+    // Published labels are views. Appending blocks cannot relocate
+    // their characters. A block never grows past its original capacity.
+    std::deque<std::vector<char>> paths;
+    std::string_view add_path(std::string_view parent, std::string_view label)
+    {
+        if (parent.size() >= std::numeric_limits<std::size_t>::max() - label.size())
+            throw std::runtime_error("layer path too long");
+        const auto length = parent.size() + 1 + label.size();
+        constexpr std::size_t kPathBlockBytes = 4096;
+        if (paths.empty() || length > paths.back().capacity() - paths.back().size())
+            paths.emplace_back().reserve(std::max(kPathBlockBytes, length));
+        auto& block = paths.back();
+        // Preorder visits a child immediately after its parent. When
+        // adjacent they can share the prefix without changing either view.
+        const auto end = block.size();
+        const bool adjacent = end != 0 && end >= parent.size() &&
+                              parent.data() == block.data() + (end - parent.size());
+        const auto start = adjacent ? end - parent.size() : end;
+        block.resize(start + length);
+        auto* bytes = block.data() + start;
+        if (!adjacent)
+            std::copy(parent.begin(), parent.end(), bytes);
+        bytes[parent.size()] = '/';
+        std::copy(label.begin(), label.end(), bytes + parent.size() + 1);
+        return {bytes, length};
+    }
     std::vector<Node> nodes{1};
-    // Key pointers must survive recursive expansion, including later insertions.
-    std::deque<Patch> patches;
+    FrameBlocks<Key> keys;
+    // Poses retain patch pointers across recursive expansion.
+    FrameBlocks<Patch> patches;
     Patch neutral{identity_patch()};
     std::uint32_t patch_slots{0};
     std::vector<Clamp> clamps;
     std::vector<CompiledMask> masks;
+    // Independent content groups may refer to the same ordered union.
+    std::vector<NodeId> mask_members;
+    std::span<const NodeId> members(const CompiledMask& mask) const noexcept
+    {
+        return std::span<const NodeId>{mask_members}.subspan(mask.first, mask.count);
+    }
     std::vector<GeometryLocator> locators;
     std::size_t mask_command_capacity{0};
     std::vector<std::string> diagnostics;
@@ -186,10 +248,10 @@ T field_or(const model::Field<T>& field, T fallback)
 {
     return field.has_value() ? field.data : fallback;
 }
-void require(bool condition, const std::string& path, const char* message)
+void require(bool condition, std::string_view path, const char* message)
 {
     if (!condition)
-        throw std::runtime_error(path + ": " + message);
+        throw std::runtime_error(std::string(path) + ": " + message);
 }
 model::IconRect blank_rect(std::string_view text)
 {
@@ -202,13 +264,13 @@ model::IconRect blank_rect(std::string_view text)
             fast_float::from_chars(token.data(), token.data() + token.size(), values[i]);
         require(parsed.ec == std::errc{} && parsed.ptr == token.data() + token.size() &&
                     std::isfinite(values[i]),
-                std::string(text), "invalid blank domain");
-        require((i == 3) == (end == std::string_view::npos), std::string(text),
+                text, "invalid blank domain");
+        require((i == 3) == (end == std::string_view::npos), text,
                 "blank domain requires four components");
         if (end != std::string_view::npos)
             text.remove_prefix(end + 1);
     }
-    require(values[0] > 0 && values[1] > 0, std::string(text), "nonpositive blank domain");
+    require(values[0] > 0 && values[1] > 0, text, "nonpositive blank domain");
     model::IconRect r;
     r.width = values[0];
     r.height = values[1];
@@ -231,9 +293,58 @@ struct Compiler
 {
     CompiledData& data;
     std::unordered_map<std::string, ResourceId> resources;
-    std::unordered_map<std::string, ParamId> variables;
+    // The asset outlives the compiler. All variable keys come from its
+    // immutable layers, parts, parameters or control bindings.
+    std::unordered_map<std::string_view, ParamId> variables;
     std::vector<const model::Part*> stack;
     std::uint32_t next_scope{0};
+    std::string lookup{};
+    // Only compilation needs source names, stencil membership, motion
+    // scopes and inherited maximum tessellation densities.
+    struct ExpandedLayer
+    {
+        const model::Layer* source{};
+        std::uint32_t scope{};
+        float maximum_density{};
+    };
+    std::vector<ExpandedLayer> layers{1};
+    std::size_t patch_count{};
+    std::size_t key_count{};
+
+    // Build chains only if an expanded stencil actually asks for a label.
+    // Distinct expansions of a referenced motion have different scopes.
+    // Keep all equal names: ambiguity matters only for a requested root.
+    std::vector<NodeId> label_heads{}, next_label{};
+    NodeId stencil_root(std::uint32_t scope, std::string_view name, std::string_view path)
+    {
+        const auto bucket = [&](std::uint32_t owner, std::string_view label) -> NodeId& {
+            return label_heads[(std::hash<std::string_view>{}(label) + owner) % label_heads.size()];
+        };
+        if (label_heads.empty())
+        {
+            constexpr std::size_t kNodesPerBucket = 2;
+            label_heads.resize(1 + layers.size() / kNodesPerBucket);
+            next_label.resize(layers.size());
+            for (std::uint32_t i = 1; i < layers.size(); ++i)
+            {
+                const auto& layer = layers[i];
+                auto& first = bucket(layer.scope, layer.source->label);
+                next_label[i] = first;
+                first = NodeId{i};
+            }
+        }
+        NodeId root;
+        for (auto id = bucket(scope, name); id.valid(); id = next_label[id.value])
+        {
+            const auto& layer = layers[id.value];
+            if (layer.scope == scope && layer.source->label == name)
+            {
+                require(!root.valid(), path, "ambiguous stencil source label");
+                root = id;
+            }
+        }
+        return root;
+    }
 
     ParamId variable(const std::string& name)
     {
@@ -246,11 +357,14 @@ struct Compiler
         data.variables.push_back({id, name});
         return id;
     }
-    ResourceId resource(const model::FrameContent& content, const std::string& path)
+    ResourceId resource(const model::FrameContent& content, std::string_view path)
     {
         if (!content.src.has_value() || !content.icon.has_value())
             return {};
-        const auto name = content.src.data + "/" + content.icon.data;
+        lookup = content.src.data;
+        lookup += '/';
+        lookup += content.icon.data;
+        const auto& name = lookup;
         const auto found = resources.find(name);
         if (found != resources.end())
             return found->second;
@@ -264,7 +378,7 @@ struct Compiler
         resources.emplace(name, id);
         return id;
     }
-    Pose pose(const model::LayerFrame& frame, const std::string& path)
+    Pose pose(const model::LayerFrame& frame, std::string_view path)
     {
         Pose p;
         if (!frame.content.has_value() || frame.type == 0)
@@ -286,7 +400,7 @@ struct Compiler
             require(!c.mesh.data.cc.has_value(), path, "cc deformation is unverified");
             if (c.mesh.data.bp.has_value())
             {
-                auto& patch = data.patches.emplace_back();
+                auto& patch = data.patches.available(1, patch_count).emplace_back();
                 p.mesh = &patch;
                 const auto& raw = c.mesh.data.bp.data;
                 for (std::size_t i = 0; i < patch.size(); ++i)
@@ -309,15 +423,16 @@ struct Compiler
                 path, "nonfinite pose");
         return p;
     }
-    DrawCapacity sprite_capacity(Node& n) const
+    DrawCapacity sprite_capacity(Node& n, ExpandedLayer& expanded) const
     {
-        n.maximum_density = data.nodes[n.parent.value].maximum_density;
+        auto& maximum_density = expanded.maximum_density;
+        maximum_density = layers[n.parent.value].maximum_density;
         for (const auto& key : n.keys)
         {
             const auto& r = data.resources[key.pose.resource.value];
             if (key.pose.mesh && r.rect.width > 0 && n.division > 0)
-                n.maximum_density = std::max(n.maximum_density, static_cast<float>(n.division) /
-                                                                    (r.rect.width + r.rect.height));
+                maximum_density = std::max(maximum_density, static_cast<float>(n.division) /
+                                                                (r.rect.width + r.rect.height));
         }
         if (!n.has_sprites)
             return {};
@@ -331,7 +446,7 @@ struct Compiler
                     n.maximum_division =
                         std::max(n.maximum_division,
                                  std::max(2, static_cast<int>((r.rect.width + r.rect.height) *
-                                                              n.maximum_density)));
+                                                              maximum_density)));
             }
         require(n.maximum_division <= kMaximumMeshDivision, n.label,
                 "automatic division capacity exceeded");
@@ -354,7 +469,7 @@ struct Compiler
         return {vertices, indices, 1};
     }
     DrawCapacity motion(const model::Part& part, NodeId parent, ResourceId guard,
-                        const std::string& path, std::size_t depth = 0)
+                        std::string_view path, std::size_t depth = 0)
     {
         require(depth < 256, path, "expanded layer nesting too deep");
         require(stack.size() < 128 && std::find(stack.begin(), stack.end(), &part) == stack.end(),
@@ -368,24 +483,21 @@ struct Compiler
         return limit;
     }
     DrawCapacity node(const model::Layer& layer, const model::Part& part, NodeId parent,
-                      ResourceId guard, const std::string& parent_path, std::size_t depth,
+                      ResourceId guard, std::string_view parent_path, std::size_t depth,
                       std::uint32_t scope)
     {
         require(depth < 256, parent_path, "expanded layer nesting too deep");
-        require(data.nodes.size() < 100000, parent_path, "expanded scene too large");
+        require(data.nodes.size() < kMaximumExpandedNodes, parent_path, "expanded scene too large");
         Node n;
-        n.label = parent_path + "/" + layer.label;
-        n.source_label = layer.label;
-        n.scope = scope;
+        n.label = data.add_path(parent_path, layer.label);
         n.stencil_type = layer.stencil_type;
-        n.mask_sources = layer.stencil_composite_mask_layers;
         require(layer.type != 12 || layer.stencil_type == 5 ||
                     layer.stencil_type == model::kInverseStencil,
                 n.label, "unverified stencil type");
         n.parent = parent;
         n.guard = guard;
         if (const auto* error = model::morph_error(layer))
-            throw std::runtime_error(n.label + ": " + error);
+            throw std::runtime_error(std::string(n.label) + ": " + error);
         n.morph = layer.morph;
         n.type = n.morph ? 0 : layer.type;
         n.exported_locator = layer.type == 1 && layer.export_self == 1;
@@ -442,7 +554,7 @@ struct Compiler
                         b.range_begin <= b.range_end && b.division >= 0,
                     n.label, "invalid parameter range");
         }
-        n.keys.reserve(layer.frame_list.size());
+        auto& keys = data.keys.available(layer.frame_list.size(), key_count);
         std::set<ResourceId> motions;
         float previous = -std::numeric_limits<float>::infinity();
         for (const auto& f : layer.frame_list)
@@ -460,33 +572,39 @@ struct Compiler
             }
             if (r.kind == ResourceKind::Motion)
                 motions.insert(p.resource);
-            n.keys.push_back({f.time, f.type, std::move(p)});
+            keys.push_back({f.time, f.type, std::move(p)});
         }
+        n.keys = std::span<const Key>{keys}.last(layer.frame_list.size());
         // A rigid helper may inherit a combined surface even without mesh keys.
         if (n.combine || std::any_of(n.keys.begin(), n.keys.end(),
                                      [](const Key& key) { return key.pose.mesh != nullptr; }))
             n.patch_slot = data.patch_slots++;
         // Record the local sprite count before propagating has_sprites
         // through ancestors. Capacity only counts actual draw sites.
-        auto limit = sprite_capacity(n);
+        ExpandedLayer expanded{&layer, scope};
+        auto limit = sprite_capacity(n, expanded);
         data.draws.add(limit);
         require(data.draws.vertices <= 1000000 && data.draws.indices <= 6000000, n.label,
                 n.morph ? "triangle capacity exceeded" : "geometry capacity exceeded");
         const NodeId id{static_cast<std::uint32_t>(data.nodes.size())};
         data.nodes.push_back(std::move(n));
-        const auto path = data.nodes[id.value].label;
-        // Recursive expansion can reallocate nodes/resources. Borrow no element.
-        // A node selects either a sprite or one referenced motion. Its
-        // direct children can draw in addition to any of those choices.
-        for (const auto resource_id : motions)
+        layers.push_back(expanded);
+        if (!motions.empty() || !layer.children.empty())
         {
-            const auto* nested = data.resources[resource_id.value].motion;
-            limit.include_alternative(motion(*nested, id, resource_id,
-                                             path + "/" + nested->group + "/" + nested->name,
-                                             depth + 1));
+            const auto path = data.nodes[id.value].label;
+            // Recursive expansion can reallocate nodes/resources. Borrow no element.
+            // A node selects either a sprite or one referenced motion. Its
+            // direct children can draw in addition to any of those choices.
+            for (const auto resource_id : motions)
+            {
+                const auto* nested = data.resources[resource_id.value].motion;
+                limit.include_alternative(motion(
+                    *nested, id, resource_id,
+                    std::string(path) + "/" + nested->group + "/" + nested->name, depth + 1));
+            }
+            for (const auto& child : layer.children)
+                limit.add(node(child, part, id, {}, path, depth + 1, scope));
         }
-        for (const auto& child : layer.children)
-            limit.add(node(child, part, id, {}, path, depth + 1, scope));
         // Both referenced motions and direct children occupy this contiguous preorder range.
         data.nodes[id.value].subtree_end = static_cast<std::uint32_t>(data.nodes.size());
         return limit;
@@ -780,21 +898,22 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
         auto data = std::make_unique<GeometryScene::Impl>();
         data->presentation_mirror = asset.mirror;
         Compiler compiler{*data, {}, {}, {}};
-        std::unordered_set<std::string> declared_labels, declared_parameters;
-        model::visit_parameter_names(asset,
-                                     [&](const auto& name) { declared_parameters.insert(name); });
-        const auto collect_layer = [&](const auto& self, const model::Layer& layer) -> void
+        compiler.patch_count = static_cast<std::size_t>(std::max(asset.bp_nonnull, 0));
+        compiler.key_count = static_cast<std::size_t>(std::max(asset.total_frames, 0));
+        std::unordered_set<std::string_view> declared_labels, declared_parameters;
+        std::unordered_map<std::string_view, TextureId> textures;
+        const auto resources = asset.icons.size() + asset.parts.size();
+        data->resources.reserve(resources + 1);
+        compiler.resources.reserve(resources);
+        data->textures.reserve(asset.textures.size());
+        // One extra slot for the sentinel. A motion can have zero or many
+        // references, so this is only a hint and the expansion limit still applies.
+        if (asset.total_layers > 0 && asset.total_layers < kMaximumExpandedNodes)
         {
-            declared_labels.insert(layer.label);
-            for (const auto& child : layer.children)
-                self(self, child);
-        };
-        for (const auto& part : asset.parts)
-        {
-            for (const auto& layer : part.layers)
-                collect_layer(collect_layer, layer);
+            const auto count = static_cast<std::size_t>(asset.total_layers) + 1;
+            data->nodes.reserve(count);
+            compiler.layers.reserve(count);
         }
-        std::unordered_map<std::string, TextureId> textures;
         for (const auto& t : asset.textures)
         {
             const TextureId id{static_cast<std::uint32_t>(data->textures.size() + 1)};
@@ -802,17 +921,16 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
             require(t.width > 0 && t.height > 0, t.name, "invalid texture dimensions");
             require(textures.emplace(t.name, id).second, t.name, "duplicate texture");
         }
-        std::vector<std::string> names;
-        names.reserve(asset.icons.size());
-        for (const auto& [name, rect] : asset.icons)
+        using Icon = decltype(asset.icons)::value_type;
+        std::vector<const Icon*> icons;
+        icons.reserve(asset.icons.size());
+        for (const auto& entry : asset.icons)
+            icons.push_back(&entry);
+        std::sort(icons.begin(), icons.end(),
+                  [](const Icon* a, const Icon* b) { return a->first < b->first; });
+        for (const auto* entry : icons)
         {
-            static_cast<void>(rect);
-            names.push_back(name);
-        }
-        std::sort(names.begin(), names.end());
-        for (const auto& name : names)
-        {
-            const auto& r = asset.icons.at(name);
+            const auto& [name, r] = *entry;
             require(r.width > 0 && r.height > 0 && std::isfinite(r.width) &&
                         std::isfinite(r.height) && textures.contains(r.texture),
                     name, "invalid sprite rectangle");
@@ -895,6 +1013,11 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
         for (const auto& name : asset.mirrored_parameters)
         {
             require(asset.mirror && !name.empty(), "mirrored_parameters", "invalid direction");
+            if (!compiler.variables.contains(name) && declared_parameters.empty())
+            {
+                model::visit_parameter_names(asset, [&](const auto& parameter)
+                                             { declared_parameters.insert(parameter); });
+            }
             require(compiler.variables.contains(name) || declared_parameters.contains(name), name,
                     "undeclared mirrored parameter");
             const auto id = compiler.variable(name);
@@ -903,61 +1026,94 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
                     name, "duplicate mirrored parameter");
             data->mirrored_parameters.push_back(id);
         }
+        std::vector<NodeId> roots;
         // Resolve labels within each expanded motion scope, not across instances.
+        // Charge all expanded nodes against the input limit, including
+        // non-drawing helpers omitted from the runtime coverage list.
+        struct Stencil
+        {
+            CompiledMask mask;
+            std::size_t expanded;
+        };
+        std::vector<Stencil> stencils;
+        std::size_t expanded = 0;
         for (std::size_t i = 1; i < data->nodes.size(); ++i)
         {
             auto& node = data->nodes[i];
             node.mask = data->nodes[node.parent.value].mask;
             if (node.type != 12)
                 continue;
-            node.mask = MaskId{static_cast<std::uint32_t>(data->masks.size() + 1)};
-            CompiledMask mask{NodeId{static_cast<std::uint32_t>(i)}, {}};
-            std::vector<NodeId> roots;
-            for (const auto& name : node.mask_sources)
+            node.mask = MaskId{static_cast<std::uint32_t>(stencils.size() + 1)};
+            CompiledMask mask{NodeId{static_cast<std::uint32_t>(i)},
+                              static_cast<std::uint32_t>(data->mask_members.size())};
+            roots.clear();
+            const auto& sources = compiler.layers[i].source->stencil_composite_mask_layers;
+            for (const auto& name : sources)
             {
-                NodeId root;
-                for (std::size_t j = 1; j < data->nodes.size(); ++j)
-                    if (data->nodes[j].scope == node.scope && data->nodes[j].source_label == name)
-                    {
-                        require(!root.valid(), node.label, "ambiguous stencil source label");
-                        root = NodeId{static_cast<std::uint32_t>(j)};
-                    }
+                const auto root = compiler.stencil_root(compiler.layers[i].scope, name, node.label);
                 if (!root.valid())
                 {
                     // Missing optional template labels contribute no coverage.
                     // A label existing in another expanded scope remains unverified.
+                    if (declared_labels.empty())
+                    {
+                        const auto collect_layer = [&](const auto& self,
+                                                       const model::Layer& layer) -> void
+                        {
+                            declared_labels.insert(layer.label);
+                            for (const auto& child : layer.children)
+                                self(self, child);
+                        };
+                        for (const auto& part : asset.parts)
+                        {
+                            for (const auto& layer : part.layers)
+                                collect_layer(collect_layer, layer);
+                        }
+                    }
                     const bool exists_elsewhere = declared_labels.contains(name);
                     if (exists_elsewhere)
                     {
                         mask.resolved = false;
                         data->diagnostics.push_back(
-                            node.label + "/" + name +
+                            std::string(node.label) + "/" + name +
                             ": mask source outside scope; reject if selected");
                     }
                 }
                 else
                     roots.push_back(root);
             }
-            require(!node.mask_sources.empty(), node.label, "empty stencil source list");
+            require(!sources.empty(), node.label, "empty stencil source list");
             // Empty unions have not been verified against the source player.
             mask.resolved = mask.resolved && !roots.empty();
             if (roots.empty())
-                data->diagnostics.push_back(node.label + ": empty mask union; reject if selected");
-            for (std::size_t j = 1; j < data->nodes.size(); ++j)
+                data->diagnostics.push_back(std::string(node.label) +
+                                            ": empty mask union; reject if selected");
+            // Both direct children and referenced motions are contiguous
+            // in preorder. Sorting roots restores draw membership order,
+            // and a root inside the previous subtree is already covered.
+            std::sort(roots.begin(), roots.end(),
+                      [](NodeId a, NodeId b) { return a.value < b.value; });
+            const auto start = expanded;
+            std::uint32_t end = 0;
+            for (auto root : roots)
             {
-                auto ancestor = NodeId{static_cast<std::uint32_t>(j)};
-                while (ancestor.valid() &&
-                       std::find(roots.begin(), roots.end(), ancestor) == roots.end())
-                    ancestor = data->nodes[ancestor.value].parent;
-                if (ancestor.valid())
+                if (root.value < end)
+                    continue;
+                end = data->nodes[root.value].subtree_end;
+                expanded += end - root.value;
+                require(expanded <= kMaximumMaskMembers, node.label, "mask capacity exceeded");
+                for (auto j = root.value; j < end; ++j)
                 {
-                    mask.members.push_back(NodeId{static_cast<std::uint32_t>(j)});
+                    // Ancestor propagation runs later. Only a node owning
+                    // a sprite can emit a coverage command.
+                    if (!data->nodes[j].has_sprites)
+                        continue;
+                    data->mask_members.push_back(NodeId{j});
                     data->nodes[j].mask_source = true;
                 }
             }
-            data->mask_command_capacity += mask.members.size();
-            require(data->mask_command_capacity <= 1000000, node.label, "mask capacity exceeded");
-            data->masks.push_back(std::move(mask));
+            mask.count = static_cast<std::uint32_t>(data->mask_members.size()) - mask.first;
+            stencils.push_back({mask, expanded - start});
         }
         // A referenced motion is clipped as a group, even when its sprites
         // sort around another motion's draws. Distinct motions using the same
@@ -965,26 +1121,26 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
         // one motion share it (Fraise pupil/small highlight). Keep that boundary
         // in mask IDs without exporting author motion fields to the renderer.
         std::map<std::pair<std::uint32_t, std::uint32_t>, MaskId> mask_groups;
-        std::vector<CompiledMask> grouped_masks;
-        data->mask_command_capacity = 0;
-        for (auto& node : data->nodes)
+        data->masks.reserve(stencils.size());
+        expanded = 0;
+        for (std::size_t i = 1; i < data->nodes.size(); ++i)
         {
+            auto& node = data->nodes[i];
             if (!node.mask.valid())
                 continue;
-            const auto key = std::pair{node.mask.value, node.scope};
+            const auto key = std::pair{node.mask.value, compiler.layers[i].scope};
             const auto [group, inserted] = mask_groups.try_emplace(
-                key, MaskId{static_cast<std::uint32_t>(grouped_masks.size() + 1)});
+                key, MaskId{static_cast<std::uint32_t>(data->masks.size() + 1)});
             if (inserted)
             {
-                const auto& source = data->masks[node.mask.value - 1];
-                data->mask_command_capacity += source.members.size();
-                require(data->mask_command_capacity <= 1000000, node.label,
-                        "mask capacity exceeded");
-                grouped_masks.push_back(source);
+                const auto& source = stencils[node.mask.value - 1];
+                data->mask_command_capacity += source.mask.count;
+                expanded += source.expanded;
+                require(expanded <= kMaximumMaskMembers, node.label, "mask capacity exceeded");
+                data->masks.push_back(source.mask);
             }
             node.mask = group->second;
         }
-        data->masks = std::move(grouped_masks);
         // The physics pass only needs world transforms for exported anchors.
         // Retain the full path to any other node that could fail pose selection
         // or combination, so even errors on an unrelated branch keep their order.
@@ -1013,8 +1169,14 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
             r.motion = nullptr;
         for (std::size_t i = 1; i < data->nodes.size(); ++i)
             if (data->nodes[i].exported_locator)
-                data->locators.push_back(
-                    {NodeId{static_cast<std::uint32_t>(i)}, data->nodes[i].source_label});
+            {
+                // Nodes no longer grow. The suffix of the owned path is
+                // the original label, even when that label includes '/'.
+                const std::string_view full = data->nodes[i].label;
+                const auto name =
+                    full.substr(full.size() - compiler.layers[i].source->label.size());
+                data->locators.push_back({NodeId{static_cast<std::uint32_t>(i)}, name});
+            }
         result.scene = std::unique_ptr<const GeometryScene>(new GeometryScene(std::move(data)));
     }
     catch (const std::runtime_error& e)
@@ -1177,7 +1339,7 @@ struct GeometryInstance::Impl
     const GridCoverage* grid_coverage(NodeId id, std::pair<int, int> dimensions) const noexcept
     {
         if (coverage.empty() || dimensions.first == 1 || scene.nodes[id.value].mask.valid() ||
-            needed_mask_sources[id.value] || scene.nodes[id.value].morph)
+            mask_slots[id.value] || scene.nodes[id.value].morph)
             return nullptr;
         const auto& plan = coverage[states[id.value].pose.resource.value];
         return plan.dimensions == dimensions && !plan.cells.empty() ? &plan : nullptr;
@@ -1239,8 +1401,11 @@ struct GeometryInstance::Impl
     }
     std::vector<DrawCommand> commands, mask_commands;
     std::vector<MaskDefinition> masks;
-    std::vector<DrawCommand> node_commands;
-    std::vector<bool> used_masks, needed_mask_sources;
+    // Primitives own their draws through mask assembly. A nonzero slot
+    // marks a required source, either pending or its one-based draw index.
+    static constexpr std::uint32_t kPendingMask = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> mask_slots;
+    std::vector<bool> used_masks;
     bool evaluated{false}, frame_ready{false};
     GeometryEvaluation evaluation{GeometryEvaluation::Frame};
     std::uint64_t frame_revision{0}, index_revision{0};
@@ -1250,9 +1415,8 @@ struct GeometryInstance::Impl
     Impl(const GeometryScene& scene_owner, const CompiledData& data)
         : owner(scene_owner), scene(data), input(data.variables.size() + 1),
           parameters(input.size()), states(data.nodes.size()), selected(data.nodes.size()),
-          key_cursors(data.nodes.size()), patches(data.patch_slots),
-          node_commands(data.nodes.size()), used_masks(data.masks.size()),
-          needed_mask_sources(data.nodes.size())
+          key_cursors(data.nodes.size()), patches(data.patch_slots), mask_slots(data.nodes.size()),
+          used_masks(data.masks.size())
     {
         mesh_sources.resize(data.pose_offsets.size());
         mesh_positions.resize(data.pose_vertices);
@@ -1399,10 +1563,6 @@ float GeometryInstance::scale() const noexcept
 GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
 {
     auto& instance = *impl_;
-    // Only the previous frame's primitives could populate these slots.
-    // Clear before discarding the list, including on locator-only evaluations.
-    for (const auto& primitive : instance.primitives)
-        instance.node_commands[primitive.node.value] = {};
     instance.primitives.clear();
     instance.commands.clear();
     instance.mask_commands.clear();
@@ -1727,7 +1887,7 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
         }
     // Transparent helpers can supply visible stencil alpha; retain only those
     // needed by a currently visible masked draw. No colour command is emitted.
-    std::fill(instance.needed_mask_sources.begin(), instance.needed_mask_sources.end(), false);
+    std::fill(instance.mask_slots.begin(), instance.mask_slots.end(), 0);
     for (const auto& primitive : instance.primitives)
     {
         const auto mask = scene.nodes[primitive.node.value].mask;
@@ -1736,11 +1896,10 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
     }
     for (std::size_t i = 0; i < scene.masks.size(); ++i)
         if (instance.used_masks[i])
-            for (const auto source : scene.masks[i].members)
-                instance.needed_mask_sources[instance.mask_member(source).value] = true;
-    std::erase_if(
-        instance.primitives, [&](const auto& primitive)
-        { return primitive.opacity <= 0 && !instance.needed_mask_sources[primitive.node.value]; });
+            for (const auto source : scene.members(scene.masks[i]))
+                instance.mask_slots[instance.mask_member(source).value] = Impl::kPendingMask;
+    std::erase_if(instance.primitives, [&](const auto& primitive)
+                  { return primitive.opacity <= 0 && !instance.mask_slots[primitive.node.value]; });
     std::sort(instance.primitives.begin(), instance.primitives.end(),
               [](const auto& a, const auto& b)
               { return a.depth == b.depth ? a.node < b.node : a.depth < b.depth; });
@@ -1986,7 +2145,8 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                 : ColorProtection::None,
             mask};
         p.draw = command;
-        instance.node_commands[p.node.value] = command;
+        if (auto& slot = instance.mask_slots[p.node.value]; slot)
+            slot = static_cast<std::uint32_t>(primitive_index);
         if (p.opacity > 0)
             instance.commands.push_back(command);
         if (mesh)
@@ -2165,10 +2325,13 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         definition.inverted =
             instance.scene.nodes[source.node.value].stencil_type == model::kInverseStencil;
         definition.first_command = static_cast<std::uint32_t>(instance.mask_commands.size());
-        for (const auto node : source.members)
+        for (const auto node : instance.scene.members(source))
         {
             const auto member = instance.mask_member(node);
-            auto command = instance.node_commands[member.value];
+            const auto slot = instance.mask_slots[member.value];
+            if (!slot || slot == Impl::kPendingMask)
+                continue;
+            auto command = instance.primitives[slot - 1].draw;
             // Blank helpers contribute no sampled alpha. A resolved source
             // with no sprite commands remains an empty, cleared mask, as in
             // Fraise's special Eye poses; it is not an unresolved source.

@@ -22,6 +22,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -2899,6 +2900,186 @@ TEST_CASE("Opacity-zero sprites still supply mask geometry without color draws",
     REQUIRE(inactive.primitives().empty());
     REQUIRE(inactive.frame().commands.empty());
     REQUIRE(inactive.frame().mask_commands.empty());
+}
+
+TEST_CASE("Stencil unions visit each source subtree once in scene order", "[runtime][scene]")
+{
+    auto asset = rig();
+    auto group = layer("group", 0, sprite());
+    group.children.push_back(layer("inner", 0, sprite()));
+    FrameContent blank;
+    blank.src = field(std::string{"blank"});
+    blank.icon = field(std::string{"32:32:16:16"});
+    auto mask = layer("mask", 12, blank);
+    mask.inherit_mask = 0x24007fc;
+    mask.stencil_type = 5;
+    mask.stencil_composite_mask_layers = {"tail",  "inner", "reference",
+                                          "group", "inner", "reference"};
+    mask.children.push_back(layer("content", 0, sprite()));
+    auto& main = asset.parts[0].layers;
+    main = {group, layer("unrelated", 0, sprite()), main.front(), layer("tail", 0, sprite()), mask};
+    auto compiled = runtime::compile_geometry_scene(asset);
+    REQUIRE(compiled.scene);
+    runtime::GeometryInstance instance(*compiled.scene);
+    for (const int pick : {0, 1, 0})
+    {
+        REQUIRE(instance.set_parameter(compiled.scene->find_variable("pick"),
+                                       static_cast<float>(pick)));
+        REQUIRE(instance.evaluate());
+        REQUIRE(instance.build_frame());
+        const auto frame = instance.frame();
+        REQUIRE(frame.masks.size() == 1);
+        const std::array<std::string_view, 4> sources{
+            "/group", "/inner", pick ? "/rig/B/sprite" : "/rig/A/sprite", "/tail"};
+        REQUIRE(frame.mask_commands.size() == sources.size());
+        const auto primitives = instance.primitives();
+        for (std::size_t i = 0; i < sources.size(); ++i)
+        {
+            const auto it =
+                std::find_if(primitives.begin(), primitives.end(),
+                             [&](const auto& p) { return p.label.ends_with(sources[i]); });
+            REQUIRE(it != primitives.end());
+            REQUIRE(it->draw.index_count > 0);
+            REQUIRE(frame.mask_commands[i].first_index == it->draw.first_index);
+        }
+    }
+}
+
+TEST_CASE("Repeated motion references retain all key and mesh data after the asset is released",
+          "[runtime][scene]")
+{
+    auto asset = rig();
+    auto& layers = asset.parts.front().layers;
+    const auto selector = layers.front();
+    layers.clear();
+    for (int i = 0; i < 36; ++i)
+    {
+        layers.push_back(selector);
+        layers.back().label = std::to_string(i);
+    }
+    const auto patch = runtime::identity_patch();
+    for (std::size_t part : {1u, 2u})
+    {
+        std::array<float, 32> raw{};
+        for (std::size_t i = 0; i < patch.size(); ++i)
+        {
+            raw[2 * i] = patch[i].x + (part == 1 ? .25f : -.25f);
+            raw[2 * i + 1] = patch[i].y;
+        }
+        MeshData mesh;
+        mesh.bp = field(raw);
+        asset.parts[part].layers.front().frame_list.front().content.data.mesh = field(mesh);
+    }
+    // The two source meshes are expanded once per selector.
+    asset.total_layers = 38;
+    asset.total_frames = 74;
+    asset.bp_nonnull = 2;
+    const auto compiled = runtime::compile_geometry_scene(asset);
+    REQUIRE(compiled.scene);
+    asset = {};
+    runtime::GeometryInstance instance(*compiled.scene);
+    const auto pick = compiled.scene->find_variable("pick");
+    for (float value : {0.f, 1.f, 0.f})
+    {
+        REQUIRE(instance.set_parameter(pick, value));
+        REQUIRE(instance.evaluate());
+        REQUIRE(instance.build_frame());
+        REQUIRE(instance.primitives().size() == 36);
+        for (const auto& primitive : instance.primitives())
+        {
+            const auto expected = value == 0 ? Vec2{11, 22} : Vec2{0, 13};
+            near(instance.sample_atlas_point(primitive.node, {0, 0}), expected);
+        }
+    }
+}
+
+TEST_CASE("Compiled paths survive nested references, unused motions and long siblings",
+          "[runtime][scene]")
+{
+    auto asset = rig();
+    auto& root = asset.parts.front().layers.front();
+    // Remove B from the selector and repeat A. B's unused locator must not
+    // leak into the compiled scene. Full paths include the motion name.
+    root.frame_list.pop_back();
+    root.parameterize = {};
+    root.parameter.clear();
+    const std::string long_label(4500, 'x');
+    root.label = "left";
+    auto second = root;
+    second.label = "right";
+    asset.parts.front().layers.push_back(std::move(second));
+    auto& children = asset.parts[1].layers.front().children;
+    children.push_back(layer("first/point", 1, {}));
+    children.push_back(layer(long_label, 1, {}));
+    children.push_back(layer("last", 1, {}));
+    asset.parts[2].layers.push_back(layer("unused", 1, {}));
+    asset.total_layers = 8;
+    asset.total_frames = 8;
+    const auto compiled = runtime::compile_geometry_scene(asset);
+    REQUIRE(compiled.scene);
+    asset = {};
+    const auto& scene = *compiled.scene;
+    const auto locators = scene.locators();
+    REQUIRE(locators.size() == 6);
+    for (std::size_t i = 0; i < locators.size(); ++i)
+    {
+        const std::string prefix =
+            i < 3 ? "rig/main/left/rig/A/sprite/" : "rig/main/right/rig/A/sprite/";
+        const std::string suffix = i % 3 == 0 ? "first/point" : (i % 3 == 1 ? long_label : "last");
+        REQUIRE(locators[i].name == suffix);
+        REQUIRE(scene.node_label(locators[i].node) == prefix + suffix);
+    }
+    runtime::GeometryInstance instance(scene);
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.build_frame());
+    REQUIRE(instance.frame().commands.size() == 2);
+}
+
+TEST_CASE("Overlapping stencil roots visit each motion instance once and ignore empty nodes",
+          "[runtime][scene]")
+{
+    auto asset = rig();
+    FrameContent blank;
+    blank.src = field(std::string{"blank"});
+    blank.icon = field(std::string{"32:32:16:16"});
+    auto group = layer("source group", 0, blank);
+    FrameContent reference;
+    reference.src = field(std::string{"rig"});
+    reference.icon = field(std::string{"A"});
+    group.children = {layer("reference", 3, reference), layer("sprite", 0, blank),
+                      layer("second", 3, reference), layer("third", 3, reference)};
+    auto mask = layer("mask", 12, blank);
+    mask.inherit_mask = 0x24007fc;
+    mask.stencil_type = 5;
+    mask.stencil_composite_mask_layers = {"second", "source group", "sprite", "reference"};
+    mask.children = {layer("target", 0, sprite())};
+    asset.parts[0].layers = {group, mask};
+    // Seven main layers and one each in A and B. Three references to A
+    // expand to more nodes than the source contains. B is unused.
+    asset.total_layers = 9;
+
+    const auto compiled = runtime::compile_geometry_scene(asset);
+    REQUIRE(compiled.scene);
+    REQUIRE(compiled.scene->frame_capacity().mask_commands == 3);
+    runtime::GeometryInstance instance(*compiled.scene);
+    REQUIRE(instance.evaluate());
+    REQUIRE(instance.build_frame());
+    const auto frame = instance.frame();
+    REQUIRE(frame.commands.size() == 4);
+    REQUIRE(frame.mask_commands.size() == 3);
+    REQUIRE(frame.masks.size() == 1);
+    REQUIRE(frame.masks.front().command_count == 3);
+    REQUIRE(frame.mask_commands[0].first_index != frame.mask_commands[1].first_index);
+    REQUIRE(frame.mask_commands[1].first_index != frame.mask_commands[2].first_index);
+    REQUIRE(frame.mask_commands[2].first_index != frame.mask_commands[0].first_index);
+
+    // Matching names inside A are local to each expansion. Another "sprite"
+    // in the same scope as the requested source is ambiguous.
+    asset.parts[0].layers[0].children.back().label = "sprite";
+    const auto ambiguous = runtime::compile_geometry_scene(asset);
+    REQUIRE_FALSE(ambiguous.scene);
+    REQUIRE_FALSE(ambiguous.errors.empty());
+    REQUIRE(ambiguous.errors.front().find("ambiguous stencil source label") != std::string::npos);
 }
 
 TEST_CASE("Referenced motions sharing a stencil retain independent content clips",
