@@ -938,7 +938,7 @@ TEST_CASE("GL overlapping masks preserve independent unions across channel exhau
     render_gl::Renderer renderer(glfwGetProcAddress);
     Output output;
     output.resize(71, 69);
-    renderer.reserve({4, 6, 5, 4, 5, 4});
+    renderer.reserve({4, 6, 5, 5, 5, 4});
     const auto vertices = quad(0, 0, 1, 1);
 
     renderer.upload_texture(TextureId{1}, ImageRgba8{1, 1, {255, 0, 0, 255}});
@@ -972,6 +972,24 @@ TEST_CASE("GL overlapping masks preserve independent unions across channel exhau
     REQUIRE(color[1] <= 198);
     REQUIRE(color[2] == color[1]);
     REQUIRE(color[3] == 255);
+
+    // The fourth union must sample its own left half. At these origins it
+    // fits on the right, on the left, or touches the edge and needs a new batch.
+    renderer.upload_texture(TextureId{5}, ImageRgba8{2, 1, {0, 0, 0, 255, 0, 0, 0, 0}});
+    auto split = sources;
+    split.back().texture = TextureId{5};
+    renderer.prepare({vertices, std::span(kIndices).first(6), commands,
+                      ColorComposition::ProtectedStraight, split, masks});
+    output.resize(259, 69);
+    renderer.resize_output(259, 69);
+    const render_gl::Target wide{output.framebuffer, 259, 69};
+    for (int x : {24, 112, 0})
+    {
+        renderer.render(wide, {static_cast<float>(x), 0, 1});
+        const auto image = renderer.capture(wide);
+        REQUIRE(pixel(image, x + 8, 32) == std::array<std::uint8_t, 4>{255, 255, 255, 255});
+        REQUIRE(pixel(image, x + 56, 32) == color);
+    }
 }
 
 TEST_CASE("Opacity-zero source vertices retain full texture mask coverage", "[gpu]")

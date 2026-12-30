@@ -76,7 +76,7 @@ uniform int protection_pass;
 uniform int mask_write;
 uniform int use_mask;
 uniform sampler2D alpha_mask;
-uniform vec2 mask_output_size;
+uniform vec3 mask_view; // output size in pixels, then normalized X offset
 uniform float global_alpha;
 FRAG_OUT
 void main() {
@@ -100,7 +100,10 @@ void main() {
     vec4 color=sampled*vertex_color;
     color.a*=global_alpha;
     if (use_mask != 0) {
-        vec3 m=SAMPLE(alpha_mask,gl_FragCoord.xy/mask_output_size).rgb;
+        // Normalize before adding the offset to preserve sub-texel rounding.
+        vec2 mask_uv=gl_FragCoord.xy/mask_view.xy;
+        mask_uv.x+=mask_view.z;
+        vec3 m=SAMPLE(alpha_mask,mask_uv).rgb;
         int channel = use_mask < 0 ? -use_mask : use_mask;
         float coverage = channel == 1 ? m.g : (channel == 2 ? m.r : m.b);
         color.a *= use_mask < 0 ? 1.0 - coverage : coverage;
@@ -304,8 +307,7 @@ struct Renderer::Impl
         GLenum atlas_target{GL_TEXTURE_RECTANGLE};
         bool srgb_control{true};
         GLuint program{0}, blit_program{0};
-        GLint premultiply{-1}, protection_pass{-1}, mask_write{-1}, use_mask{-1},
-            mask_output_size{-1};
+        GLint premultiply{-1}, protection_pass{-1}, mask_write{-1}, use_mask{-1}, mask_view{-1};
         GLint global_alpha{-1}, blit_global_alpha{-1}, blit_premultiplied{-1};
         GLint output_size{-1}, view{-1}, projection{-1}, flip_x{-1}, atlas_texels{-1},
             atlas_extent{-1}, atlas_storage{-1};
@@ -509,7 +511,7 @@ Renderer::Renderer(GlLoader loader)
     p.shared->protection_pass = glGetUniformLocation(p.shared->program, "protection_pass");
     p.shared->mask_write = glGetUniformLocation(p.shared->program, "mask_write");
     p.shared->use_mask = glGetUniformLocation(p.shared->program, "use_mask");
-    p.shared->mask_output_size = glGetUniformLocation(p.shared->program, "mask_output_size");
+    p.shared->mask_view = glGetUniformLocation(p.shared->program, "mask_view");
     p.shared->global_alpha = glGetUniformLocation(p.shared->program, "global_alpha");
     p.shared->output_size = glGetUniformLocation(p.shared->program, "output_size");
     p.shared->view = glGetUniformLocation(p.shared->program, "view");
@@ -952,8 +954,6 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     glUniform1i(p.shared->protection_pass, 0);
     glUniform1i(p.shared->mask_write, 0);
     glUniform1i(p.shared->use_mask, 0);
-    glUniform2f(p.shared->mask_output_size, static_cast<float>(target.width),
-                static_cast<float>(target.height));
     glUniform1f(p.shared->global_alpha, isolated ? 1.0f : view.alpha);
     glEnable(GL_BLEND);
     glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
@@ -985,7 +985,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             {
                 blend_dirty = true;
                 batch.build(commands.subspan(pos), target.width, target.height,
-                            p.mask_target->width, p.mask_target->height, clip_for);
+                            p.mask_target->width, p.mask_target->height, clip_for,
+                            render::MaskPlacement::Horizontal);
                 slot = &batch.slots().front();
                 glActiveTexture(GL_TEXTURE1);
                 glBindTexture(GL_TEXTURE_2D, 0); // avoid read/write feedback on the scratch mask
@@ -998,8 +999,16 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 glEnable(GL_SCISSOR_TEST);
                 glUniform1i(p.shared->use_mask, 0);
                 glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+                // Move only the mask writes, by whole texels. Each colour
+                // draw keeps its original viewport and scissor below.
+                int offset = 0;
                 for (const auto& entry : batch.slots())
                 {
+                    if (offset != entry.offset_x)
+                    {
+                        offset = entry.offset_x;
+                        glViewport(offset, 0, p.mask_target->width, p.mask_target->height);
+                    }
                     const auto& clip_rect = entry.write;
                     glScissor(clip_rect.x, clip_rect.y, clip_rect.width, clip_rect.height);
                     glUniform1i(p.shared->mask_write, entry.channel);
@@ -1020,6 +1029,10 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             }
             glEnable(GL_SCISSOR_TEST);
             const auto& r = slot->content;
+            glUniform3f(p.shared->mask_view, static_cast<float>(target.width),
+                        static_cast<float>(target.height),
+                        static_cast<float>(slot->offset_x) /
+                            static_cast<float>(p.mask_target->width));
             glScissor(r.x, r.y, r.width, r.height);
             glUniform1i(p.shared->use_mask,
                         p.masks[command.mask.value - 1].inverted ? -slot->channel : slot->channel);

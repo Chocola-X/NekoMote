@@ -105,7 +105,7 @@ class MaskBatch
     // can consume a contiguous run using one freshly cleared attachment.
     template <class ClipFor>
     void build(std::span<const DrawCommand> remaining, int width, int height, int mask_width,
-               int mask_height, ClipFor clip_for, MaskPlacement placement = MaskPlacement::Fixed)
+               int mask_height, ClipFor clip_for, MaskPlacement placement)
     {
         count_ = 0;
         const auto x = [=](int v)
