@@ -1049,7 +1049,7 @@ int run(int argc, char** argv)
 
     std::vector<double> times(static_cast<std::size_t>(o.measure));
     std::vector<double> cadence(static_cast<std::size_t>(o.measure));
-    Clock::time_point measure_begin{};
+    Clock::time_point measure_begin{}, previous_completion{};
     float maximum_audio_rms = 0;
     std::size_t measured = 0;
     int warmup = 120, last_width = 0, last_height = 0;
@@ -1636,15 +1636,22 @@ int run(int argc, char** argv)
         }
         if (o.measure != 0 && !surface.minimized)
         {
+            // Sample consecutive successful frame completions. The animation
+            // clock starts after event handling and device waits, so using it
+            // here would omit stalls already included in the reported FPS.
+            const auto completed = Clock::now();
             if (warmup > 0)
+            {
                 --warmup;
+                measure_begin = previous_completion = completed;
+            }
             else
             {
-                if (measured == 0)
-                    measure_begin = now;
                 times[measured] = cpu_ms;
                 cadence[measured] =
-                    std::chrono::duration<double, std::milli>(Clock::now() - now).count();
+                    std::chrono::duration<double, std::milli>(completed - previous_completion)
+                        .count();
+                previous_completion = completed;
                 ++measured;
                 if (measured == times.size())
                     break;
@@ -1654,7 +1661,7 @@ int run(int argc, char** argv)
     if (o.measure != 0 && measured != 0)
     {
         const auto measure_seconds =
-            std::chrono::duration<double>(Clock::now() - measure_begin).count();
+            std::chrono::duration<double>(previous_completion - measure_begin).count();
         times.resize(measured);
         cadence.resize(measured);
         std::sort(cadence.begin(), cadence.end());
@@ -1668,10 +1675,11 @@ int run(int argc, char** argv)
                     percentile(.95), percentile(.99));
         const auto pacing = [&](double p)
         { return cadence[static_cast<std::size_t>(p * static_cast<double>(measured - 1))]; };
-        std::printf("Frame loop cadence (swap+wait), target %d: %.3f fps P50=%.6f P95=%.6f "
-                    "P99=%.6f ms; audio RMS max %.6f\n",
-                    o.fps, static_cast<double>(measured) / measure_seconds, pacing(.5), pacing(.95),
-                    pacing(.99), static_cast<double>(maximum_audio_rms));
+        std::printf(
+            "Frame loop cadence (events+render+swap+wait), target %d: %.3f fps P50=%.6f P95=%.6f "
+            "P99=%.6f ms; audio RMS max %.6f\n",
+            o.fps, static_cast<double>(measured) / measure_seconds, pacing(.5), pacing(.95),
+            pacing(.99), static_cast<double>(maximum_audio_rms));
     }
     if (!o.check_window.empty())
     {
