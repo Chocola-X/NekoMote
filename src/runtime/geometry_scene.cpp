@@ -132,6 +132,32 @@ struct CompiledMask
     std::vector<NodeId> members;
     bool resolved{true};
 };
+struct DrawCapacity
+{
+    // Meshes are capped at 1M vertices / 6M indices. Each addition to
+    // the expanded scene is checked before descending further. Any one
+    // branch is bounded by that sum (and the 100k-node expansion limit).
+    std::uint32_t vertices{}, indices{}, commands{};
+
+    static DrawCapacity triangle(const model::MorphMesh& mesh) noexcept
+    {
+        return {static_cast<std::uint32_t>(mesh.positions.size() / 2),
+                static_cast<std::uint32_t>(mesh.indices.size()), 1};
+    }
+
+    void add(DrawCapacity other) noexcept
+    {
+        vertices += other.vertices;
+        indices += other.indices;
+        commands += other.commands;
+    }
+    void include_alternative(DrawCapacity other) noexcept
+    {
+        vertices = std::max(vertices, other.vertices);
+        indices = std::max(indices, other.indices);
+        commands = std::max(commands, other.commands);
+    }
+};
 struct CompiledData
 {
     ColorComposition composition{ColorComposition::ProtectedStraight};
@@ -150,7 +176,8 @@ struct CompiledData
     std::vector<GeometryLocator> locators;
     std::size_t mask_command_capacity{0};
     std::vector<std::string> diagnostics;
-    std::size_t vertex_capacity{0}, index_capacity{0};
+    DrawCapacity draws;
+    std::uint32_t coverage_cells{};
     std::vector<std::size_t> pose_offsets;
     std::size_t pose_vertices{0};
 };
@@ -282,20 +309,67 @@ struct Compiler
                 path, "nonfinite pose");
         return p;
     }
-    void motion(const model::Part& part, NodeId parent, ResourceId guard, const std::string& path,
-                std::size_t depth = 0)
+    DrawCapacity sprite_capacity(Node& n) const
+    {
+        n.maximum_density = data.nodes[n.parent.value].maximum_density;
+        for (const auto& key : n.keys)
+        {
+            const auto& r = data.resources[key.pose.resource.value];
+            if (key.pose.mesh && r.rect.width > 0 && n.division > 0)
+                n.maximum_density = std::max(n.maximum_density, static_cast<float>(n.division) /
+                                                                    (r.rect.width + r.rect.height));
+        }
+        if (!n.has_sprites)
+            return {};
+        if (n.morph)
+            return DrawCapacity::triangle(*n.morph);
+        if (n.division == 0 && n.priority == 2)
+            for (const auto& key : n.keys)
+            {
+                const auto& r = data.resources[key.pose.resource.value];
+                if (r.kind == ResourceKind::Sprite)
+                    n.maximum_division =
+                        std::max(n.maximum_division,
+                                 std::max(2, static_cast<int>((r.rect.width + r.rect.height) *
+                                                              n.maximum_density)));
+            }
+        require(n.maximum_division <= kMaximumMeshDivision, n.label,
+                "automatic division capacity exceeded");
+        // One sprite is selected per node. Bound every possible resource's
+        // aspect-ratio grid, rather than a square of the total division.
+        // Both axes are monotonic in division; +1 includes grid endpoints.
+        // The minimum 2x2 curved grid also covers rigid 1x1 quads.
+        std::uint32_t vertices = 0, indices = 0;
+        for (const auto& key : n.keys)
+        {
+            const auto& resource = data.resources[key.pose.resource.value];
+            if (resource.kind != ResourceKind::Sprite)
+                continue;
+            const auto [nx, ny] = grid(n.maximum_division, resource.rect);
+            vertices = std::max(vertices, static_cast<std::uint32_t>(nx + 1) *
+                                              static_cast<std::uint32_t>(ny + 1));
+            indices = std::max(indices,
+                               static_cast<std::uint32_t>(nx) * static_cast<std::uint32_t>(ny) * 6);
+        }
+        return {vertices, indices, 1};
+    }
+    DrawCapacity motion(const model::Part& part, NodeId parent, ResourceId guard,
+                        const std::string& path, std::size_t depth = 0)
     {
         require(depth < 256, path, "expanded layer nesting too deep");
         require(stack.size() < 128 && std::find(stack.begin(), stack.end(), &part) == stack.end(),
                 path, "cyclic or too deep motion references");
         stack.push_back(&part);
+        DrawCapacity limit;
         const auto scope = ++next_scope;
         for (const auto& layer : part.layers)
-            node(layer, part, parent, guard, path, depth + 1, scope);
+            limit.add(node(layer, part, parent, guard, path, depth + 1, scope));
         stack.pop_back();
+        return limit;
     }
-    void node(const model::Layer& layer, const model::Part& part, NodeId parent, ResourceId guard,
-              const std::string& parent_path, std::size_t depth, std::uint32_t scope)
+    DrawCapacity node(const model::Layer& layer, const model::Part& part, NodeId parent,
+                      ResourceId guard, const std::string& parent_path, std::size_t depth,
+                      std::uint32_t scope)
     {
         require(depth < 256, parent_path, "expanded layer nesting too deep");
         require(data.nodes.size() < 100000, parent_path, "expanded scene too large");
@@ -392,20 +466,30 @@ struct Compiler
         if (n.combine || std::any_of(n.keys.begin(), n.keys.end(),
                                      [](const Key& key) { return key.pose.mesh != nullptr; }))
             n.patch_slot = data.patch_slots++;
+        // Record the local sprite count before propagating has_sprites
+        // through ancestors. Capacity only counts actual draw sites.
+        auto limit = sprite_capacity(n);
+        data.draws.add(limit);
+        require(data.draws.vertices <= 1000000 && data.draws.indices <= 6000000, n.label,
+                n.morph ? "triangle capacity exceeded" : "geometry capacity exceeded");
         const NodeId id{static_cast<std::uint32_t>(data.nodes.size())};
         data.nodes.push_back(std::move(n));
         const auto path = data.nodes[id.value].label;
         // Recursive expansion can reallocate nodes/resources. Borrow no element.
+        // A node selects either a sprite or one referenced motion. Its
+        // direct children can draw in addition to any of those choices.
         for (const auto resource_id : motions)
         {
             const auto* nested = data.resources[resource_id.value].motion;
-            motion(*nested, id, resource_id, path + "/" + nested->group + "/" + nested->name,
-                   depth + 1);
+            limit.include_alternative(motion(*nested, id, resource_id,
+                                             path + "/" + nested->group + "/" + nested->name,
+                                             depth + 1));
         }
         for (const auto& child : layer.children)
-            node(child, part, id, {}, path, depth + 1, scope);
+            limit.add(node(child, part, id, {}, path, depth + 1, scope));
         // Both referenced motions and direct children occupy this contiguous preorder range.
         data.nodes[id.value].subtree_end = static_cast<std::uint32_t>(data.nodes.size());
+        return limit;
     }
 };
 bool needs_pose_validation(const Node& node, const CompiledData& data) noexcept
@@ -460,8 +544,10 @@ void compile_mesh_layout(CompiledData& data)
             // an outgoing sprite is appended only if the target lacks it.
             // Keep the expanded-scene safety limit, but reserve one copy per
             // resource in the instance and both GPU buffers.
-            data.vertex_capacity -= mesh.positions.size() / 2;
-            data.index_capacity -= mesh.indices.size();
+            const auto duplicate = DrawCapacity::triangle(mesh);
+            data.draws.vertices -= duplicate.vertices;
+            data.draws.indices -= duplicate.indices;
+            --data.draws.commands;
         }
         else
         {
@@ -682,7 +768,7 @@ std::string_view GeometryScene::node_label(NodeId id) const noexcept
 }
 GeometryCapacity GeometryScene::frame_capacity() const noexcept
 {
-    return {impl_->vertex_capacity, impl_->index_capacity, impl_->nodes.size(),
+    return {impl_->draws.vertices, impl_->draws.indices, impl_->draws.commands,
             impl_->mask_command_capacity, impl_->masks.size()};
 }
 GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
@@ -791,8 +877,8 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
         require(base != compiler.resources.end(), "base", "missing base motion");
         require(data->resources[base->second.value].kind == ResourceKind::Motion, "base",
                 "not a motion");
-        compiler.motion(*data->resources[base->second.value].motion, {}, {},
-                        asset.base_group + "/" + asset.base_motion);
+        const auto active = compiler.motion(*data->resources[base->second.value].motion, {}, {},
+                                            asset.base_group + "/" + asset.base_motion);
         // Decide once across every branch. A hidden grid sprite must not
         // change the blend contract when an animation reveals it.
         bool triangles = false;
@@ -914,63 +1000,15 @@ GeometryCompileResult compile_geometry_scene(const model::ModelAsset& asset,
                 node.locator = LocatorUse::Validate;
             parent.locator = std::max(parent.locator, node.locator);
         }
-        for (std::size_t i = 1; i < data->nodes.size(); ++i)
-        {
-            auto& n = data->nodes[i];
-            n.maximum_density = data->nodes[n.parent.value].maximum_density;
-            for (const auto& key : n.keys)
-            {
-                const auto& r = data->resources[key.pose.resource.value];
-                if (key.pose.mesh && r.rect.width > 0 && n.division > 0)
-                    n.maximum_density =
-                        std::max(n.maximum_density,
-                                 static_cast<float>(n.division) / (r.rect.width + r.rect.height));
-            }
-            if (!n.has_sprites || n.type != 0)
-                continue;
-            if (n.morph)
-            {
-                data->vertex_capacity += n.morph->positions.size() / 2;
-                data->index_capacity += n.morph->indices.size();
-                require(data->vertex_capacity <= 1000000 && data->index_capacity <= 6000000,
-                        n.label, "triangle capacity exceeded");
-                continue;
-            }
-            if (n.division == 0 && n.priority == 2)
-                for (const auto& key : n.keys)
-                {
-                    const auto& r = data->resources[key.pose.resource.value];
-                    if (r.kind == ResourceKind::Sprite)
-                        n.maximum_division =
-                            std::max(n.maximum_division,
-                                     std::max(2, static_cast<int>((r.rect.width + r.rect.height) *
-                                                                  n.maximum_density)));
-                }
-            require(n.maximum_division <= kMaximumMeshDivision, n.label,
-                    "automatic division capacity exceeded");
-            // One sprite is selected per node. Bound every possible resource's
-            // aspect-ratio grid, rather than a square of the total division.
-            // Both axes are monotonic in division; +1 includes grid endpoints.
-            // The minimum 2x2 curved grid also covers rigid 1x1 quads.
-            std::size_t vertices = 0, indices = 0;
-            for (const auto& key : n.keys)
-            {
-                const auto& resource = data->resources[key.pose.resource.value];
-                if (resource.kind != ResourceKind::Sprite)
-                    continue;
-                const auto [nx, ny] = grid(n.maximum_division, resource.rect);
-                vertices = std::max(vertices, static_cast<std::size_t>(nx + 1) *
-                                                  static_cast<std::size_t>(ny + 1));
-                indices = std::max(indices,
-                                   static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny) * 6);
-            }
-            data->vertex_capacity += vertices;
-            data->index_capacity += indices;
-        }
-        require(data->vertex_capacity <= 1000000 && data->index_capacity <= 6000000, "scene",
-                "geometry capacity exceeded");
+        // Check all expanded branches before reducing frame storage. Atlas
+        // coverage can still prepare plans for sprites on all branches.
         if (transitions == MeshTransitions::Enabled)
             compile_mesh_layout(*data);
+        data->coverage_cells = data->draws.indices / 6;
+        // A frozen outgoing mesh may be visible alongside a different
+        // branch. Only the layout's per-resource bound is safe in that case.
+        if (!data->pose_vertices)
+            data->draws = active;
         for (auto& r : data->resources)
             r.motion = nullptr;
         for (std::size_t i = 1; i < data->nodes.size(); ++i)
@@ -1163,7 +1201,7 @@ struct GeometryInstance::Impl
         }
         // Bound work and storage even for many keys aliasing large rectangles.
         // Other resolutions and unplanned sprites retain their original grid.
-        std::size_t remaining_cells = scene.index_capacity / 6;
+        std::size_t remaining_cells = scene.coverage_cells;
         // Reuse the scratch list across sprites. Fully occupied grids
         // need no stored offsets and the others keep only their exact size.
         std::vector<std::uint16_t> occupied_cells;
@@ -1218,11 +1256,11 @@ struct GeometryInstance::Impl
     {
         mesh_sources.resize(data.pose_offsets.size());
         mesh_positions.resize(data.pose_vertices);
-        primitives.reserve(data.nodes.size());
-        vertices.reserve(data.vertex_capacity);
-        indices.reserve(data.index_capacity);
-        frame_grids.reserve(data.nodes.size());
-        commands.reserve(data.nodes.size());
+        primitives.reserve(data.draws.commands);
+        vertices.reserve(data.draws.vertices);
+        indices.reserve(data.draws.indices);
+        frame_grids.reserve(data.draws.commands);
+        commands.reserve(data.draws.commands);
         mask_commands.reserve(data.mask_command_capacity);
         masks.resize(data.masks.size());
     }

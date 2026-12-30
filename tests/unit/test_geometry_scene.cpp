@@ -4312,6 +4312,37 @@ TEST_CASE("Discrete parameter mode one truncates before clipping fractional rang
     REQUIRE(unsupported.frame().commands.empty());
 }
 
+TEST_CASE("Frame capacity includes direct children alongside the largest referenced motion",
+          "[runtime][scene][capacity]")
+{
+    auto asset = rig();
+    auto& motion = asset.parts[1];
+    auto duplicate = motion.layers.front();
+    duplicate.label = "second";
+    motion.layers.push_back(duplicate);
+    auto& root = asset.parts[0].layers.front();
+    duplicate.label = "always";
+    root.children.push_back(duplicate);
+    const auto compiled = runtime::compile_geometry_scene(asset);
+    REQUIRE(compiled.scene);
+    const auto& scene = *compiled.scene;
+    const auto capacity = scene.frame_capacity();
+    REQUIRE(capacity.commands == 3);
+    const auto pick = scene.find_variable("pick");
+    runtime::GeometryInstance instance(scene);
+    for (const float value : {0.f, 1.f, 0.f})
+    {
+        REQUIRE(instance.set_parameter(pick, value));
+        REQUIRE(instance.evaluate());
+        REQUIRE(instance.primitives().size() == (value == 0.f ? 3 : 2));
+        REQUIRE(instance.build_frame());
+        const auto frame = instance.frame();
+        REQUIRE(frame.vertices.size() <= capacity.vertices);
+        REQUIRE(frame.indices.size() <= capacity.indices);
+        REQUIRE(frame.commands.size() <= capacity.commands);
+    }
+}
+
 TEST_CASE("Geometry capacity covers changing atlas aspect ratios without frame allocation",
           "[runtime][scene][capacity]")
 {
@@ -4603,6 +4634,43 @@ TEST_CASE("Main pose transitions follow live targets and keep differences indepe
     REQUIRE(get() == 0.0f);
 }
 
+TEST_CASE("Frame capacity admits outgoing and incoming sprites with distinct resources",
+          "[runtime][scene][capacity][pose]")
+{
+    auto asset = rig();
+    asset.icons.emplace("atlas/b", IconRect{"atlas", 16, 0, 8, 4, 3, 1});
+    asset.parts[2].layers[0].frame_list[0].content.data.icon = field(std::string{"b"});
+    MorphMesh mesh;
+    mesh.positions = {0, 0, 8, 0, 0, 4};
+    mesh.uv = {0, 0, 1, 0, 0, 1};
+    mesh.indices = {2, 0, 1};
+    for (auto i : {1u, 2u})
+    {
+        auto& node = asset.parts[i].layers[0];
+        node.type = kMorphLayer;
+        node.mesh_division = 0;
+        node.morph = std::make_shared<const MorphMesh>(mesh);
+    }
+    auto compiled = runtime::compile_playback(
+        asset, runtime::compile_geometry_scene(asset, runtime::MeshTransitions::Enabled),
+        runtime::PhysicsMode::DisabledDiagnostic, {});
+    REQUIRE(compiled.program);
+    const auto capacity = compiled.program->scene().frame_capacity();
+    REQUIRE(capacity.commands == 2);
+    REQUIRE(capacity.vertices == 6);
+    REQUIRE(capacity.indices == 6);
+    runtime::PlaybackInstance player(*compiled.program);
+    REQUIRE(player.prepare_frame());
+    REQUIRE(player.frame().commands.size() == 1);
+    REQUIRE(player.begin_transition({PoseKind::Mesh, 4, PoseCurve::Linear}));
+    REQUIRE(player.transition(compiled.program->scene().find_variable("pick"), 1));
+    REQUIRE(player.step());
+    REQUIRE(player.prepare_frame());
+    REQUIRE(player.frame().commands.size() == 2);
+    REQUIRE(player.frame().vertices.size() == 6);
+    REQUIRE(player.frame().indices.size() == 6);
+}
+
 TEST_CASE("Mesh transitions share topology, track placement and retarget without allocating",
           "[runtime][scene][pose]")
 {
@@ -4627,6 +4695,7 @@ TEST_CASE("Mesh transitions share topology, track placement and retarget without
     REQUIRE(compiled.program);
     const auto capacity = compiled.program->scene().frame_capacity();
     REQUIRE(capacity.vertices == 3);
+    REQUIRE(capacity.commands == 1);
     REQUIRE(capacity.indices == 3);
     const auto pick = compiled.program->scene().find_variable("pick");
     runtime::PlaybackInstance player(*compiled.program);
