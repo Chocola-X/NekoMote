@@ -80,11 +80,22 @@ NULL 路径选择入口默认文件；不存在的文件只生成内存默认值
   共享仅限同一 context/device 与串行图形线程，
   原始 renderer 可先销毁，最后一个 peer 必须在有效 context/device 内释放；重建 GPU
   上下文先清空全部 peers。没有全局缓存或跨设备句柄共享，C ABI 的调用与完成边界不变。
-- C/C++ 帧逐字段复制到各自预分配的存储，不互转对象指针。session 创建时按 scene 容量预分配主帧，背景预留 8 顶点/12 索引/2 命令；renderer reserve 同时预留复制缓冲区和 GPU 容量。
+- `render_vertex.h` 定义 C 和 C++ 共用的 `nekomote_vertex`。位置、UV 和直通 RGBA 都是
+  `float`，字段次序和 0.8.0 的 C 布局保持一致。C++ 的 `RenderVertex` 也使用这个类型。
+  构造顶点时请显式填充四个颜色分量。无着色、完全不透明时使用 `{1, 1, 1, 1}`。
+  单独提供头文件给宿主时，请同时提供 `include/nekomote/render_vertex.h`。
+- 会话返回的顶点和 32 位索引借用对应会话的几何存储。命令和遮罩仍然逐字段转换，
+  使用创建会话或 renderer reserve 时预留的容量。背景与角色的命令存储分开。
+  同一几何版本可重复 prepare。触摸命中测试可能在内部刷新几何，宿主需要显式调用
+  `nekomote_session_prepare_frame` 发布对应的完整帧，再调用 `nekomote_session_frame`。
+  所有借用视图在下一次修改会话时失效。
+- 宿主提交的各组数组须在声明长度内可读，直到 `nekomote_renderer_prepare` 返回。
+  后续 render 不保留这些指针。首次准备整组混合帧后、以及目标尺寸变化时，需调用
+  `nekomote_renderer_resize_output`，为当前合成方式准备中间附件。
 - `upload_texture` 输入为紧密排列的 RGBA8，新增 `pixel_bytes` 必须等于 width × height × 4；图像加载后的实际长度由 `nekomote_image_byte_count` 取得。宿主负责保证指针在声明的长度内可读，并保持到同步上传调用返回；后端不保留 CPU 像素指针。图像句柄拥有解码缓冲，销毁时释放映射；模型内部加载裁切不改变此完整 PNG 接口，详见 [C15](texture-cropping-2026-10-12.md)。
 - renderer `prepare` 失败后，`render` 明确失败且不绘制旧帧；下一次成功 prepare 恢复。此策略与 resize/upload 的资源操作失败分开：未成功修改的资源不会自动使整个 renderer 永久 fault。
 - 复制、预分配和初始化的异常封闭于 C 边界。线程本地诊断使用固定 1024 字节缓冲区，OOM 报告不再分配；过长诊断截断，错误码保留。成功调用不清除此前的错误；需要时显式 `nekomote_clear_error`。
-- 帧/字符串/像素的借用有效期以 header 为准；模型推进后查询 frame 不再返回上次复制的陈旧模型帧。背景与模型共用 250ms 时间预算，暂停时均不推进。
+- 帧/字符串/像素的借用有效期以 header 为准；模型推进后查询 frame 不会返回旧的模型帧。背景与模型共用 250ms 时间预算，暂停时均不推进。
 
 ## 构建与已验证范围
 

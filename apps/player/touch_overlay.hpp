@@ -68,6 +68,9 @@ class TouchOverlay
             renderer_.reserve({vertices_.size(), indices_.size(), commands_.size(), 1});
         }
         std::size_t vertex_count = 0, index_count = 0, command_count = 0;
+        const auto emit_vertex = [&](float x, float y, const std::array<float, 4>& rgba) {
+            vertices_[vertex_count++] = {x, y, .5f, .5f, {rgba[0], rgba[1], rgba[2], rgba[3]}};
+        };
         for (std::size_t zone = 0; zone < regions.size(); ++zone)
         {
             const auto& shape = regions[zone];
@@ -81,19 +84,18 @@ class TouchOverlay
             {
                 fill_color[3] = .32f;
                 for (const auto v : shape.vertices)
-                    vertices_[vertex_count++] = {v.x, v.y, .5f, .5f, fill_color};
+                    emit_vertex(v.x, v.y, fill_color);
                 for (const auto i : shape.indices)
                     indices_[index_count++] = fill_base + i;
                 commands_[command_count++] = {TextureId{1}, fill_index,
                                               static_cast<std::uint32_t>(shape.indices.size())};
                 continue;
             }
-            vertices_[vertex_count++] = {region.center.x, region.center.y, .5f, .5f, fill_color};
+            emit_vertex(region.center.x, region.center.y, fill_color);
             for (std::size_t i = 0; i < kSegments; ++i)
             {
-                vertices_[vertex_count++] = {region.center.x + circle_[i].x * region.radius.x,
-                                             region.center.y + circle_[i].y * region.radius.y, .5f,
-                                             .5f, fill_color};
+                emit_vertex(region.center.x + circle_[i].x * region.radius.x,
+                            region.center.y + circle_[i].y * region.radius.y, fill_color);
                 for (const auto index :
                      {fill_base, fill_base + 1 + static_cast<std::uint32_t>(i),
                       fill_base + 1 + static_cast<std::uint32_t>((i + 1) % kSegments)})
@@ -110,8 +112,7 @@ class TouchOverlay
                 {
                     const float rx = std::max(0.0f, region.radius.x + border);
                     const float ry = std::max(0.0f, region.radius.y + border);
-                    vertices_[vertex_count++] = {region.center.x + p.x * rx,
-                                                 region.center.y + p.y * ry, .5f, .5f, color};
+                    emit_vertex(region.center.x + p.x * rx, region.center.y + p.y * ry, color);
                 }
                 const auto a = base + static_cast<std::uint32_t>(i * 2);
                 const auto b = base + static_cast<std::uint32_t>((i + 1) % kSegments * 2);

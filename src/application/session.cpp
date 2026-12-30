@@ -41,11 +41,10 @@ void fill_background_quad(RenderVertex* v, std::uint32_t* idx, int ow, int oh, i
     const auto du = static_cast<float>(ow / (iw * cover) * .5);
     const auto dv = static_cast<float>(oh / (ih * cover) * .5);
     const auto fw = static_cast<float>(ow), fh = static_cast<float>(oh);
-    const std::array<float, 4> color{1, 1, 1, alpha};
-    v[0] = RenderVertex{0, 0, .5f - du, .5f - dv, color};
-    v[1] = RenderVertex{fw, 0, .5f + du, .5f - dv, color};
-    v[2] = RenderVertex{fw, fh, .5f + du, .5f + dv, color};
-    v[3] = RenderVertex{0, fh, .5f - du, .5f + dv, color};
+    v[0] = RenderVertex{0, 0, .5f - du, .5f - dv, {1, 1, 1, alpha}};
+    v[1] = RenderVertex{fw, 0, .5f + du, .5f - dv, {1, 1, 1, alpha}};
+    v[2] = RenderVertex{fw, fh, .5f + du, .5f + dv, {1, 1, 1, alpha}};
+    v[3] = RenderVertex{0, fh, .5f - du, .5f + dv, {1, 1, 1, alpha}};
     idx[0] = base;
     idx[1] = base + 1;
     idx[2] = base + 2;

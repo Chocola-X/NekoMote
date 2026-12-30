@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -296,7 +297,8 @@ nekomote::render_gl::View from_c_view(nekomote_render_view v)
     return view;
 }
 
-/* ---- Field-by-field frame copy (C++ → C storage) ---- */
+// Only commands and mask definitions need translation. Geometry is already
+// stored in the public vertex and index types and is owned by the session.
 
 void copy_commands_to_c(std::vector<nekomote_draw_command>& dst,
                         std::span<const nekomote::DrawCommand> src)
@@ -313,26 +315,10 @@ void copy_commands_to_c(std::vector<nekomote_draw_command>& dst,
     }
 }
 
-void copy_frame_to_c(const nekomote::RenderFrame& f, std::vector<nekomote_vertex>& c_verts,
-                     std::vector<uint32_t>& c_indices, std::vector<nekomote_draw_command>& c_cmds,
-                     std::vector<nekomote_draw_command>& c_mask_cmds,
-                     std::vector<nekomote_mask_definition>& c_masks, nekomote_render_frame& out)
+void export_frame(const nekomote::RenderFrame& f, std::vector<nekomote_draw_command>& c_cmds,
+                  std::vector<nekomote_draw_command>& c_mask_cmds,
+                  std::vector<nekomote_mask_definition>& c_masks, nekomote_render_frame& out)
 {
-    c_verts.resize(f.vertices.size());
-    for (size_t i = 0; i < f.vertices.size(); ++i)
-    {
-        c_verts[i].x = f.vertices[i].x;
-        c_verts[i].y = f.vertices[i].y;
-        c_verts[i].u = f.vertices[i].u;
-        c_verts[i].v = f.vertices[i].v;
-        c_verts[i].color[0] = f.vertices[i].color[0];
-        c_verts[i].color[1] = f.vertices[i].color[1];
-        c_verts[i].color[2] = f.vertices[i].color[2];
-        c_verts[i].color[3] = f.vertices[i].color[3];
-    }
-
-    c_indices.assign(f.indices.begin(), f.indices.end());
-
     copy_commands_to_c(c_cmds, f.commands);
     copy_commands_to_c(c_mask_cmds, f.mask_commands);
 
@@ -344,10 +330,10 @@ void copy_frame_to_c(const nekomote::RenderFrame& f, std::vector<nekomote_vertex
         c_masks[i].command_count = f.masks[i].command_count;
     }
 
-    out.vertices = c_verts.data();
-    out.vertex_count = c_verts.size();
-    out.indices = c_indices.data();
-    out.index_count = c_indices.size();
+    out.vertices = f.vertices.data();
+    out.vertex_count = f.vertices.size();
+    out.indices = f.indices.data();
+    out.index_count = f.indices.size();
     out.commands = c_cmds.data();
     out.command_count = c_cmds.size();
     out.composition = to_c_composition(f.composition);
@@ -357,44 +343,25 @@ void copy_frame_to_c(const nekomote::RenderFrame& f, std::vector<nekomote_vertex
     out.mask_count = c_masks.size();
 }
 
-/* ---- Field-by-field frame copy (C → C++ storage) for renderer ---- */
-
-bool copy_frame_from_c(const nekomote_render_frame& c,
-                       std::vector<nekomote::RenderVertex>& cpp_verts,
-                       std::vector<uint32_t>& cpp_indices,
-                       std::vector<nekomote::DrawCommand>& cpp_cmds,
-                       std::vector<nekomote::DrawCommand>& cpp_mask_cmds,
-                       std::vector<nekomote::MaskDefinition>& cpp_masks,
-                       nekomote::ColorComposition& cpp_composition)
+// The renderer consumes geometry within prepare(). It owns any uploaded
+// data after that call. Commands and masks have different representations
+// and still require field-by-field conversion and enum checks.
+bool import_frame(const nekomote_render_frame& c, std::vector<nekomote::DrawCommand>& cpp_cmds,
+                  std::vector<nekomote::DrawCommand>& cpp_mask_cmds,
+                  std::vector<nekomote::MaskDefinition>& cpp_masks, nekomote::RenderFrame& frame)
 {
-    if (c.vertex_count > 0 && !c.vertices)
-        return false;
-    if (c.index_count > 0 && !c.indices)
-        return false;
-    if (c.command_count > 0 && !c.commands)
-        return false;
-    if (c.mask_command_count > 0 && !c.mask_commands)
-        return false;
-    if (c.mask_count > 0 && !c.masks)
-        return false;
-
-    cpp_verts.resize(c.vertex_count);
-    for (size_t i = 0; i < c.vertex_count; ++i)
+    const auto valid_range = [](const auto* data, std::size_t count)
     {
-        cpp_verts[i].x = c.vertices[i].x;
-        cpp_verts[i].y = c.vertices[i].y;
-        cpp_verts[i].u = c.vertices[i].u;
-        cpp_verts[i].v = c.vertices[i].v;
-        cpp_verts[i].color[0] = c.vertices[i].color[0];
-        cpp_verts[i].color[1] = c.vertices[i].color[1];
-        cpp_verts[i].color[2] = c.vertices[i].color[2];
-        cpp_verts[i].color[3] = c.vertices[i].color[3];
-    }
-
-    if (c.index_count)
-        cpp_indices.assign(c.indices, c.indices + c.index_count);
-    else
-        cpp_indices.clear();
+        constexpr auto max_bytes =
+            static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+        return !count || (data && count <= max_bytes / sizeof(*data));
+    };
+    if (!valid_range(c.vertices, c.vertex_count) || !valid_range(c.indices, c.index_count) ||
+        !valid_range(c.commands, c.command_count) ||
+        !valid_range(c.mask_commands, c.mask_command_count) ||
+        !valid_range(c.masks, c.mask_count) ||
+        !to_cpp_composition(c.composition, frame.composition))
+        return false;
 
     auto copy_cmds = [](std::vector<nekomote::DrawCommand>& dst, const nekomote_draw_command* src,
                         size_t n) -> bool
@@ -427,9 +394,11 @@ bool copy_frame_from_c(const nekomote_render_frame& c,
         cpp_masks[i].command_count = c.masks[i].command_count;
     }
 
-    if (!to_cpp_composition(c.composition, cpp_composition))
-        return false;
-
+    frame.vertices = {c.vertices, c.vertex_count};
+    frame.indices = {c.indices, c.index_count};
+    frame.commands = cpp_cmds;
+    frame.mask_commands = cpp_mask_cmds;
+    frame.masks = cpp_masks;
     return true;
 }
 
@@ -457,14 +426,13 @@ struct nekomote_program
 struct nekomote_session
 {
     std::unique_ptr<nekomote::application::SessionInstance> instance;
-    std::vector<nekomote_vertex> frame_vertices;
-    std::vector<uint32_t> frame_indices;
+
     std::vector<nekomote_draw_command> frame_commands;
     std::vector<nekomote_draw_command> frame_mask_commands;
     std::vector<nekomote_mask_definition> frame_masks;
     nekomote_render_frame frame{};
-    std::vector<nekomote_vertex> bg_vertices;
-    std::vector<uint32_t> bg_indices;
+    std::uint64_t frame_revision{};
+
     std::vector<nekomote_draw_command> bg_commands;
     std::vector<nekomote_draw_command> bg_mask_commands;
     std::vector<nekomote_mask_definition> bg_masks;
@@ -474,8 +442,7 @@ struct nekomote_session
 struct nekomote_renderer
 {
     std::unique_ptr<nekomote::render_gl::Renderer> renderer;
-    std::vector<nekomote::RenderVertex> prep_vertices;
-    std::vector<uint32_t> prep_indices;
+
     std::vector<nekomote::DrawCommand> prep_commands;
     std::vector<nekomote::DrawCommand> prep_mask_commands;
     std::vector<nekomote::MaskDefinition> prep_masks;
@@ -753,13 +720,10 @@ extern "C"
             s->instance =
                 std::make_unique<nekomote::application::SessionInstance>(*program->program, cfg);
             const auto capacity = program->program->playback().scene().frame_capacity();
-            s->frame_vertices.reserve(capacity.vertices);
-            s->frame_indices.reserve(capacity.indices);
             s->frame_commands.reserve(capacity.commands);
             s->frame_mask_commands.reserve(capacity.mask_commands);
             s->frame_masks.reserve(capacity.masks);
-            s->bg_vertices.reserve(8);
-            s->bg_indices.reserve(12);
+
             s->bg_commands.reserve(2);
             return s.release();
         }
@@ -956,23 +920,28 @@ extern "C"
             set_error(NEKOMOTE_ERROR_PLAYBACK, "prepare_frame failed");
             return to_c_error(st.error);
         }
+        const auto frame = session->instance->frame();
+        // A hit test can prepare a newer internal frame. Publish its
+        // metadata and borrowed storage together, or neither on failure.
+        if (frame.revision && frame.revision == session->frame_revision)
+            return NEKOMOTE_OK;
         session->frame = {};
+        session->frame_revision = 0;
         try
         {
-            auto frame = session->instance->frame();
-            copy_frame_to_c(frame, session->frame_vertices, session->frame_indices,
-                            session->frame_commands, session->frame_mask_commands,
-                            session->frame_masks, session->frame);
+            export_frame(frame, session->frame_commands, session->frame_mask_commands,
+                         session->frame_masks, session->frame);
+            session->frame_revision = frame.revision;
             return NEKOMOTE_OK;
         }
         catch (const std::bad_alloc&)
         {
-            set_error(NEKOMOTE_ERROR_OUT_OF_MEMORY, "frame copy allocation failed");
+            set_error(NEKOMOTE_ERROR_OUT_OF_MEMORY, "frame conversion allocation failed");
             return NEKOMOTE_ERROR_OUT_OF_MEMORY;
         }
         catch (...)
         {
-            set_error(NEKOMOTE_ERROR_FAULTED, "frame copy failed");
+            set_error(NEKOMOTE_ERROR_FAULTED, "frame conversion failed");
             return NEKOMOTE_ERROR_FAULTED;
         }
     }
@@ -991,8 +960,10 @@ extern "C"
     {
         if (!session || !session->instance)
             return nekomote_render_frame{};
-        return session->instance->frame().commands.empty() ? nekomote_render_frame{}
-                                                           : session->frame;
+        const auto current = session->instance->frame();
+        return current.commands.empty() || current.revision != session->frame_revision
+                   ? nekomote_render_frame{}
+                   : session->frame;
     }
 
     nekomote_reaction_phase nekomote_session_reaction_phase(const nekomote_session* session)
@@ -1094,8 +1065,7 @@ extern "C"
         try
         {
             auto frame = s->instance->background_frame();
-            copy_frame_to_c(frame, s->bg_vertices, s->bg_indices, s->bg_commands,
-                            s->bg_mask_commands, s->bg_masks, s->bg_frame);
+            export_frame(frame, s->bg_commands, s->bg_mask_commands, s->bg_masks, s->bg_frame);
             return s->bg_frame;
         }
         catch (const std::bad_alloc&)
@@ -1104,7 +1074,7 @@ extern "C"
         }
         catch (...)
         {
-            set_error(NEKOMOTE_ERROR_FAULTED, "background frame copy failed");
+            set_error(NEKOMOTE_ERROR_FAULTED, "background frame conversion failed");
         }
         return {};
     }
@@ -1156,8 +1126,6 @@ extern "C"
         }
         try
         {
-            renderer->prep_vertices.reserve(capacity.vertices);
-            renderer->prep_indices.reserve(capacity.indices);
             renderer->prep_commands.reserve(capacity.commands);
             renderer->prep_mask_commands.reserve(capacity.mask_commands);
             renderer->prep_masks.reserve(capacity.masks);
@@ -1250,22 +1218,14 @@ extern "C"
         renderer->frame_ready = false;
         try
         {
-            nekomote::ColorComposition composition;
-            if (!copy_frame_from_c(frame, renderer->prep_vertices, renderer->prep_indices,
-                                   renderer->prep_commands, renderer->prep_mask_commands,
-                                   renderer->prep_masks, composition))
+            nekomote::RenderFrame prepared;
+            if (!import_frame(frame, renderer->prep_commands, renderer->prep_mask_commands,
+                              renderer->prep_masks, prepared))
             {
                 set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid frame data or enum");
                 return NEKOMOTE_ERROR_INVALID_INPUT;
             }
-            nekomote::RenderFrame f;
-            f.vertices = renderer->prep_vertices;
-            f.indices = renderer->prep_indices;
-            f.commands = renderer->prep_commands;
-            f.composition = composition;
-            f.mask_commands = renderer->prep_mask_commands;
-            f.masks = renderer->prep_masks;
-            renderer->renderer->prepare(f);
+            renderer->renderer->prepare(prepared);
             renderer->frame_ready = true;
             return NEKOMOTE_OK;
         }

@@ -1084,7 +1084,16 @@ TEST_CASE("C renderer validates real handles and cannot reuse failed frames", "[
     REQUIRE(nekomote_last_error() == NEKOMOTE_ERROR_OUT_OF_MEMORY);
     REQUIRE(nekomote_error_message());
     REQUIRE(nekomote_renderer_reserve(renderer, {4, 6, 1, 1, 0, 0}) == NEKOMOTE_OK);
-    REQUIRE(nekomote_renderer_prepare(renderer, frame) == NEKOMOTE_OK);
+    // The host may overwrite both arrays immediately after prepare. The
+    // render below must still cover the centre of the target in red.
+    auto scratch_vertices = vertices;
+    auto scratch_indices = kIndices;
+    auto scratch = frame;
+    scratch.vertices = scratch_vertices.data();
+    scratch.indices = scratch_indices.data();
+    REQUIRE(nekomote_renderer_prepare(renderer, scratch) == NEKOMOTE_OK);
+    scratch_vertices.fill({});
+    scratch_indices.fill(0);
     nekomote_render_view view{};
     view.scale = view.alpha = 1;
     const nekomote_render_target target{output.framebuffer, 64, 64};
@@ -1098,7 +1107,7 @@ TEST_CASE("C renderer validates real handles and cannot reuse failed frames", "[
     REQUIRE(nekomote_renderer_render(renderer, target, view, NEKOMOTE_TARGET_CLEAR) == NEKOMOTE_OK);
     render_gl::Renderer inspector(glfwGetProcAddress);
     REQUIRE(pixel(inspector.capture({output.framebuffer, 64, 64}), 32, 32) == red);
-    for (const auto invalid : {0, 1, 2, 3})
+    for (const auto invalid : {0, 1, 2, 3, 4, 5, 6})
     {
         auto bad = frame;
         auto bad_command = command;
@@ -1109,8 +1118,14 @@ TEST_CASE("C renderer validates real handles and cannot reuse failed frames", "[
             bad_command.protection = static_cast<nekomote_color_protection>(999);
         else if (invalid == 2)
             bad.composition = static_cast<nekomote_color_composition>(999);
-        else
+        else if (invalid == 3)
             bad.vertices = nullptr;
+        else if (invalid == 4)
+            bad.vertex_count = std::numeric_limits<std::size_t>::max();
+        else if (invalid == 5)
+            bad.index_count = std::numeric_limits<std::size_t>::max();
+        else
+            bad.command_count = std::numeric_limits<std::size_t>::max();
         REQUIRE(nekomote_renderer_prepare(renderer, bad) == NEKOMOTE_ERROR_INVALID_INPUT);
         glBindFramebuffer(GL_FRAMEBUFFER, output.framebuffer);
         glClearColor(1, 1, 1, 1);

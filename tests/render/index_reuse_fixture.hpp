@@ -14,8 +14,14 @@ namespace nekomote::test
 template <typename Draw, typename Prepare, typename Reserve>
 void check_index_reuse(Draw draw, Prepare prepare, Reserve reserve)
 {
-    std::array<RenderVertex, 8> vertices{
-        {{0, 0}, {24, 0}, {24, 64}, {0, 64}, {40, 0}, {64, 0}, {64, 64}, {40, 64}}};
+    std::array<RenderVertex, 8> vertices{{{0, 0, 0, 0, {1, 1, 1, 1}},
+                                          {24, 0, 0, 0, {1, 1, 1, 1}},
+                                          {24, 64, 0, 0, {1, 1, 1, 1}},
+                                          {0, 64, 0, 0, {1, 1, 1, 1}},
+                                          {40, 0, 0, 0, {1, 1, 1, 1}},
+                                          {64, 0, 0, 0, {1, 1, 1, 1}},
+                                          {64, 64, 0, 0, {1, 1, 1, 1}},
+                                          {40, 64, 0, 0, {1, 1, 1, 1}}}};
     std::array<std::uint32_t, 6> indices{0, 1, 2, 0, 2, 3};
     std::array<DrawCommand, 1> commands{{{TextureId{1}, 0, 6}}};
     RenderFrame frame{vertices, indices, commands};

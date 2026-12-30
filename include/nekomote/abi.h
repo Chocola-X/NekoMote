@@ -36,6 +36,7 @@
 #ifndef NEKOMOTE_ABI_H
 #define NEKOMOTE_ABI_H
 
+#include <nekomote/render_vertex.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -184,12 +185,6 @@ extern "C"
     /* Render protocol (C view of RenderFrame)                             */
     /* ------------------------------------------------------------------ */
 
-    typedef struct
-    {
-        float x, y, u, v;
-        float color[4];
-    } nekomote_vertex;
-
     typedef int32_t nekomote_blend_mode;
     enum
     {
@@ -327,6 +322,8 @@ extern "C"
     nekomote_error nekomote_session_prepare_frame(nekomote_session* session);
     nekomote_error nekomote_session_reset(nekomote_session* session);
 
+    /* Returns only a frame published by session_prepare_frame. Internal
+     * geometry updates for hit testing do not publish a new C frame. */
     nekomote_render_frame nekomote_session_frame(const nekomote_session* session);
     nekomote_reaction_phase nekomote_session_reaction_phase(const nekomote_session* session);
     uint32_t nekomote_session_active_reaction(const nekomote_session* session);
@@ -397,8 +394,10 @@ extern "C"
     nekomote_error nekomote_renderer_upload_texture(nekomote_renderer* renderer, uint32_t id,
                                                     int width, int height, const uint8_t* pixels,
                                                     size_t pixel_bytes);
-    /* prepare failure invalidates the frame. render then fails without drawing
-     * until a later successful prepare; previously prepared pixels are not reused. */
+    /* prepare borrows the frame arrays only for the duration of the call.
+     * A failure invalidates the previous frame until another prepare succeeds.
+     * For grouped composition, call resize_output after preparing the first
+     * such frame, and again when the target dimensions change. */
     nekomote_error nekomote_renderer_prepare(nekomote_renderer* renderer,
                                              nekomote_render_frame frame);
     nekomote_error nekomote_renderer_resize_output(nekomote_renderer* renderer, int width,

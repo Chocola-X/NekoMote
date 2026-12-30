@@ -68,7 +68,12 @@ struct Fixture
              {{"model", "synthetic"},
               {"idle_timeline", "idle"},
               {"talk_max", 5},
-              {"interaction", {{"eye", nullptr}, {"regions", nlohmann::json::array()}}},
+              {"interaction",
+               {{"eye", nullptr},
+                {"regions", nlohmann::json::array({{{"name", "torso"},
+                                                    {"center", {0, 0}},
+                                                    {"radius", {25, 25}},
+                                                    {"follow", {"base"}}}})}}},
               {"reactions", nlohmann::json::array()}}}};
         {
             std::ofstream out(path / "session.nks.json");
@@ -89,6 +94,36 @@ struct Fixture
     }
 };
 } // namespace
+
+TEST_CASE("C frame metadata and geometry are published together after a hit test", "[abi]")
+{
+    Fixture fixture;
+    const std::unique_ptr<nekomote_session, decltype(&nekomote_session_destroy)> session(
+        nekomote_session_create(fixture.program.get(),
+                                {1, NEKOMOTE_POINTER_LOCAL_SURFACE, NEKOMOTE_AUDIO_DISABLED}),
+        nekomote_session_destroy);
+    auto* s = session.get();
+    REQUIRE(s);
+    REQUIRE(nekomote_session_start(s) == NEKOMOTE_OK);
+    REQUIRE(nekomote_session_prepare_frame(s) == NEKOMOTE_OK);
+    const auto first = nekomote_session_frame(s);
+    REQUIRE(first.vertex_count > 0);
+    const float x = first.vertices[0].x;
+    REQUIRE(nekomote_session_set_origin(s, 16, 0) == NEKOMOTE_OK);
+    // A miss on a moving region still prepares geometry inside the session.
+    REQUIRE(nekomote_session_touch(s, 1000, 1000) == NEKOMOTE_OK);
+    REQUIRE(nekomote_session_frame(s).command_count == 0);
+    for (int i = 0; i < 2; ++i)
+    {
+        REQUIRE(nekomote_session_prepare_frame(s) == NEKOMOTE_OK);
+        const auto frame = nekomote_session_frame(s);
+        REQUIRE(frame.command_count > 0);
+        REQUIRE(frame.vertex_count > 0);
+        REQUIRE(frame.vertices[0].x == x + 16);
+        REQUIRE(frame.index_count > 0);
+        REQUIRE(frame.indices[0] < frame.vertex_count);
+    }
+}
 
 TEST_CASE("CPU ABI rejects invalid values on live synthetic sessions", "[abi]")
 {

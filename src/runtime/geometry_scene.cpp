@@ -2120,7 +2120,10 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         instance.indices.clear();
         instance.frame_grids.clear();
     }
-    instance.vertices.resize(vertex_count);
+    // Model vertices carry opacity only. Initialize their constant white
+    // tint on growth, including slots recreated after the topology shrinks.
+    constexpr RenderVertex white{0, 0, 0, 0, {1, 1, 1, 1}};
+    instance.vertices.resize(vertex_count, white);
     std::uint32_t first_index = 0, base = 0;
     std::size_t primitive_index = 0;
     for (auto& p : instance.primitives)
@@ -2179,7 +2182,7 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                     const auto point = Rigid ? position : instance.deform(p.node, position);
                     vertex.x = point.x;
                     vertex.y = point.y;
-                    vertex.color = {1, 1, 1, p.opacity};
+                    vertex.color[3] = p.opacity;
                     if (!reuse_uv)
                     {
                         vertex.u = (r.left + mesh->uv[2 * i] * r.width) * inv_tex_w;
@@ -2266,7 +2269,7 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                     instance.vertices[base + static_cast<std::uint32_t>(y * (nx + 1) + x)];
                 vertex.x = point.x;
                 vertex.y = point.y;
-                vertex.color = {1, 1, 1, p.opacity};
+                vertex.color[3] = p.opacity;
                 if (!reuse_uv)
                 {
                     // Atlas coordinates use the original local grid ratios in

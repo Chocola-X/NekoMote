@@ -2,19 +2,15 @@
 
 #include <nekomote/types.hpp>
 
-#include <array>
+#include <nekomote/render_vertex.h>
+
 #include <cstdint>
 #include <memory>
 #include <span>
 
 namespace nekomote
 {
-// Pixel/model XY with Y down; top-left normalized UV; straight colour/opacity.
-struct RenderVertex
-{
-    float x{0}, y{0}, u{0}, v{0};
-    std::array<float, 4> color{1, 1, 1, 1};
-};
+using RenderVertex = nekomote_vertex;
 enum class BlendMode
 {
     Over,

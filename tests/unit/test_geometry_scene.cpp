@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <new>
@@ -475,7 +476,7 @@ TEST_CASE("Geometry key intervals follow jumps reversals and inactive boundaries
             REQUIRE(a.y == b.y);
             REQUIRE(a.u == b.u);
             REQUIRE(a.v == b.v);
-            REQUIRE(a.color == b.color);
+            REQUIRE(std::equal(std::begin(a.color), std::end(a.color), std::begin(b.color)));
         }
         for (std::size_t i = 0; i < actual.commands.size(); ++i)
             REQUIRE(actual.commands[i].texture == expected.commands[i].texture);
@@ -906,7 +907,8 @@ TEST_CASE("Geometry topology survives repeated builds and resource and visibilit
             const auto& a = actual.vertices[i];
             const auto& b = expected.vertices[i];
             REQUIRE(std::array{a.x, a.y, a.u, a.v} == std::array{b.x, b.y, b.u, b.v});
-            REQUIRE(a.color == b.color);
+            REQUIRE(std::array{a.color[0], a.color[1], a.color[2]} == std::array{1.0f, 1.0f, 1.0f});
+            REQUIRE(a.color[3] == b.color[3]);
         }
         if (value == 0)
             initial.assign(actual.indices.begin(), actual.indices.end());
