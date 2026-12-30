@@ -71,22 +71,27 @@ int main(int argc, char** argv)
         window.show();
         wait(2500);
         require(item.status() == 1 && item.queryRenderedFrames() > 3, "wallpaper did not load");
-        const auto assert_stopped = [&]
+        const auto assert_stopped = [&](const char* phase)
         {
             const auto before = item.queryRenderedFrames();
             wait(1200);
-            require(item.queryRenderedFrames() == before, "frames continued while suspended");
+            const auto after = item.queryRenderedFrames();
+            if (after != before)
+            {
+                std::fprintf(stderr, "%s: rendered frames %u -> %u\n", phase, before, after);
+                throw std::runtime_error("frames continued while suspended");
+            }
         };
         control("lock");
         wait(1600);
-        assert_stopped();
+        assert_stopped("lock");
         control("unlock");
         const auto locked_frames = item.queryRenderedFrames();
         wait(1600);
         require(item.queryRenderedFrames() > locked_frames + 3, "unlock did not resume");
         control("sleep");
         wait(1600);
-        assert_stopped();
+        assert_stopped("sleep");
         item.setPauseOnSessionEvents(false);
         const auto asleep_frames = item.queryRenderedFrames();
         wait(500);
@@ -98,7 +103,7 @@ int main(int argc, char** argv)
         require(item.queryRenderedFrames() > disabled_frames + 3, "disabled pause blocked lock");
         item.setPauseOnSessionEvents(true);
         wait(2500);
-        assert_stopped(); // Re-enabling must query a lock that is already active.
+        assert_stopped("session monitoring re-enabled while locked");
         control("unlock");
         wait(1600);
         // Host resume must preserve a user's separate pause preference.
@@ -107,7 +112,7 @@ int main(int argc, char** argv)
         wait(1500);
         control("unlock");
         wait(1500);
-        assert_stopped();
+        assert_stopped("user pause after unlock");
         item.setPaused(false);
         wait(500);
         const auto resumed = item.queryRenderedFrames();
@@ -119,7 +124,7 @@ int main(int argc, char** argv)
         wait(1500);
         control("unlock");
         wait(1500);
-        assert_stopped(); // Unlock alone cannot resume a hidden host.
+        assert_stopped("hidden window after unlock");
         const auto hidden_frames = item.queryRenderedFrames();
         window.show();
         wait(1500);

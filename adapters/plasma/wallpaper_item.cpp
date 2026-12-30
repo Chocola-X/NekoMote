@@ -445,7 +445,12 @@ void NekoWallpaperItem::configure_session_monitor()
     if (pause_on_session_events_)
     {
         if (!session_monitor_)
+        {
             session_monitor_ = std::make_unique<nekomote::host_session::Monitor>();
+            // Start the asynchronous owner lookup now. An existing lock emits
+            // no new signal, and querying its state takes another round trip.
+            set_session_unavailable(session_monitor_->poll());
+        }
         session_timer_->start();
     }
     else
