@@ -1,5 +1,4 @@
 #include "wallpaper_item.hpp"
-#include "kwin_pointer.hpp"
 
 #include <nekomote/host_session/display_context.hpp>
 
@@ -21,6 +20,7 @@
 #include <cstdio>
 #include <utility>
 
+#include "kwin_pointer.hpp"
 #include "qt_input.hpp"
 
 namespace nekomote::plasma
@@ -124,8 +124,8 @@ NekoWallpaperItem::NekoWallpaperItem(QQuickItem* parent) : WallpaperItemBase(par
 
 NekoWallpaperItem::~NekoWallpaperItem()
 {
-    if (kwin_pointer_)
-        kwin_pointer_->unsubscribe();
+    if (auto* bridge = kwin_pointer_.data())
+        bridge->unsubscribe();
     stop_timer();
     if (host_window_)
         host_window_->removeEventFilter(this);
@@ -588,14 +588,19 @@ void NekoWallpaperItem::sync_kwin_pointer()
         if (!kwin_pointer_)
         {
             auto* application = QCoreApplication::instance();
-            auto* bridge = application->findChild<KWinPointer*>(QString(), Qt::FindDirectChildrenOnly);
-            kwin_pointer_ = bridge ? bridge : new KWinPointer(application);
-            kwin_pointer_->subscribe();
+            if (!application)
+                return;
+            auto* bridge =
+                application->findChild<KWinPointer*>(QString(), Qt::FindDirectChildrenOnly);
+            if (!bridge)
+                bridge = new KWinPointer(application);
+            kwin_pointer_ = bridge;
+            bridge->subscribe();
         }
     }
-    else if (kwin_pointer_)
+    else if (auto* bridge = kwin_pointer_.data())
     {
-        kwin_pointer_->unsubscribe();
+        bridge->unsubscribe();
         kwin_pointer_.clear();
     }
 }
@@ -606,20 +611,28 @@ void NekoWallpaperItem::sample_global_gaze()
         return;
     if (native_x11_platform_)
     {
-        if (!x11_cursor_)
+        auto* sampler = x11_cursor_.data();
+        if (!sampler)
         {
             auto* application = QCoreApplication::instance();
-            auto* sampler =
+            if (!application)
+            {
+                global_gaze_.reset();
+                return;
+            }
+            sampler =
                 application->findChild<X11CursorSampler*>(QString(), Qt::FindDirectChildrenOnly);
-            x11_cursor_ = sampler ? sampler : new X11CursorSampler(application);
+            if (!sampler)
+                sampler = new X11CursorSampler(application);
+            x11_cursor_ = sampler;
         }
-        global_gaze_ = mapFromGlobal(x11_cursor_->position());
+        global_gaze_ = mapFromGlobal(sampler->position());
     }
     else
     {
         auto pointer = compositor_pointer_;
-        if (!pointer && kwin_pointer_)
-            pointer = kwin_pointer_->position();
+        if (auto* bridge = kwin_pointer_.data(); !pointer && bridge)
+            pointer = bridge->position();
         global_gaze_ = pointer ? std::optional<QPointF>{mapFromGlobal(*pointer)} : std::nullopt;
     }
 }
