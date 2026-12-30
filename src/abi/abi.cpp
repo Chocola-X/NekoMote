@@ -1657,6 +1657,11 @@ extern "C"
         return wallpaper_call([&] { return wp->instance->set_paused(paused != 0); });
     }
 
+    double nekomote_wallpaper_seconds_until_update(const nekomote_wallpaper* wp)
+    {
+        return wp && wp->instance ? wp->instance->seconds_until_update() : 0;
+    }
+
     int nekomote_wallpaper_needs_render(const nekomote_wallpaper* wp)
     {
         return wp && wp->instance && wp->instance->needs_render() ? 1 : 0;

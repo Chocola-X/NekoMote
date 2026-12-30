@@ -122,17 +122,21 @@ TEST_CASE("Controller reports the last background fade step between two model ti
     REQUIRE(revision != 0);
 
     constexpr double step = 1.0 / 240;
+    REQUIRE(controller.seconds_until_update() == Catch::Approx(4 * step));
     const nekomote::TextureId first{1}, second{2};
     controller.confirm_background(-1, {}, first, 2, 2, 0);
     controller.confirm_background(-1, first, second, 2, 2, 2 * step);
     REQUIRE(controller.advance(step));
     REQUIRE(session->background_frame().commands.size() == 2);
+    REQUIRE(controller.seconds_until_update() == 0);
     REQUIRE(controller.advance(step));
     const auto final = session->background_frame();
     REQUIRE(final.commands.size() == 1);
     REQUIRE(final.commands.front().texture == second);
     REQUIRE(session->frame().revision == revision);
+    REQUIRE(controller.seconds_until_update() == Catch::Approx(2 * step));
     REQUIRE_FALSE(controller.advance(step));
+    REQUIRE(controller.seconds_until_update() == Catch::Approx(step));
     REQUIRE(controller.advance(step));
     REQUIRE(session->frame().revision == 0);
     REQUIRE(controller.last_error());

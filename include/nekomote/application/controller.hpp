@@ -154,6 +154,9 @@ class WallpaperController
     // True when this step needs a model or transition redraw. Callers also
     // track target, input, UI and resource changes, and check last_error().
     bool advance(double elapsed_seconds);
+    // A timer can skip requests earlier than the next model tick only when
+    // the other clocks and the resource state have nothing to present.
+    double seconds_until_update() const noexcept;
     void prepare_frame();
 
     // === Fit ===

@@ -452,6 +452,13 @@ RenderFrame PlaybackInstance::frame() const noexcept
 {
     return impl_->frame_ready && !impl_->faulted ? impl_->geometry.frame() : RenderFrame{};
 }
+double PlaybackInstance::seconds_until_tick() const noexcept
+{
+    const auto& data = *impl_;
+    if (data.state != PlaybackState::Running || data.faulted)
+        return 0;
+    return std::max(0.0, 1.0 / kAuthorHz - data.accumulator);
+}
 std::uint64_t PlaybackInstance::tick_count() const noexcept
 {
     return impl_->ticks;

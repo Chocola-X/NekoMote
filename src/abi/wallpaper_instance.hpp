@@ -85,6 +85,10 @@ class WallpaperInstance
     {
         return presentation_dirty_;
     }
+    [[nodiscard]] double seconds_until_update() const noexcept
+    {
+        return presentation_dirty_ ? 0 : controller_.seconds_until_update();
+    }
 
     nekomote_error pointer_move(double x, double y,
                                 application::WallpaperController::PointerTime now);

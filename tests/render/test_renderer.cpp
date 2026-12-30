@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1507,10 +1508,16 @@ TEST_CASE("Wallpaper ABI initializes the background and UI with early or late ou
             REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
             REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), 0) == NEKOMOTE_OK);
             REQUIRE_FALSE(nekomote_wallpaper_needs_render(wallpaper.get()));
+            REQUIRE(nekomote_wallpaper_seconds_until_update(nullptr) == 0);
+            const auto wait = nekomote_wallpaper_seconds_until_update(wallpaper.get());
+            REQUIRE(std::abs(wait - 1.0 / 60) < 1e-8);
             REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 120) == NEKOMOTE_OK);
             REQUIRE_FALSE(nekomote_wallpaper_needs_render(wallpaper.get()));
-            REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 120) == NEKOMOTE_OK);
+            const auto remaining = nekomote_wallpaper_seconds_until_update(wallpaper.get());
+            REQUIRE(std::abs(remaining - 1.0 / 120) < 1e-8);
+            REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), remaining) == NEKOMOTE_OK);
             REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()));
+            REQUIRE(nekomote_wallpaper_seconds_until_update(wallpaper.get()) == 0);
             REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
             REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), 0) == NEKOMOTE_OK);
             REQUIRE_FALSE(nekomote_wallpaper_needs_render(wallpaper.get()));
@@ -1525,6 +1532,7 @@ TEST_CASE("Wallpaper ABI initializes the background and UI with early or late ou
         };
         draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 0);
+        REQUIRE(nekomote_wallpaper_seconds_until_update(wallpaper.get()) == 0);
         REQUIRE(nekomote_wallpaper_set_ui_open(wallpaper.get(), 1) == NEKOMOTE_OK);
         draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 1);

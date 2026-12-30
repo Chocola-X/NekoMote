@@ -69,6 +69,21 @@ NekoWallpaperItem::NekoWallpaperItem(QQuickItem* parent) : WallpaperItemBase(par
             [this]
             {
                 start_timer();
+                // Keep the regular timer running and allow one interval for
+                // the scene graph to pick up a request. Never defer input or
+                // the frameSwapped chain used by unlimited playback.
+                const auto due = state_->next_update_ns.load(std::memory_order_relaxed);
+                if (due && timer_->isActive() && !input_count_ && !state_->config_dirty)
+                {
+                    using namespace std::chrono;
+                    const auto next = steady_clock::now() + milliseconds(timer_->interval());
+                    if (duration_cast<nanoseconds>(next.time_since_epoch()).count() < due)
+                    {
+                        // Keep global pointer sampling on the same schedule.
+                        sample_global_gaze();
+                        return;
+                    }
+                }
                 request_playback_frame();
             });
     connect(this, &QQuickItem::visibleChanged, this, &NekoWallpaperItem::refresh_playback);

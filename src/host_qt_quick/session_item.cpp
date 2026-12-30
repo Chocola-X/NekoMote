@@ -359,6 +359,17 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
             if (fps_limit < 0)
                 throw std::runtime_error("query wallpaper frame limit");
             state_->fps_limit.store(fps_limit, std::memory_order_release);
+            using namespace std::chrono;
+            std::int64_t next = 0;
+            if (fps_limit > 0 && !paused_ && !deterministic_ && !notify_frames_)
+            {
+                const double delay =
+                    nekomote_wallpaper_seconds_until_update(state_->wallpaper.get());
+                if (delay > 0)
+                    next = duration_cast<nanoseconds>(now.time_since_epoch()).count() +
+                           duration_cast<nanoseconds>(duration<double>(delay)).count();
+            }
+            state_->next_update_ns.store(next, std::memory_order_relaxed);
             if (trace_frames_ > 0)
             {
                 --trace_frames_;

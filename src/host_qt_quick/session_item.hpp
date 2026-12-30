@@ -57,6 +57,8 @@ struct WallpaperState
     std::atomic<unsigned> rendered_frames{0};
     std::atomic<unsigned> fixed_steps_executed{0};
     std::atomic<int> fps_limit{60};
+    // Steady clock deadline for automatic timer requests only.
+    std::atomic<std::int64_t> next_update_ns{0};
     // Opt-in host diagnostics; input count is owned by the GUI thread.
     bool profile{false};
     unsigned profile_inputs{0};

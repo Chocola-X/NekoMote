@@ -709,6 +709,15 @@ bool WallpaperController::advance(double elapsed_seconds)
     return transition || (current_instance_ && !current_instance_->frame().revision);
 }
 
+double WallpaperController::seconds_until_update() const noexcept
+{
+    if (!current_instance_ || !last_error_ || paused_ || minimized_ || output_unavailable_ ||
+        switch_state_ != SwitchState::Idle || need_bg_switch_ || need_bg_clear_ ||
+        current_instance_->background_fading() || config_.show_fps)
+        return 0;
+    return current_instance_->playback().seconds_until_tick();
+}
+
 void WallpaperController::prepare_frame()
 {
     if (current_instance_)

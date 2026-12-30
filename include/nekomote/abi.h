@@ -566,6 +566,12 @@ extern "C"
      * advance schedule. Paused hosts must still poll asynchronous loads and
      * service input/output and WSI retries. NULL returns zero. */
     int nekomote_wallpaper_needs_render(const nekomote_wallpaper* wp);
+    /* Optional hint after a successful frame on the serial owner thread.
+     * Seconds from the last advance to the next automatic update. Zero for
+     * NULL, dirty, paused or uncertain state. A retained output can omit
+     * early timer requests. Account for the full elapsed time on the next
+     * advance. Input, invalidation and presentation retries take priority. */
+    double nekomote_wallpaper_seconds_until_update(const nekomote_wallpaper* wp);
     /* Host output availability (0/1), separate from user pause. When unavailable,
      * the shared controller pauses playback/audio without replacing user policy.
      * Advance once with dt=0 to flush audio commands before suspending dispatch;
