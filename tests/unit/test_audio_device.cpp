@@ -131,6 +131,8 @@ TEST_CASE("Audio event waits preserve playback, pause clocks and worker teardown
     auto& clip = decoded.front();
     clip.samples.assign(16000, .25f);
     std::fill(clip.samples.begin() + 8000, clip.samples.end(), .5f);
+    std::fill(clip.samples.begin() + 30 * nekomote::model::kAudioRmsFrames, clip.samples.end(),
+              .75f);
     clip.rms.clear();
     const auto block_size = nekomote::model::kAudioRmsFrames;
     for (std::size_t first = 0; first < clip.samples.size(); first += block_size)
@@ -156,21 +158,23 @@ TEST_CASE("Audio event waits preserve playback, pause clocks and worker teardown
         INFO(snapshot.error);
         REQUIRE(snapshot.state == expected);
     };
-    const auto await_rms = [&]
+    const auto await_rms =
+        [&](float expected, std::chrono::seconds timeout = std::chrono::seconds{1})
     {
-        const auto deadline = Clock::now() + std::chrono::seconds(1);
-        while (device->snapshot().rms == 0.0f && Clock::now() < deadline)
+        const auto deadline = Clock::now() + timeout;
+        while (device->snapshot().rms != expected && Clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         REQUIRE(device->snapshot().state == DeviceState::Playing);
-        REQUIRE(device->snapshot().rms == .25f);
+        REQUIRE(device->snapshot().rms == expected);
     };
-    const auto submit = [&](AudioCommandKind kind)
-    { REQUIRE(device->submit({kind, nekomote::AudioClipId{1}})); };
+    const auto submit = [&](AudioCommandKind kind) {
+        REQUIRE(device->submit({kind, nekomote::AudioClipId{1}}));
+    };
     await_state(DeviceState::Ready);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     submit(AudioCommandKind::Play);
     await_state(DeviceState::Playing);
-    await_rms();
+    await_rms(.25f);
     submit(AudioCommandKind::Pause);
     await_state(DeviceState::Paused);
     // Wall time crosses the first RMS segment; the paused playback clock must
@@ -179,7 +183,10 @@ TEST_CASE("Audio event waits preserve playback, pause clocks and worker teardown
     REQUIRE(device->snapshot().rms == 0.0f);
     submit(AudioCommandKind::Resume);
     await_state(DeviceState::Playing);
-    await_rms();
+    await_rms(.25f);
+    await_rms(.5f, std::chrono::seconds{5});
+    // Advance through the final PCM block, even with no more writes due.
+    await_rms(.75f, std::chrono::seconds{2});
     await_state(DeviceState::Ready); // Natural completion still retires the stream.
     REQUIRE(device->snapshot().rms == 0.0f);
     for (int i = 0; i < 20; ++i)
@@ -243,8 +250,9 @@ TEST_CASE("Audio failures recover without replaying offline voices",
         INFO(device->snapshot().error);
         REQUIRE(device->snapshot().state == expected);
     };
-    const auto send = [&](AudioCommandKind kind)
-    { return device->submit({kind, nekomote::AudioClipId{1}}); };
+    const auto send = [&](AudioCommandKind kind) {
+        return device->submit({kind, nekomote::AudioClipId{1}});
+    };
     await_state(DeviceState::Failed);
     REQUIRE(device->snapshot().rms == 0.0f);
     REQUIRE_FALSE(send(AudioCommandKind::Play));

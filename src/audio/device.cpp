@@ -1,5 +1,6 @@
 #include <nekomote/audio/device.hpp>
 
+#include <poll.h>
 #include <pulse/pulseaudio.h>
 
 #include <algorithm>
@@ -18,6 +19,10 @@ namespace nekomote::audio
 namespace
 {
 constexpr std::size_t kCommands = 32;
+constexpr int kUntilEvent = -1;
+constexpr int kInitialClockRetryMs = 4;
+constexpr int kConnectionCheckMs = 100;
+constexpr std::uint32_t kRefillsPerSecond = 25;
 void release(pa_operation* operation) noexcept
 {
     if (operation)
@@ -43,7 +48,6 @@ struct Device::Impl
     std::atomic<float> rms{0};
     std::atomic<float> volume{1.0f};
     std::atomic<int> error{0};
-    std::atomic<std::uint32_t> underruns{0};
     std::thread worker;
     // Immutable endpoint after construction; the producer only calls wakeup.
     // Its RAII lifetime extends past worker join, including failed connections.
@@ -55,6 +59,7 @@ struct Device::Impl
     std::size_t sample_offset{0};
     bool paused{false}, stream_paused{false};
     bool connected_once{false};
+    int wait_ms{kUntilEvent};
     explicit Impl(std::shared_ptr<const model::AudioBank> data) : clips(std::move(data))
     {
         if (!clips)
@@ -106,7 +111,6 @@ struct Device::Impl
         if (stream)
         {
             pa_stream_set_write_callback(stream, nullptr, nullptr);
-            pa_stream_set_underflow_callback(stream, nullptr, nullptr);
             pa_stream_disconnect(stream);
             pa_stream_unref(stream);
             stream = nullptr;
@@ -158,10 +162,6 @@ struct Device::Impl
     {
         static_cast<Impl*>(userdata)->write_pcm(bytes);
     }
-    static void underflow(pa_stream*, void* userdata) noexcept
-    {
-        static_cast<Impl*>(userdata)->underruns.fetch_add(1, std::memory_order_relaxed);
-    }
     void command(application::AudioCommand value) noexcept
     {
         using application::AudioCommandKind;
@@ -183,16 +183,15 @@ struct Device::Impl
                 return;
             }
             pa_stream_set_write_callback(stream, requested, this);
-            pa_stream_set_underflow_callback(stream, underflow, this);
-            // 200 ms target buffer (was 40 ms). The worker polls every ~4 ms,
-            // so 200 ms leaves ~196 ms of scheduling slack — enough to survive
-            // desktop jitter without underrun. prebuf=0 avoids deadlock on short
-            // clips. Server timing includes sink latency; lip RMS follows
-            // pa_stream_get_time, never wall time.
+            // Keep the 200 ms target and 400 ms limit. Asking for at least
+            // 40 ms of PCM per refill avoids waking for every lip-sync bin
+            // on high-rate streams. Small clips can still end on a partial bin.
             const auto frame_bytes = clip->channels * sizeof(float);
             const auto length = static_cast<std::uint32_t>(clip->sample_rate * frame_bytes / 5);
+            const auto minimum_frames =
+                std::max(model::kAudioRmsFrames, clip->sample_rate / kRefillsPerSecond);
             const pa_buffer_attr attr{length * 2, length, 0,
-                                      static_cast<std::uint32_t>(512 * frame_bytes), 0};
+                                      static_cast<std::uint32_t>(minimum_frames * frame_bytes), 0};
             const auto flags = static_cast<pa_stream_flags_t>(
                 PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_INTERPOLATE_TIMING |
                 PA_STREAM_ADJUST_LATENCY | (paused ? PA_STREAM_START_CORKED : PA_STREAM_NOFLAGS));
@@ -231,18 +230,20 @@ struct Device::Impl
         if (stream == self.stream && !success)
             self.fail(pa_context_errno(self.context));
     }
-    void observe() noexcept
+    // Delay until the next lip-sync sample, in ms. The server and commands may
+    // wake the loop earlier. A stopped or paused stream needs no timer.
+    int observe() noexcept
     {
         if (!stream || !clip)
-            return;
+            return kUntilEvent;
         const auto stream_state = pa_stream_get_state(stream);
         if (stream_state == PA_STREAM_FAILED || stream_state == PA_STREAM_TERMINATED)
         {
             fail(pa_context_errno(context));
-            return;
+            return kUntilEvent;
         }
         if (stream_state != PA_STREAM_READY)
-            return;
+            return kUntilEvent;
         // Pause commands can arrive while a stream is still connecting.
         if (stream_paused != paused)
         {
@@ -253,25 +254,43 @@ struct Device::Impl
             stream_paused = paused;
         }
         if (paused)
-            return;
+            return kUntilEvent;
         const auto writable = pa_stream_writable_size(stream);
         if (writable != static_cast<std::size_t>(-1))
             write_pcm(writable);
         if (state.load(std::memory_order_relaxed) == DeviceState::Failed)
-            return;
+            return kUntilEvent;
         pa_usec_t usec = 0;
         if (pa_stream_get_time(stream, &usec) != 0)
-            return;
+            return kInitialClockRetryMs;
         const auto frame =
             static_cast<std::uint64_t>(static_cast<double>(usec) * clip->sample_rate / 1000000);
         if (frame >= clip->samples.size() / clip->channels)
         {
             close_stream();
             state.store(DeviceState::Ready, std::memory_order_release);
+            return kUntilEvent;
         }
-        else
-            rms.store(clip->rms[static_cast<std::size_t>(frame / model::kAudioRmsFrames)],
-                      std::memory_order_relaxed);
+        const auto bin = static_cast<std::size_t>(frame / model::kAudioRmsFrames);
+        rms.store(clip->rms[bin], std::memory_order_relaxed);
+        const auto next =
+            std::min((bin + 1) * model::kAudioRmsFrames, clip->samples.size() / clip->channels);
+        const auto remaining = static_cast<std::uint64_t>(next) - frame;
+        return static_cast<int>((remaining * 1000 + clip->sample_rate - 1) / clip->sample_rate);
+    }
+    static int wait_for_io(pollfd* fds, unsigned long count, int timeout_ms,
+                           void* userdata) noexcept
+    {
+        auto& self = *static_cast<Impl*>(userdata);
+        // The mainloop drains old wakeups while preparing the poll set.
+        // Recheck work here. A subsequent submit will wake poll itself.
+        if (self.quitting.load(std::memory_order_acquire) ||
+            (self.connected_once && self.read.load(std::memory_order_relaxed) !=
+                                        self.write.load(std::memory_order_acquire)))
+            timeout_ms = 0;
+        else if (self.wait_ms >= 0 && (timeout_ms < 0 || self.wait_ms < timeout_ms))
+            timeout_ms = self.wait_ms;
+        return ::poll(fds, count, timeout_ms);
     }
     void run_connection() noexcept
     {
@@ -279,16 +298,11 @@ struct Device::Impl
         if (!context || pa_context_connect(context, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0)
             fail(context ? pa_context_errno(context) : PA_ERR_INTERNAL);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        wait_ms = 0;
         while (!quitting.load(std::memory_order_acquire) &&
                state.load(std::memory_order_acquire) != DeviceState::Failed)
         {
-            int return_code = 0;
-            // Playing/connecting retain their existing cadence. Ready/paused
-            // wait for Pulse events or a queued command, including shutdown.
-            const bool wait_for_event =
-                state.load(std::memory_order_relaxed) != DeviceState::Connecting &&
-                (!stream || paused);
-            if (pa_mainloop_iterate(loop.get(), wait_for_event ? 1 : 0, &return_code) < 0)
+            if (pa_mainloop_iterate(loop.get(), 1, nullptr) < 0)
             {
                 fail(PA_ERR_INTERNAL);
                 break;
@@ -330,13 +344,12 @@ struct Device::Impl
                                            : application::AudioCommandKind::Resume,
                              {}});
                 if (state.load(std::memory_order_acquire) != DeviceState::Failed)
-                    observe();
+                    wait_ms = observe();
             }
             else if (std::chrono::steady_clock::now() > deadline)
                 fail(PA_ERR_TIMEOUT);
-            if (state.load(std::memory_order_relaxed) == DeviceState::Connecting ||
-                (stream && !paused))
-                std::this_thread::sleep_for(std::chrono::milliseconds(stream ? 4 : 12));
+            if (state.load(std::memory_order_relaxed) == DeviceState::Connecting)
+                wait_ms = kConnectionCheckMs;
         }
         close_stream();
         if (context)
@@ -348,6 +361,8 @@ struct Device::Impl
     }
     void run() noexcept
     {
+        // poll(2) units are milliseconds, including on older libpulse.
+        pa_mainloop_set_poll_func(loop.get(), wait_for_io, this);
         unsigned delay = 1;
         bool reported_unavailable = false;
         while (!quitting.load(std::memory_order_acquire))
