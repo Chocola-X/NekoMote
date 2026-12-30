@@ -1,6 +1,8 @@
 # NekoMote 开发路线图
 
-2026-12-30 开始按[双后端性能复核](docs/vulkan-efficiency.md)逐项验证 Vulkan 与共享路径。
+2026-12-30 完成[双后端性能复核](docs/vulkan-efficiency.md)与共享路径优化。
+[最终对照](docs/engine-efficiency.md#最终性能与画面对照)记录 v0.7.4、Cubism 性能、
+全库画面差异及单独的 Qt 6 会话暂停测试异常。
 
 2026-12-30 完成[角色渲染资源核查与 12 项实验](docs/resource-audit.md)，改进图集解码、
 动作分支容量、几何求值与后端资源复用。桌面 GL 保护合成减少横向范围外的绘制。

@@ -7,6 +7,8 @@ radeonsi 和 RADV。GCC 12 Release，关闭验证层和诊断读回。基准未�
 
 共享求值和 CPU 硬件采样见[整条引擎链路的复核](engine-efficiency.md)。
 
+后续共享路径改动与外部对照见[最终复核](engine-efficiency.md#最终性能与画面对照)。
+
 ## 口径
 
 默认离屏 1920×1080，按初始几何居中适配 94%，固定步长 1/60 秒，限速 60 FPS。
