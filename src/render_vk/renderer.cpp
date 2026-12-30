@@ -1068,10 +1068,12 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 if (!count)
                     return;
             }
-            // A single full-surface clear on RADV/Raven 22.3 leaves isolated
-            // bright edge pixels after blending on presentable BGRA images.
-            // Two disjoint rectangles still clear every pixel in one command.
-            if (top_left && fb == target.framebuffer && height > 1 && count == 1 &&
+            // On RADV/Raven 22.3 a single full-surface clear can leave bright
+            // pixels after blending on swapchain and retained GL-shared images.
+            // Use two disjoint rectangles in one command for these surfaces.
+            // Plain offscreen images benefit from the single-rectangle fast clear.
+            const bool surface = top_left || target.history;
+            if (surface && fb == target.framebuffer && height > 1 && count == 1 &&
                 rects[0].rect.extent.width == info.renderArea.extent.width &&
                 rects[0].rect.extent.height == info.renderArea.extent.height)
             {

@@ -850,6 +850,45 @@ TEST_CASE("Black surface replacement needs full coverage and clears a moving gro
     REQUIRE(f.host.validation_errors() == 0);
 }
 
+TEST_CASE("A full bottom-first clear and local redraw blend the same translucent pixels",
+          "[gpu][vulkan][surface]")
+{
+    Fixture f;
+    f.upload(TextureId{1}, {1, 1, {196, 112, 48, 127}});
+    const std::array<DrawCommand, 1> commands{{{TextureId{1}, 0, 6}}};
+    constexpr int width = 83;
+    constexpr std::array<std::uint8_t, 4> black{0, 0, 0, 255};
+    for (const int height : {1, 2, 65})
+    {
+        CAPTURE(height);
+        f.host.wait_ready();
+        const auto vertices = quad(8, 0, 46, static_cast<float>(height));
+        f.vk->prepare({vertices, std::span(kIndices).first(6), commands,
+                       ColorComposition::PremultipliedGroup});
+        f.vk->resize_output(width, height);
+        render_vk::SurfaceHistory history;
+        auto target = f.host.begin_frame(width, height, false);
+        REQUIRE(target.origin == render_vk::TargetOrigin::BottomLeft);
+        // Seed all rows, including the last row of an odd-height image.
+        f.vk->render(target, {0, 0, 1, {0, 1, 0, 1}});
+        const render_vk::View view{0, 0, 1, {0, 0, 0, 1}};
+        history.attach(target, 0);
+        f.vk->render(target, view);
+        const auto fresh = f.host.capture(width, height);
+        for (int y = 0; y < height; ++y)
+        {
+            REQUIRE(pixel(fresh, 0, y) == black);
+            REQUIRE(pixel(fresh, 20, y)[0] > 0);
+        }
+        target = f.host.begin_frame(width, height, false);
+        history.attach(target, 1);
+        f.vk->render(target, view);
+        const auto retained = f.host.capture(width, height);
+        REQUIRE(fresh.pixels == retained.pixels);
+    }
+    REQUIRE(f.host.validation_errors() == 0);
+}
+
 TEST_CASE("Retained GL-compatible images erase UI at its physical rows", "[gpu][vulkan][surface]")
 {
     Fixture f;
