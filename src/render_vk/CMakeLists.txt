@@ -47,13 +47,13 @@ add_custom_command(
     COMMENT "Generating SPIR-V shader header"
 )
 
-add_library(nekomote_render_vk STATIC renderer.cpp ui_renderer.cpp surface_history.cpp)
+add_library(nekomote_render_vk STATIC renderer.cpp ui_renderer.cpp)
 add_library(nekomote::render_vk ALIAS nekomote_render_vk)
 target_include_directories(nekomote_render_vk PRIVATE ${PROJECT_SOURCE_DIR}/src/render)
 target_include_directories(nekomote_render_vk
     PUBLIC ${PROJECT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(nekomote_render_vk
-    PUBLIC nekomote::model Vulkan::Vulkan
+    PUBLIC nekomote::render_surface Vulkan::Vulkan
     PRIVATE nekomote::ui nekomote_warnings)
 target_sources(nekomote_render_vk PRIVATE ${SPIRV_HEADER})

@@ -39,6 +39,17 @@ void wait_for(const std::function<bool()>& ready)
         throw std::runtime_error("timed out waiting for native frame progress");
 }
 
+bool transparent(const QImage& image)
+{
+    if (image.isNull())
+        return false;
+    for (int y = 0; y < image.height(); ++y)
+        for (int x = 0; x < image.width(); ++x)
+            if (image.pixelColor(x, y).alpha() != 0)
+                return false;
+    return true;
+}
+
 void verify_playback(QQmlEngine& engine, const QString& assets_dir)
 {
     QQmlComponent component(&engine);
@@ -86,6 +97,27 @@ void verify_playback(QQmlEngine& engine, const QString& assets_dir)
         throw std::runtime_error("hidden window did not suspend scheduling/runtime");
     window->show();
     wait_for([&] { return timer->isActive(); });
+    // Clearing the catalog while paused cannot rely on a later timer tick.
+    // The old FBO contained an opaque frame and must become transparent.
+    item->setPaused(true);
+    const auto before_clear = deltas.size();
+    wait_for([&] { return deltas.size() > before_clear; });
+    item->setAssetsDir({});
+    const auto capture = item->grabToImage();
+    if (!capture)
+        throw std::runtime_error("could not capture cleared wallpaper");
+    bool ready = false;
+    QObject::connect(capture.get(), &QQuickItemGrabResult::ready, callbacks.get(),
+                     [&] { ready = true; });
+    wait_for([&] { return ready; });
+    if (item->status() != 0 || timer->isActive())
+        throw std::runtime_error("clearing the catalog did not suspend playback");
+    if (!transparent(capture->image()))
+        throw std::runtime_error("cleared wallpaper retained a visible pixel");
+    const auto before_reload = item->queryRenderedFrames();
+    item->setAssetsDir(assets_dir);
+    item->setPaused(false);
+    wait_for([&] { return timer->isActive() && item->queryRenderedFrames() > before_reload; });
     item->failed(QStringLiteral("synthetic boundary failure"));
     QMouseEvent event(QEvent::MouseButtonPress, QPointF(64, 64), QPointF(64, 64), Qt::LeftButton,
                       Qt::LeftButton, Qt::NoModifier);
@@ -101,8 +133,7 @@ void verify_playback(QQmlEngine& engine, const QString& assets_dir)
     window.reset();
     if (state->renderer_created.load() != state->renderer_destroyed.load())
         throw std::runtime_error("playback renderer lifetime did not balance");
-    std::puts(
-        "normal playback: advance, pause/resume, hidden, failed, input isolation and cleanup PASS");
+    std::puts("Playback, pause, visibility, catalog reload, failure, input and cleanup passed");
 }
 
 void verify(QQmlEngine& engine, const QByteArray& properties, int expected_status)
@@ -136,19 +167,13 @@ void verify(QQmlEngine& engine, const QByteArray& properties, int expected_statu
                          grab = item->grabToImage();
                          if (!grab)
                              return;
-                         QObject::connect(
-                             grab.get(), &QQuickItemGrabResult::ready, callbacks.get(),
-                             [&]
-                             {
-                                 const auto image =
-                                     grab->image().convertToFormat(QImage::Format_RGBA8888);
-                                 completed = !image.isNull() && item->status() == expected_status;
-                                 for (int y = 0; y < image.height(); ++y)
-                                     for (int x = 0; x < image.width(); ++x)
-                                         if (image.pixelColor(x, y).alpha() != 0)
-                                             completed = false;
-                                 loop.quit();
-                             });
+                         QObject::connect(grab.get(), &QQuickItemGrabResult::ready, callbacks.get(),
+                                          [&]
+                                          {
+                                              completed = transparent(grab->image()) &&
+                                                          item->status() == expected_status;
+                                              loop.quit();
+                                          });
                      });
     window.show();
     deadline.start(5000);
@@ -182,6 +207,7 @@ int main(int argc, char** argv)
     try
     {
         verify(engine, {}, 0);
+        verify(engine, "renderBackend: 'vulkan';", 0);
         const auto assets = qEnvironmentVariable("NEKOMOTE_TEST_ASSETS_DIR");
         if (!assets.isEmpty())
             verify_playback(engine, assets);

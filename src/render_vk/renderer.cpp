@@ -768,8 +768,7 @@ void Renderer::prepare(RenderFrame frame)
         frame.mask_commands.size() > p.mask_command_capacity ||
         frame.masks.size() > p.mask_capacity)
         throw std::runtime_error("frame exceeds reserved capacity");
-    p.coverage = render::validate_geometry(frame, std::numeric_limits<std::uint32_t>::max(),
-                                           render::GeometryBounds::All);
+    p.coverage = render::validate_geometry(frame);
     const auto validate = [&p, &frame](const DrawCommand& command)
     {
         if (!p.find_texture(command.texture) || command.first_index > frame.indices.size() ||
@@ -802,23 +801,7 @@ void Renderer::prepare(RenderFrame frame)
             mask.command_count > frame.mask_commands.size() - mask.first_command)
             throw std::runtime_error("invalid mask command range");
 
-    // A bounding box alone cannot prove that a layer covers every sample.
-    // Recognize the two triangles of an axis-aligned rectangle once per
-    // prepared base. The actual output extent and placement are checked below.
-    p.base_quad = false;
-    if (frame.composition == ColorComposition::PremultipliedOver && frame.commands.size() == 1 &&
-        frame.commands.front().index_count == 6)
-    {
-        const auto indices = frame.indices.subspan(frame.commands.front().first_index, 6);
-        const auto& a = frame.vertices[indices[0]];
-        const auto& b = frame.vertices[indices[1]];
-        const auto& c = frame.vertices[indices[2]];
-        const auto& d = frame.vertices[indices[5]];
-        p.base_quad = indices[0] == indices[3] && indices[2] == indices[4] && a.x == 0 &&
-                      a.y == 0 && b.x == c.x && b.y == 0 && d.x == 0 && d.y == c.y &&
-                      c.x == p.coverage.right && c.y == p.coverage.bottom;
-    }
-
+    p.base_quad = render::is_base_quad(frame, p.coverage);
     render::collect_mask_bounds(frame, p.mask_bounds);
 
     const auto upload = [](Buffer& buffer, const void* bytes, std::size_t size)
@@ -1038,14 +1021,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         {
             if (contents == TargetContents::Clear)
                 restore = target.history->restore(target, {0, 0, 1, view.clear}, 0, {}, {});
-            target.history->cover_model(rect(coverage));
+            target.history->cover_model(coverage);
         }
     }
-    const auto to_clip = [](VkRect2D area)
-    {
-        return Clip{area.offset.x, area.offset.y, static_cast<int>(area.extent.width),
-                    static_cast<int>(area.extent.height)};
-    };
     Clip scissor{-1, -1, 0, 0};
     const auto set_scissor = [&](Clip clip)
     {
@@ -1085,8 +1063,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             {
                 count = 0;
                 for (auto region : restore)
-                    if (region.extent.width && region.extent.height)
-                        rects[count++] = {region, 0, 1};
+                    if (region.width && region.height)
+                        rects[count++] = {rect(region), 0, 1};
                 if (!count)
                     return;
             }
@@ -1282,9 +1260,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         {
             for (auto region : restore)
             {
-                if (!region.extent.width || !region.extent.height)
+                if (!region.width || !region.height)
                     continue;
-                set_scissor(to_clip(region));
+                set_scissor(region);
                 draw_indexed(command, pipeline, set);
             }
         }
@@ -1300,17 +1278,15 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         // A composite over black can also erase old coverage inside the
         // cleared scratch image. Restore larger regions and UI damage with
         // the normal target clear, including after a change of model.
-        auto area = rect(coverage);
-        if (over_black &&
-            static_cast<std::uint32_t>(restore[0].offset.x) + restore[0].extent.width <=
-                static_cast<std::uint32_t>(raster.width))
+        auto area = coverage;
+        if (over_black && restore[0].x + restore[0].width <= raster.width)
         {
             SurfaceHistory::include(area, restore[0]);
             restore[0] = {};
         }
         begin(p.shared->target_pass, target.framebuffer, raster.width, target.height, full,
               contents == TargetContents::Clear, view.clear);
-        set_scissor(to_clip(area));
+        set_scissor(area);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.shared->pipelines[kBlit]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 p.shared->blit_pipeline_layout, 0, 1, &p.blit_set, 0, nullptr);

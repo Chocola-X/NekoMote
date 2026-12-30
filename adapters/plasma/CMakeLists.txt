@@ -11,7 +11,7 @@ endif()
 
 # Only this optional shared leaf needs PIC from the static core dependencies.
 foreach(target nekomote_model nekomote_runtime nekomote_asset_io nekomote_stb
-               nekomote_application nekomote_render_gl nekomote_abi
+               nekomote_application nekomote_render_surface nekomote_render_gl nekomote_abi
                nekomote_audio nekomote_ui nekomote_gl_loader)
     set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endforeach()
@@ -88,14 +88,6 @@ if(NEKOMOTE_BUILD_PLASMA_PROBE)
         target_compile_definitions(nekomote_plasma_wallpaper_layers PRIVATE
             NEKOMOTE_QML_IMPORT_PATH="${CMAKE_CURRENT_BINARY_DIR}")
         add_dependencies(nekomote_plasma_wallpaper_layers nekomote_plasma_qmlplugin)
-        add_executable(nekomote_plasma_item_safety ../../tests/render/plasma_item_safety.cpp)
-        target_link_libraries(nekomote_plasma_item_safety PRIVATE
-            nekomote::plasma_qml
-            Qt6::Qml Qt6::Quick nekomote_warnings)
-        target_compile_definitions(nekomote_plasma_item_safety PRIVATE
-            NEKOMOTE_QML_IMPORT_PATH="${CMAKE_CURRENT_BINARY_DIR}")
-        add_dependencies(nekomote_plasma_item_safety nekomote_plasma_qmlplugin)
-
         add_executable(nekomote_plasma_config_reject ../../tests/render/plasma_config_reject.cpp)
         target_link_libraries(nekomote_plasma_config_reject PRIVATE
             nekomote::plasma_qml
@@ -123,6 +115,14 @@ endif() # NEKOMOTE_BUILD_PLASMA_PROBE
 if(NEKOMOTE_BUILD_TESTS)
     add_executable(nekomote_plasma_session_test ../../tests/render/plasma_session.cpp)
     target_link_libraries(nekomote_plasma_session_test PRIVATE nekomote::plasma_qml Qt6::Quick nekomote_warnings)
+    # This exercises the Qt item directly, without a running Plasma shell.
+    add_executable(nekomote_plasma_item_safety ../../tests/render/plasma_item_safety.cpp)
+    target_link_libraries(nekomote_plasma_item_safety PRIVATE
+        nekomote::plasma_qml
+        Qt6::Qml Qt6::Quick nekomote_warnings)
+    target_compile_definitions(nekomote_plasma_item_safety PRIVATE
+        NEKOMOTE_QML_IMPORT_PATH="${CMAKE_CURRENT_BINARY_DIR}")
+    add_dependencies(nekomote_plasma_item_safety nekomote_plasma_qmlplugin)
     add_executable(nekomote_plasma_frame_pacing ../../tests/render/plasma_frame_pacing.cpp)
     target_link_libraries(nekomote_plasma_frame_pacing PRIVATE
         nekomote::plasma_qml Qt6::Quick nekomote_warnings)

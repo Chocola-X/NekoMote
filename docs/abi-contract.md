@@ -102,6 +102,37 @@ asan preset 关闭 preview/player，启用 ABI。`abi_negative_test` 是纯 C �
 
 GPU 负例使用真正的 renderer：纹理长度/尺寸、非法 blend/protection/composition、NULL 非空帧、复制 OOM，失败后白色宿主目标保持白色，重新 prepare 后可绘制。预热后100次 ABI prepare/render 普通 C++ new 为0；合成 CPU session 的120次 advance/prepare/frame/background 查询为0。这些不包含驱动 malloc、初始化、截图或整个 UI 的分配。
 
+## 宿主保留表面时的绘制顺序
+
+普通 OpenGL 宿主可继续用 `nekomote_wallpaper_set_render_target`，默认 FBO 为 0。
+每次调用 `render_frame` 都能完整生成画面，宿主无需保存上一次图像。
+
+当宿主能确认取得的颜色缓冲内容时，可以按这些步骤工作。
+
+1. 先转发输入，再 `advance`。若只沿用上次已经显示的整幅输出，按上文的
+   `needs_render` 约定跳过绘制，不计入表面帧数。新取得的缓冲即便尺寸和名称
+   相同，仍须按真实保留情况处理。
+2. 在本次绘制前绑定一次。OpenGL 用 `nekomote_wallpaper_set_gl_surface_target`，
+   Vulkan 用 `nekomote_wallpaper_set_vk_surface_target`。都检查返回值。
+   `image_age=N` 表示颜色像素完整保留了同一实例 N 个表面帧前的最终结果。
+   离屏帧和没有提交画面的回调不参与计数。年龄 1 表示上一帧。
+   首次使用、重建、曝光导致内容丢失、被其他绘制改写、呈现失败或无法确认时传 0。
+   超过内部记录容量时自动完整重画。只对确认保留的图像使用非零年龄。
+3. 执行一次 `render_frame`，如有 UI 则在同一目标追加 `render_ui`。
+   宿主应保留包含 UI 的最终颜色像素，不能自行清空或在其上叠画后继续报原年龄。
+   OpenGL 绑定的年龄仅用于一次模型绘制。Vulkan 仍须遵守下节的设备同步要求。
+4. 只在绘制成功、与呈现一一对应时，才可在提交前调用
+   `nekomote_wallpaper_get_surface_damage`。若绘制 UI，请在 UI 之后查询。
+   `nekomote_surface_damage` 按值返回至多三个保守矩形，同时覆盖取得的缓冲上
+   改写的区域和相对上一次呈现的变化。单位为物理像素。GL 以左下为原点，
+   Vulkan 按目标的存储行序。忽略空矩形。若另有缩放、翻转或旋转，宿主需要
+   转换坐标或呈现整面。下次 `advance`、更换目标、尺寸变化或设备重置后旧查询失效。
+   对未记录的普通目标、尚未完成绘制的目标或空输出指针查询会返回 INVALID_INPUT。
+
+内置 layer-shell 在当前 EGL 显示支持缓冲年龄和增量交换时传递 GL 矩形。
+X11 的 GLX 路径只用缓冲年龄恢复图像。独立 Vulkan 壳只在启用
+`VK_KHR_incremental_present`、直绘且表面不旋转时提供提示。普通整面交换保持可用。
+
 ## Vulkan 后端契约
 
 - `create_vk` 借用宿主的 instance、physical device、device 和 graphics queue；实例只拥有自己的 GPU 资源。颜色格式接受 `VK_FORMAT_R8G8B8A8_UNORM`（37）和 `VK_FORMAT_B8G8R8A8_UNORM`（44），其他格式明确失败。所有 native 句柄必须来自同一有效设备，非空检查不证明 native 句柄合法。
@@ -111,9 +142,6 @@ GPU 负例使用真正的 renderer：纹理长度/尺寸、非法 blend/protecti
 - target 借用一个正在录制、处于 render pass 外的 primary command buffer，以及与设备上下文颜色格式兼容的单颜色 framebuffer，sample count 1、attachment 已处于 COLOR_ATTACHMENT_OPTIMAL，render pass 的 LOAD/STORE 和 initial/final layout 同为 COLOR_ATTACHMENT_OPTIMAL。target 正尺寸必须与 `set_output_size` 的当前尺寸一致。 framebuffer 创建使用一个 graphics subpass、color attachment 0，无 resolve/depth；依赖也必须兼容：EXTERNAL→0 为 ALL_COMMANDS/MEMORY_READ|MEMORY_WRITE → COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_READ|WRITE，0→EXTERNAL 为 COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_WRITE → ALL_COMMANDS/MEMORY_READ|MEMORY_WRITE，两项 dependencyFlags=0。只匹配格式不满足 render pass 兼容性。
 - 壁纸绘制自行开始/结束兼容 render pass，仅录制命令。提交、帧完成 fence、输出采样与呈现属于宿主。加载、字形/图标内容变化可执行独立同步上传；不能把录制入口的约束解释为所有接口都不会提交上传。
 - `nekomote_wallpaper_set_vk_target` 每帧完整重画，以底部逻辑行作为存储首行，适合离屏目标。屏幕呈现或截图需要翻转一次。`nekomote_wallpaper_set_vk_surface_target` 显式指定存储行序，独立壳通过 `vk_host_c_bind_target` 为直绘交换链选择 `NEKOMOTE_VK_TOP_FIRST`，Qt 的共享图像用 `NEKOMOTE_VK_BOTTOM_FIRST`。两种绑定的借用期相同。
-- `set_vk_surface_target` 的 `image_age` 为 0 时完整重画。传 N > 0 表示图像完整保留了同一实例前 N 次表面绘制时的结果，1 代表上一帧。按表面帧计数，不计离屏。每帧绑定一次、`render_frame` 一次，按需追加 `render_ui`。外部绘制、遮挡部分内容不保留、重建或无法确认时，必须传 0。超过内部记录容量时自动完整重画。
-- 当前表面绘制成功后，可在借用期内用 `nekomote_wallpaper_get_vk_surface_damage` 取得最多三个变化矩形的值拷贝。若绘制 UI，请在其后查询。以像素为单位，沿存储行递增，跳过零面积矩形。范围同时覆盖本次取回图像上的旧内容、上一表面帧的前景和本帧变化。可以更新原图副本，也可用于同一表面逐帧一一对应的增量呈现。
-- 宿主须按实际呈现顺序使用矩形。首帧、重建、未呈现、呈现失败或内容丢失后，重新绑定时传年龄 0，所有未确认保留的图像都须完整更新。外部缩放、旋转或翻转时不能直接转用原矩形。内置独立壳只在设备支持 `VK_KHR_incremental_present`、直绘且表面不旋转时提供提示，其余情况呈现完整图像。
 - 首次 `render_frame` 会清理目标或先绘背景，不要求宿主每帧另行清零。UI 在其后保留颜色；未设置有效 target 时绘制返回 RENDERER 错误。
 - 当前 result 型高层壁纸入口捕获 C++ 异常，OOM 返回 OUT_OF_MEMORY，其他后端异常返回可检查错误与固定 TLS 诊断。GPU 候选在上传、prepare、resize 成功后才替换当前 GPU owner；背景资源同样先准备后替换。宿主遇到绘制失败须放弃或明确处理本次未提交命令，不能作为成功帧呈现。
 - 没有 Vulkan 构建支持时 `create_vk` 返回 NULL + UNSUPPORTED；无效必需指针/颜色格式返回 INVALID_INPUT。setter 在有效 OpenGL 壁纸上返回 UNSUPPORTED。ABI 开发期签名已升级，所有调用者重建，不保留旧签名。

@@ -1,34 +1,33 @@
-#include <nekomote/render_vk/renderer.hpp>
+#include <nekomote/render_surface.hpp>
 
 #include <algorithm>
 
-namespace nekomote::render_vk
+namespace nekomote::render
 {
 namespace
 {
-bool empty(VkRect2D rect) noexcept
+bool empty(Clip rect) noexcept
 {
-    return rect.extent.width == 0 || rect.extent.height == 0;
+    return !rect.width || !rect.height;
 }
 
 // All inputs are clipped to the framebuffer and have non-negative offsets.
-std::uint32_t right(VkRect2D rect) noexcept
+int right(Clip rect) noexcept
 {
-    return static_cast<std::uint32_t>(rect.offset.x) + rect.extent.width;
+    return rect.x + rect.width;
 }
-std::uint32_t bottom(VkRect2D rect) noexcept
+int bottom(Clip rect) noexcept
 {
-    return static_cast<std::uint32_t>(rect.offset.y) + rect.extent.height;
-}
-
-std::uint64_t pixels(VkRect2D rect) noexcept
-{
-    return std::uint64_t{rect.extent.width} * rect.extent.height;
+    return rect.y + rect.height;
 }
 
+std::int64_t pixels(Clip rect) noexcept
+{
+    return std::int64_t{rect.width} * rect.height;
+}
 } // namespace
 
-void SurfaceHistory::include(VkRect2D& area, VkRect2D rect) noexcept
+void SurfaceHistory::include(Clip& area, Clip rect) noexcept
 {
     if (empty(rect))
         return;
@@ -37,14 +36,12 @@ void SurfaceHistory::include(VkRect2D& area, VkRect2D rect) noexcept
         area = rect;
         return;
     }
-    const auto x = std::min(area.offset.x, rect.offset.x);
-    const auto y = std::min(area.offset.y, rect.offset.y);
-    area = {{x, y},
-            {std::max(right(area), right(rect)) - static_cast<std::uint32_t>(x),
-             std::max(bottom(area), bottom(rect)) - static_cast<std::uint32_t>(y)}};
+    const auto x = std::min(area.x, rect.x);
+    const auto y = std::min(area.y, rect.y);
+    area = {x, y, std::max(right(area), right(rect)) - x, std::max(bottom(area), bottom(rect)) - y};
 }
 
-void SurfaceHistory::attach(Target& target, std::uint32_t image_age) noexcept
+void SurfaceHistory::begin(std::uint32_t image_age) noexcept
 {
     current_ = (current_ + 1) % frames_.size();
     previous_ = image_age && image_age <= frames_.size()
@@ -52,22 +49,22 @@ void SurfaceHistory::attach(Target& target, std::uint32_t image_age) noexcept
                     : Entry{};
     // Without an initial Clear we cannot account for every pixel in this frame.
     frames_[current_] = {};
-    target.history = this;
 }
 
 SurfaceHistory::Regions
-SurfaceHistory::restore(const Target& target, const View& base, std::uint64_t revision,
-                        const std::shared_ptr<const FrameProducer>& producer,
-                        const std::shared_ptr<const void>& image) noexcept
+SurfaceHistory::restore_image(std::uint64_t framebuffer, int width, int height, TargetOrigin origin,
+                              const View& base, std::uint64_t revision,
+                              const std::shared_ptr<const FrameProducer>& producer,
+                              const std::shared_ptr<const void>& image) noexcept
 {
-    const bool same = origin_ == target.origin && width_ == target.width &&
-                      height_ == target.height && base_ == base && revision_ == revision &&
+    const bool same = origin_ == origin && width_ == width && height_ == height && base_ == base &&
+                      revision_ == revision &&
                       (!revision || (producer_.lock() == producer && image_.lock() == image));
     if (!same)
     {
-        origin_ = target.origin;
-        width_ = target.width;
-        height_ = target.height;
+        origin_ = origin;
+        width_ = width;
+        height_ = height;
         base_ = base;
         revision_ = revision;
         producer_ = producer;
@@ -76,27 +73,23 @@ SurfaceHistory::restore(const Target& target, const View& base, std::uint64_t re
         // were not reacquired during a fade. Never keep old textures alive.
         frames_ = {};
     }
-    frames_[current_] = {target.framebuffer, {}};
+    frames_[current_] = {framebuffer, {}};
     // Consume the old image once, retaining the restored pixels for damage().
-    const bool reuse = same && previous_.framebuffer == target.framebuffer;
-    previous_.framebuffer = VK_NULL_HANDLE;
+    const bool reuse = same && previous_.framebuffer == framebuffer;
+    previous_.framebuffer = 0;
     auto& [model, first, second] = previous_.regions;
     if (!reuse)
     {
         previous_.regions = {};
-        model = {
-            {0, 0},
-            {static_cast<std::uint32_t>(target.width), static_cast<std::uint32_t>(target.height)}};
+        model = {0, 0, width, height};
         return previous_.regions;
     }
     // A translucent base must not be drawn twice at an intersection. A
     // merge can also bring the third area inside the new bounding box.
-    const auto merge = [](VkRect2D& a, VkRect2D& b)
+    const auto merge = [](Clip& a, Clip& b)
     {
-        if (empty(a) || empty(b) || static_cast<std::uint32_t>(a.offset.x) >= right(b) ||
-            static_cast<std::uint32_t>(b.offset.x) >= right(a) ||
-            static_cast<std::uint32_t>(a.offset.y) >= bottom(b) ||
-            static_cast<std::uint32_t>(b.offset.y) >= bottom(a))
+        if (empty(a) || empty(b) || a.x >= right(b) || b.x >= right(a) || a.y >= bottom(b) ||
+            b.y >= bottom(a))
             return false;
         include(a, b);
         b = {};
@@ -122,8 +115,7 @@ std::optional<SurfaceHistory::Regions> SurfaceHistory::damage() const noexcept
     if (!last.framebuffer)
     {
         regions = {};
-        regions[0].extent = {static_cast<std::uint32_t>(width_),
-                             static_cast<std::uint32_t>(height_)};
+        regions[0] = {0, 0, width_, height_};
         return regions;
     }
     for (std::size_t i = 0; i < regions.size(); ++i)
@@ -131,23 +123,21 @@ std::optional<SurfaceHistory::Regions> SurfaceHistory::damage() const noexcept
         include(regions[i], frame.regions[i]);
         include(regions[i], last.regions[i]);
     }
-    // The restored region can already include an open panel or the full image.
     const auto& area = regions[0];
     for (std::size_t i = 1; i < regions.size(); ++i)
     {
         auto& ui = regions[i];
-        if (area.offset.x <= ui.offset.x && area.offset.y <= ui.offset.y &&
-            right(area) >= right(ui) && bottom(area) >= bottom(ui))
+        if (area.x <= ui.x && area.y <= ui.y && right(area) >= right(ui) &&
+            bottom(area) >= bottom(ui))
             ui = {};
     }
     return regions;
 }
-
-void SurfaceHistory::cover_model(VkRect2D rect) noexcept
+void SurfaceHistory::cover_model(Clip rect) noexcept
 {
     include(frames_[current_].regions[0], rect);
 }
-void SurfaceHistory::cover_ui(VkRect2D rect) noexcept
+void SurfaceHistory::cover_ui(Clip rect) noexcept
 {
     auto& first = frames_[current_].regions[1];
     auto& second = frames_[current_].regions[2];
@@ -167,4 +157,4 @@ void SurfaceHistory::cover_ui(VkRect2D rect) noexcept
     else
         second = b;
 }
-} // namespace nekomote::render_vk
+} // namespace nekomote::render

@@ -143,16 +143,15 @@ class VkHost
     {
         const auto regions =
             host_.direct_frame && host_.incremental_swapchain ? history_.damage() : std::nullopt;
-        nekomote_vk_damage damage{};
+        nekomote_surface_damage damage{};
         if (regions)
         {
-            static_assert(NEKOMOTE_VK_DAMAGE_REGIONS ==
+            static_assert(NEKOMOTE_SURFACE_DAMAGE_REGIONS ==
                           render_vk::SurfaceHistory::Regions{}.size());
             for (std::size_t i = 0; i < regions->size(); ++i)
             {
                 const auto& r = (*regions)[i];
-                damage.regions[i] = {r.offset.x, r.offset.y, static_cast<int>(r.extent.width),
-                                     static_cast<int>(r.extent.height)};
+                damage.regions[i] = {r.x, r.y, r.width, r.height};
             }
         }
         const int result = vk_host_c_present(&host_, regions ? &damage : nullptr);

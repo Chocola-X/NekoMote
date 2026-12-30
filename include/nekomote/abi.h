@@ -519,27 +519,6 @@ extern "C"
                                                             nekomote_vk_row_order rows,
                                                             uint32_t image_age);
 
-    typedef struct
-    {
-        int x, y, width, height;
-    } nekomote_vk_region;
-    enum
-    {
-        NEKOMOTE_VK_DAMAGE_REGIONS = 3
-    };
-    typedef struct
-    {
-        nekomote_vk_region regions[NEKOMOTE_VK_DAMAGE_REGIONS];
-    } nekomote_vk_damage;
-    /* Query after a successful surface render (including any UI). The
-     * conservative bounds cover changes relative to both the acquired
-     * image and the preceding frame on this surface. Use for incremental
-     * presentation only when rendering and presenting one-to-one, with
-     * age zero on first use and after lost contents or failed presentation.
-     * Coordinates use storage rows. Ignore empty regions. */
-    nekomote_error nekomote_wallpaper_get_vk_surface_damage(const nekomote_wallpaper* wp,
-                                                            nekomote_vk_damage* damage);
-
     /* Setup */
     /* Optional per-instance panel configuration file. Copies an explicit path
      * resolved against cwd. No I/O until asset setup, which only reads; absent
@@ -581,6 +560,37 @@ extern "C"
     nekomote_error nekomote_wallpaper_set_ui_open(nekomote_wallpaper* wp, int open);
     /* Reserve physical pixels at the top of the output for the host's panel. */
     nekomote_error nekomote_wallpaper_set_ui_top_inset(nekomote_wallpaper* wp, int pixels);
+    /* Set the OpenGL target after advance, before one render_frame + render_ui pair.
+     * Age N identifies the image from N completed surface frames ago. Use 0
+     * for new, resized, exposed, discarded or externally modified images and
+     * after failed presentation. The host must preserve all colour pixels.
+     * Skipped callbacks without either draw do not count as frames. */
+    nekomote_error nekomote_wallpaper_set_gl_surface_target(nekomote_wallpaper* wp, uint32_t fbo,
+                                                            uint32_t image_age);
+    typedef struct
+    {
+        int x, y, width, height;
+    } nekomote_surface_region;
+    enum
+    {
+        NEKOMOTE_SURFACE_DAMAGE_REGIONS = 3
+    };
+    typedef struct
+    {
+        nekomote_surface_region regions[NEKOMOTE_SURFACE_DAMAGE_REGIONS];
+    } nekomote_surface_damage;
+    /* Query after a successful surface render (including any UI). The
+     * conservative bounds cover changes relative to both the acquired
+     * image and the preceding frame on this surface. Use for incremental
+     * presentation only when rendering and presenting one-to-one, with
+     * age zero on first use and after lost contents or failed presentation.
+     * The query expires at the next advance or target change. Ignore
+     * empty regions. Storage rows start at the bottom for OpenGL and at
+     * the specified row origin for Vulkan. Units are physical pixels. */
+    nekomote_error nekomote_wallpaper_get_surface_damage(const nekomote_wallpaper* wp,
+                                                         nekomote_surface_damage* damage);
+
+    /* Ordinary OpenGL targets require no retention or age tracking. */
     void nekomote_wallpaper_set_render_target(nekomote_wallpaper* wp, uint32_t fbo);
     void nekomote_wallpaper_reset_gl(nekomote_wallpaper* wp);
     nekomote_error nekomote_wallpaper_load_initial(nekomote_wallpaper* wp);

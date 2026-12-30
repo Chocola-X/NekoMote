@@ -12,6 +12,8 @@
 #include "nekomote/host_vulkan/host.h"
 #endif
 
+#include <nekomote/host_gpu/egl_buffer_age.hpp>
+
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/gl.h>
@@ -260,6 +262,7 @@ class Host::Impl
     void queue_desktop_input(std::string_view line);
     void update_desktop_gaze();
     void render();
+    void present_gl();
     std::vector<uint8_t> read_capture();
     void write_capture(const std::vector<uint8_t>& pixels) const;
     void wait_events(int timeout);
@@ -305,6 +308,9 @@ class Host::Impl
     EGLConfig egl_config_ = nullptr;
     EGLContext egl_context_ = EGL_NO_CONTEXT;
     EGLSurface egl_surface_ = EGL_NO_SURFACE;
+    bool buffer_age_{false};
+    PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swap_damage_{nullptr};
+    bool surface_invalidated_{true};
     wl_egl_window* egl_window_ = nullptr;
 #if defined(NEKOMOTE_HAS_VULKAN)
     VkHostC vk_host_{};
@@ -917,6 +923,7 @@ void Host::Impl::refresh_availability()
     if (!wallpaper_ || host_unavailable_ == unavailable)
         return;
     host_unavailable_ = unavailable;
+    surface_invalidated_ = true;
     check(nekomote_wallpaper_set_output_available(wallpaper_, !unavailable),
           "set host availability");
     check(nekomote_wallpaper_advance(wallpaper_, 0), "flush availability audio commands");
@@ -1021,6 +1028,7 @@ void Host::Impl::reconnect_graphics()
         egl_check(eglMakeCurrent(egl_display_, egl_surface_, egl_surface_, egl_context_),
                   "restore GL context to output");
         egl_check(eglSwapInterval(egl_display_, 0), "restore EGL swap interval");
+        surface_invalidated_ = true;
     }
 #if defined(NEKOMOTE_HAS_VULKAN)
     else
@@ -1099,6 +1107,20 @@ void Host::Impl::initialize_egl()
     nekomote::host_gpu::verify_opengl(options_.gpu, load_gl, egl_display_);
     // wl_surface.frame owns pacing. Avoid an additional swap-interval wait.
     egl_check(eglSwapInterval(egl_display_, 0), "set EGL swap interval");
+    buffer_age_ = nekomote::host_gpu::supports_buffer_age(egl_display_);
+    if (buffer_age_)
+    {
+        const auto* name =
+            host_gpu::egl_extension(egl_display_, "EGL_KHR_swap_buffers_with_damage")
+                ? "eglSwapBuffersWithDamageKHR"
+            : host_gpu::egl_extension(egl_display_, "EGL_EXT_swap_buffers_with_damage")
+                ? "eglSwapBuffersWithDamageEXT"
+                : nullptr;
+        if (name)
+            swap_damage_ =
+                reinterpret_cast<PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC>(eglGetProcAddress(name));
+    }
+
     wallpaper_ = nekomote_wallpaper_create(load_gl);
 }
 
@@ -1189,6 +1211,7 @@ void Host::Impl::resize()
 {
     if (!needs_resize_)
         return;
+    surface_invalidated_ = true;
     if (!logical_width_ || !logical_height_ ||
         logical_width_ > static_cast<uint32_t>(INT_MAX / scale_) ||
         logical_height_ > static_cast<uint32_t>(INT_MAX / scale_))
@@ -1465,6 +1488,33 @@ void Host::Impl::write_capture(const std::vector<uint8_t>& pixels) const
         throw std::runtime_error("cannot write diagnostic capture file");
 }
 
+void Host::Impl::present_gl()
+{
+    if (!swap_damage_)
+    {
+        egl_check(eglSwapBuffers(egl_display_, egl_surface_), "present wallpaper");
+        return;
+    }
+    // EGL accepts lower-left physical pixel coordinates, as reported by GL.
+    // A count of zero asks EGL to present the entire buffer.
+    nekomote_surface_damage damage{};
+    check(nekomote_wallpaper_get_surface_damage(wallpaper_, &damage), "query EGL damage");
+    EGLint rectangles[NEKOMOTE_SURFACE_DAMAGE_REGIONS * 4];
+    EGLint count = 0;
+    for (const auto& region : damage.regions)
+    {
+        if (region.width <= 0 || region.height <= 0)
+            continue;
+        auto* r = rectangles + 4 * count++;
+        r[0] = region.x;
+        r[1] = region.y;
+        r[2] = region.width;
+        r[3] = region.height;
+    }
+    egl_check(swap_damage_(egl_display_, egl_surface_, rectangles, count),
+              "present wallpaper with damage");
+}
+
 void Host::Impl::render()
 {
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -1516,6 +1566,13 @@ void Host::Impl::render()
         check(vk_host_c_bind_target(&vk_host_, wallpaper_, target), "set Vulkan target");
     }
 #endif
+    if (buffer_age_ && (swap_damage_ || nekomote_wallpaper_has_background(wallpaper_)))
+    {
+        const auto age =
+            surface_invalidated_ ? 0U : nekomote::host_gpu::buffer_age(egl_display_, egl_surface_);
+        check(nekomote_wallpaper_set_gl_surface_target(wallpaper_, 0, age), "set EGL surface");
+        surface_invalidated_ = false;
+    }
     check(nekomote_wallpaper_render_frame(wallpaper_), "render wallpaper");
     if (options_.role == SurfaceRole::layer || options_.desktop_input)
         check(nekomote_wallpaper_render_ui(wallpaper_, static_cast<float>(dt)), "render controls");
@@ -1551,7 +1608,7 @@ void Host::Impl::render()
     }
     else
 #endif
-        egl_check(eglSwapBuffers(egl_display_, egl_surface_), "present wallpaper");
+        present_gl();
     if (capture_frame)
         write_capture(capture);
     retry_frame_ = false;

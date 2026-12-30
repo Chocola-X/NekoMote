@@ -34,7 +34,7 @@ class VulkanGlBridge
     Frame begin_frame(QSize size);
     // GL copies the changed regions to qt_fbo between external GPU semaphores.
     // Report age zero to the wallpaper when Qt replaces its copy of the image.
-    void present(unsigned qt_fbo, const nekomote_vk_damage& damage);
+    void present(unsigned qt_fbo, const nekomote_surface_damage& damage);
     unsigned validation_errors() const noexcept;
 
   private:

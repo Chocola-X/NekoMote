@@ -22,7 +22,7 @@ static unsigned fail_allocation;
 static unsigned live_allocations;
 static void* allocations[16];
 static VkResult present_result;
-static VkRectLayerKHR observed_regions[NEKOMOTE_VK_DAMAGE_REGIONS];
+static VkRectLayerKHR observed_regions[NEKOMOTE_SURFACE_DAMAGE_REGIONS];
 static uint32_t observed_count;
 static unsigned present_calls;
 static unsigned destroyed_framebuffers, destroyed_views;
@@ -269,7 +269,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkQueuePresentKHR(VkQueue queue, const VkP
             !hints->pRegions)
             abort();
         const VkPresentRegionKHR* region = hints->pRegions;
-        if (!region->rectangleCount || region->rectangleCount > NEKOMOTE_VK_DAMAGE_REGIONS)
+        if (!region->rectangleCount || region->rectangleCount > NEKOMOTE_SURFACE_DAMAGE_REGIONS)
             abort();
         observed_count = region->rectangleCount;
         memcpy(observed_regions, region->pRectangles, observed_count * sizeof(*observed_regions));
@@ -381,7 +381,7 @@ static void incremental_case(void)
     host.direct_frame = 1;
     host.incremental_swapchain = 1;
     present_result = VK_SUCCESS;
-    nekomote_vk_damage damage = {{{1, 4, 9, 7}, {0, 0, 0, 0}, {57, 40, 7, 8}}};
+    nekomote_surface_damage damage = {{{1, 4, 9, 7}, {0, 0, 0, 0}, {57, 40, 7, 8}}};
     host.present_frame = 1;
     expect(vk_host_c_present(&host, &damage) == 0 && !observed_count,
            "the first presentation updates the entire surface");

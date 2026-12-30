@@ -89,37 +89,37 @@ nekomote_error WallpaperInstance::set_vk_target(render_vk::Target target,
     target.origin = rows == NEKOMOTE_VK_TOP_FIRST ? render_vk::TargetOrigin::TopLeft
                                                   : render_vk::TargetOrigin::BottomLeft;
     if (image_age)
-        vk_history_.attach(target, *image_age);
+        history_.attach(target, *image_age);
     presentation_dirty_ = true;
     vk_target_ = target;
     vk_target_set_ = true;
     return NEKOMOTE_OK;
 }
 
-nekomote_error WallpaperInstance::vk_surface_damage(nekomote_vk_damage& damage) const
+#endif
+
+nekomote_error WallpaperInstance::surface_damage(nekomote_surface_damage& damage) const
 {
-    static_assert(std::size(nekomote_vk_damage{}.regions) ==
-                  render_vk::SurfaceHistory::Regions{}.size());
-    if (backend_ != WallpaperBackend::Vulkan)
-    {
-        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan damage on OpenGL wallpaper");
-        return NEKOMOTE_ERROR_UNSUPPORTED;
-    }
-    const auto regions = vk_target_set_ && vk_target_.history ? vk_history_.damage() : std::nullopt;
+    static_assert(std::size(nekomote_surface_damage{}.regions) ==
+                  render::SurfaceHistory::Regions{}.size());
+    bool recorded = gl_tracking_;
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (backend_ == WallpaperBackend::Vulkan)
+        recorded = vk_target_set_ && vk_target_.history;
+#endif
+    const auto regions = recorded ? history_.damage() : std::nullopt;
     if (!regions)
     {
-        set_error(NEKOMOTE_ERROR_INVALID_INPUT, "no rendered Vulkan surface for this frame");
+        set_error(NEKOMOTE_ERROR_INVALID_INPUT, "no rendered surface for this frame");
         return NEKOMOTE_ERROR_INVALID_INPUT;
     }
     for (std::size_t i = 0; i < regions->size(); ++i)
     {
         const auto& r = (*regions)[i];
-        damage.regions[i] = {r.offset.x, r.offset.y, static_cast<int>(r.extent.width),
-                             static_cast<int>(r.extent.height)};
+        damage.regions[i] = {r.x, r.y, r.width, r.height};
     }
     return NEKOMOTE_OK;
 }
-#endif
 
 WallpaperInstance::~WallpaperInstance()
 {
@@ -261,10 +261,15 @@ nekomote_error WallpaperInstance::set_output_size(int width, int height)
         set_error(NEKOMOTE_ERROR_INVALID_INPUT, "negative output size");
         return NEKOMOTE_ERROR_INVALID_INPUT;
     }
-#if defined(NEKOMOTE_HAS_VULKAN)
     if (width != output_width_ || height != output_height_)
+    {
+        history_.invalidate();
+        gl_image_age_.reset();
+        gl_tracking_ = false;
+#if defined(NEKOMOTE_HAS_VULKAN)
         vk_target_set_ = false;
 #endif
+    }
     output_width_ = width;
     output_height_ = height;
     presentation_dirty_ = true;
@@ -319,10 +324,27 @@ void WallpaperInstance::set_render_target_fbo(std::uint32_t fbo)
     if (render_target_fbo_ != fbo)
         presentation_dirty_ = true;
     render_target_fbo_ = fbo;
+    gl_image_age_.reset();
+    gl_tracking_ = false;
+}
+
+nekomote_error WallpaperInstance::set_gl_surface(std::uint32_t fbo, std::uint32_t age)
+{
+    if (backend_ != WallpaperBackend::OpenGL)
+    {
+        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "OpenGL surface on Vulkan wallpaper");
+        return NEKOMOTE_ERROR_UNSUPPORTED;
+    }
+    set_render_target_fbo(fbo);
+    gl_image_age_ = age;
+    return NEKOMOTE_OK;
 }
 
 void WallpaperInstance::reset_gpu_resources()
 {
+    history_.invalidate();
+    gl_image_age_.reset();
+    gl_tracking_ = false;
     fps_overlay_.reset();
 #if defined(NEKOMOTE_HAS_VULKAN)
     vk_target_set_ = false;
@@ -611,6 +633,8 @@ void WallpaperInstance::handle_background_poll()
 
 nekomote_error WallpaperInstance::advance(double dt)
 {
+    gl_image_age_.reset();
+    gl_tracking_ = false;
 #if defined(NEKOMOTE_HAS_VULKAN)
     vk_target_set_ = false;
 #endif
@@ -696,63 +720,49 @@ nekomote_error WallpaperInstance::render_frame()
     const float cx = static_cast<float>(w) * .5f;
     const float cy = static_cast<float>(h) * .5f;
 
-    if (backend_ == WallpaperBackend::OpenGL)
+    // Background, outgoing and current draws all use the same acquired
+    // image and clipping history. Keep the transparent order on both APIs.
+    const auto draw =
+        [&](const auto& target, const auto& renderer, const auto& outgoing, const auto& background)
     {
-        renderer_->prepare_centered(controller_.current_instance()->frame(), w, h, group_alpha);
+        renderer->prepare_centered(controller_.current_instance()->frame(), w, h, group_alpha);
         if (in_crossfade)
-            previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
-        const render_gl::Target target{render_target_fbo_, w, h};
+            outgoing->prepare_centered(controller_.previous_instance()->frame(), w, h);
+        auto contents = render::TargetContents::Clear;
         if (!bg_frame.commands.empty())
         {
-            background_renderer_->prepare(bg_frame);
-            background_renderer_->release_unused_textures();
-            background_renderer_->render(target, {0, 0, 1, clear});
+            background->prepare(bg_frame);
+            background->release_unused_textures();
+            background->render(target, {0, 0, 1, clear});
+            contents = render::TargetContents::Preserve;
         }
-        const auto tc = !bg_frame.commands.empty() ? render_gl::TargetContents::Preserve
-                                                   : render_gl::TargetContents::Clear;
         if (in_crossfade)
         {
-            previous_renderer_->render(
+            outgoing->render(
                 target,
-                {cx, cy, 1, clear, 1.0f - fade_alpha, controller_.previous_program()->mirror()},
-                tc);
-            renderer_->render(target, {cx, cy, 1, clear, fade_alpha, controller_.mirror()},
-                              render_gl::TargetContents::Preserve);
+                {cx, cy, 1, clear, 1.f - fade_alpha, controller_.previous_program()->mirror()},
+                contents);
+            contents = render::TargetContents::Preserve;
         }
-        else
-        {
-            renderer_->render(target, {cx, cy, 1, clear, fade_alpha, controller_.mirror()}, tc);
-        }
+        renderer->render(target, {cx, cy, 1, clear, fade_alpha, controller_.mirror()}, contents);
+    };
+    if (backend_ == WallpaperBackend::OpenGL)
+    {
+        render_gl::Target target{render_target_fbo_, w, h};
+        // The host vouches for one acquisition only. Keep the damage
+        // through render_ui, but never reuse it for an untracked draw.
+        gl_tracking_ = false;
+        if (!gl_image_age_.value_or(0))
+            history_.invalidate();
+        if (gl_image_age_)
+            history_.attach(target, *gl_image_age_);
+        gl_image_age_.reset();
+        draw(target, renderer_, previous_renderer_, background_renderer_);
+        gl_tracking_ = target.history != nullptr;
     }
 #if defined(NEKOMOTE_HAS_VULKAN)
     else
-    {
-        vk_renderer_->prepare_centered(controller_.current_instance()->frame(), w, h, group_alpha);
-        if (in_crossfade)
-            vk_previous_renderer_->prepare_centered(controller_.previous_instance()->frame(), w, h);
-        const render_vk::Target target = vk_target_;
-        if (!bg_frame.commands.empty())
-        {
-            vk_background_renderer_->prepare(bg_frame);
-            vk_background_renderer_->release_unused_textures();
-            vk_background_renderer_->render(target, {0, 0, 1, clear});
-        }
-        const auto tc = !bg_frame.commands.empty() ? render_vk::TargetContents::Preserve
-                                                   : render_vk::TargetContents::Clear;
-        if (in_crossfade)
-        {
-            vk_previous_renderer_->render(
-                target,
-                {cx, cy, 1, clear, 1.0f - fade_alpha, controller_.previous_program()->mirror()},
-                tc);
-            vk_renderer_->render(target, {cx, cy, 1, clear, fade_alpha, controller_.mirror()},
-                                 render_vk::TargetContents::Preserve);
-        }
-        else
-        {
-            vk_renderer_->render(target, {cx, cy, 1, clear, fade_alpha, controller_.mirror()}, tc);
-        }
-    }
+        draw(vk_target_, vk_renderer_, vk_previous_renderer_, vk_background_renderer_);
 #endif
     // A later advance(0) can set this again when asynchronous work completes.
     presentation_dirty_ = false;
@@ -843,7 +853,7 @@ nekomote_error WallpaperInstance::render_ui(float dt)
 #endif
     {
         ui_renderer_.resize(output_width_, output_height_);
-        ui_renderer_.set_render_target(render_target_fbo_);
+        ui_renderer_.set_render_target(render_target_fbo_, gl_tracking_ ? &history_ : nullptr);
     }
     if (!panel_.text_ready)
     {

@@ -119,14 +119,14 @@ extern "C"
      * Wayland callers must cancel an uncommitted frame callback on retry.
      * Optional hints must cover every change since the previous presentation.
      * Passing NULL always requests a full update. */
-    int vk_host_c_present(VkHostC* host, const nekomote_vk_damage* damage);
+    int vk_host_c_present(VkHostC* host, const nekomote_surface_damage* damage);
 
     static inline int vk_host_c_present_wallpaper(VkHostC* host, const nekomote_wallpaper* wp)
     {
         if (!host->direct_frame || !host->incremental_swapchain)
             return vk_host_c_present(host, NULL);
-        nekomote_vk_damage damage;
-        if (nekomote_wallpaper_get_vk_surface_damage(wp, &damage) != NEKOMOTE_OK)
+        nekomote_surface_damage damage;
+        if (nekomote_wallpaper_get_surface_damage(wp, &damage) != NEKOMOTE_OK)
             return -1;
         return vk_host_c_present(host, &damage);
     }

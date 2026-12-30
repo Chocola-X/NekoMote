@@ -2,6 +2,7 @@
 
 #include <nekomote/image.hpp>
 #include <nekomote/render_frame.hpp>
+#include <nekomote/render_surface.hpp>
 
 #include <vulkan/vulkan.h>
 
@@ -37,13 +38,11 @@ struct DeviceContext
 // draws directly into a native display target. Scratch attachments always use
 // BottomLeft, independently of the target.
 // All renderer resources must be destroyed before the host device.
-enum class TargetOrigin
-{
-    BottomLeft,
-    TopLeft
-};
-
-class SurfaceHistory;
+using render::Capacity;
+using render::SurfaceHistory;
+using render::TargetContents;
+using render::TargetOrigin;
+using render::View;
 
 struct Target
 {
@@ -52,72 +51,11 @@ struct Target
     int width{0}, height{0};
     TargetOrigin origin{TargetOrigin::BottomLeft};
     SurfaceHistory* history{nullptr}; // Borrowed for this frame, see SurfaceHistory::attach.
-};
-
-struct View
-{
-    float origin_x{0}, origin_y{0}, scale{1};
-    std::array<float, 4> clear{0, 0, 0, 0};
-    float alpha{1};
-    bool flip_x{false};
-    bool operator==(const View&) const = default;
-};
-
-// One per independently presented surface. The host attaches it once to a
-// retained image, then uses the same target for Clear, Preserve and UI draws.
-// No images or GPU handles are owned. Ages outside the ring force full redraw.
-class SurfaceHistory
-{
-  public:
-    // Zero means unknown contents. N means the intact result from N surface
-    // frames ago. Do not count offscreen frames. Start each new image at zero.
-    void attach(Target& target, std::uint32_t image_age) noexcept;
-
-    // Covers both changes to the acquired image and changes since the last
-    // surface frame, in physical rows. No result until the first Clear after
-    // attach. For presentation attach exactly once per frame, resetting the
-    // age after any failed presentation.
-    // Keep the model and two separated UI areas (e.g. an icon and a panel).
-    using Regions = std::array<VkRect2D, 3>;
-    std::optional<Regions> damage() const noexcept;
-
-  private:
-    friend class Renderer;
-    friend class UiRenderer;
-
-    struct Entry
+    std::uint64_t image_key() const noexcept
     {
-        VkFramebuffer framebuffer{};
-        Regions regions{};
-    };
-    std::array<Entry, 8> frames_{};
-    std::size_t current_{0};
-    Entry previous_{};
-    int width_{0}, height_{0};
-    TargetOrigin origin_{};
-    View base_{};
-    std::uint64_t revision_{0};
-    std::weak_ptr<const FrameProducer> producer_;
-    std::weak_ptr<const void> image_;
-
-    Regions restore(const Target& target, const View& base, std::uint64_t revision,
-                    const std::shared_ptr<const FrameProducer>& producer,
-                    const std::shared_ptr<const void>& image) noexcept;
-    static void include(VkRect2D& area, VkRect2D rect) noexcept;
-    void cover_model(VkRect2D rect) noexcept;
-    void cover_ui(VkRect2D rect) noexcept;
-};
-
-enum class TargetContents
-{
-    Clear,
-    Preserve
-};
-
-struct Capacity
-{
-    std::size_t vertices{0}, indices{0}, commands{0}, textures{0};
-    std::size_t mask_commands{0}, masks{0};
+        // Non-dispatchable handles are 64-bit, pointer or integer.
+        return reinterpret_cast<std::uint64_t>(framebuffer);
+    }
 };
 
 class Renderer

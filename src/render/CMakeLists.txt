@@ -1,0 +1,4 @@
+add_library(nekomote_render_surface STATIC surface_history.cpp)
+add_library(nekomote::render_surface ALIAS nekomote_render_surface)
+target_include_directories(nekomote_render_surface PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nekomote_render_surface PUBLIC nekomote::model PRIVATE nekomote_warnings)

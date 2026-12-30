@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "frame_validation.hpp"
 #include "shader_source.hpp"
 
 namespace nekomote::render_gl
@@ -447,9 +448,38 @@ void UiRenderer::resize(int viewport_width, int viewport_height)
     viewport_height_ = viewport_height;
 }
 
-void UiRenderer::set_render_target(std::uint32_t framebuffer)
+void UiRenderer::set_render_target(std::uint32_t framebuffer, render::SurfaceHistory* history)
 {
     framebuffer_ = framebuffer;
+    history_ = history;
+}
+
+void UiRenderer::cover(const std::vector<float>& vertices) const noexcept
+{
+    if (!history_)
+        return;
+    render::Bounds b;
+    for (std::size_t i = 0; i < vertices.size(); i += 2)
+        b.include(vertices[i], vertices[i + 1]);
+    // Use the actual GL scissor in bottom-up framebuffer rows. Bounds
+    // include a pixel on each side to cover raster rounding.
+    int l = 0, r = viewport_width_, y = 0, t = viewport_height_;
+    if (!clip_stack_.empty())
+    {
+        const auto& c = clip_stack_.back();
+        l = std::max(l, c.sx);
+        r = std::min(r, c.sx + c.sw);
+        y = std::max(y, c.sy);
+        t = std::min(t, c.sy + c.sh);
+    }
+    const float h = static_cast<float>(viewport_height_);
+    const float left = std::max(static_cast<float>(l), std::floor(b.left) - 1);
+    const float bottom = std::max(static_cast<float>(y), h - std::ceil(b.bottom) - 1);
+    const float right = std::min(static_cast<float>(r), std::ceil(b.right) + 1);
+    const float top = std::min(static_cast<float>(t), h - std::floor(b.top) + 1);
+    if (right > left && top > bottom)
+        history_->cover_ui({static_cast<int>(left), static_cast<int>(bottom),
+                            static_cast<int>(right - left), static_cast<int>(top - bottom)});
 }
 
 void UiRenderer::begin_frame()
@@ -617,6 +647,7 @@ void UiRenderer::flush_rects()
     glUniform1f(rect_uniforms_.pixel_scale, 1.0f);
     glUniform2f(rect_uniforms_.viewport, static_cast<float>(viewport_width_),
                 static_cast<float>(viewport_height_));
+    cover(rect_vertices_);
     glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(rect_vertices_.size() / 2));
     ++draw_call_count_;
     rect_vertices_.clear();
@@ -701,6 +732,7 @@ void UiRenderer::flush_text()
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, font_atlas_.texture_id());
     glUniform1i(text_uniforms_.sampler, 0);
+    cover(text_vertices_);
     glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(text_vertices_.size() / 2));
     ++draw_call_count_;
     text_vertices_.clear();
@@ -750,6 +782,7 @@ void UiRenderer::flush_icons()
     glBindTexture(GL_TEXTURE_2D, icon_texture_);
     glUniform1i(icon_uniforms_.sampler, 0);
     glUniform4f(icon_uniforms_.color, icon_tint_.r, icon_tint_.g, icon_tint_.b, icon_tint_.a);
+    cover(icon_vertices_);
     glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(icon_vertices_.size() / 2));
     ++draw_call_count_;
     icon_vertices_.clear();
@@ -826,6 +859,7 @@ void UiRenderer::flush_triangles()
     glUseProgram(tri_shader_);
     glUniform2f(tri_uniforms_.viewport, static_cast<float>(viewport_width_),
                 static_cast<float>(viewport_height_));
+    cover(tri_vertices_);
     glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(tri_vertices_.size() / 2));
     ++draw_call_count_;
     tri_vertices_.clear();

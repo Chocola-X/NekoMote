@@ -275,6 +275,8 @@ void NekoWallpaperItem::setAssetsDir(const QString& value)
         set_status(1);
     else
         set_status(0);
+    // Changing the root must also repaint an already paused item.
+    update();
     emit assetsDirChanged();
 }
 

@@ -255,6 +255,131 @@ TEST_CASE("GPU cropped atlas storage preserves filtering and original clamp edge
     REQUIRE(glGetError() == GL_NO_ERROR);
 }
 
+TEST_CASE("A GL base over black covers every pixel even with translucent texels", "[gpu][surface]")
+{
+    Context context;
+    render_gl::Renderer base(glfwGetProcAddress);
+    Output output;
+    output.resize(64, 64);
+    const render_gl::Target target{output.framebuffer, 64, 64};
+    base.reserve({4, 6, 2, 1});
+    base.upload_texture(TextureId{1}, kAtlas);
+    const auto vertices = quad(0, 0, 1, 1, .7f);
+    const std::array<DrawCommand, 1> quad_command{{{TextureId{1}, 0, 6}}};
+    const std::array<DrawCommand, 2> triangles{{{TextureId{1}, 0, 3}, {TextureId{1}, 3, 3}}};
+    const std::array<std::uint32_t, 6> half{0, 1, 2, 0, 1, 2};
+    // Poison the target first. Two separate triangle commands always use
+    // the regular clear and blending path, even with full-screen bounds.
+    const auto draw = [&](std::span<const std::uint32_t> indices,
+                          std::span<const DrawCommand> commands, render_gl::View view)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, output.framebuffer);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(.9f, .2f, .7f, .5f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        base.prepare({vertices, indices, commands, ColorComposition::PremultipliedOver});
+        base.render(target, view);
+        return base.capture(target);
+    };
+    for (const auto view :
+         {render_gl::View{0, 0, 1, {0, 0, 0, 1}, .8f},
+          render_gl::View{0, 0, 1, {0, 0, 0, 1}, 1, true},
+          render_gl::View{0, 0, 1, {.1f, .1f, .1f, .5f}}, render_gl::View{2, 0, 1, {0, 0, 0, 1}}})
+    {
+        const auto full = std::span(kIndices).first(6);
+        REQUIRE(draw(full, quad_command, view).pixels == draw(full, triangles, view).pixels);
+        REQUIRE(draw(half, quad_command, view).pixels == draw(half, triangles, view).pixels);
+    }
+    REQUIRE(glGetError() == GL_NO_ERROR);
+}
+
+TEST_CASE("Retained GL surfaces restore moving foreground and controls by image age",
+          "[gpu][surface]")
+{
+    Context context;
+    render_gl::Renderer base(glfwGetProcAddress);
+    auto model = base.create_peer();
+    render_gl::UiRenderer ui;
+    REQUIRE(ui.init(64, 64));
+    Output first, second, reference;
+    for (auto* out : {&first, &second, &reference})
+        out->resize(64, 64);
+    base.reserve({4, 6, 1, 1});
+    model.reserve({4, 6, 1, 1});
+    base.upload_texture(TextureId{1}, kAtlas);
+    model.upload_texture(TextureId{1}, ImageRgba8{1, 1, {30, 100, 240, 160}});
+    const auto vertices = quad(0, 0, 1, 1);
+    const std::array<DrawCommand, 1> command{{{TextureId{1}, 0, 6}}};
+    RenderFrame background{vertices, std::span(kIndices).first(6), command,
+                           ColorComposition::PremultipliedOver};
+    background.producer = std::make_shared<FrameProducer>();
+    background.revision = 1;
+    model.prepare(background);
+    render_gl::SurfaceHistory history;
+    const auto draw = [&](int step, render_gl::Target target)
+    {
+        base.render(target, {0, 0, 1, {0, 0, 0, 1}});
+        if (step % 3 != 2)
+            model.render(target, {step % 2 ? 39.f : 8.f, 7.f, .25f, {}, 1, step == 3},
+                         render_gl::TargetContents::Preserve);
+        ui.set_render_target(target.framebuffer, target.history);
+        ui.begin_frame();
+        if (step < 3 || step == 5)
+        {
+            ui.push_clip_rect(3, 4, 16, 16);
+            ui.draw_solid_rect(0, 0, 64, 64, {0, 1, 0, .4f});
+            ui.pop_clip_rect();
+            ui.draw_solid_rect(53, 50, 5, 6, {1, 0, 0, .7f});
+        }
+        ui.end_frame();
+        return base.capture(target);
+    };
+    std::array<std::uint8_t, 64 * 64 * 4> presented{};
+    const std::array<std::uint32_t, 9> ages{0, 0, 2, 2, 2, 1, 2, 0, 99};
+    for (std::size_t step = 0; step < ages.size(); ++step)
+    {
+        CAPTURE(step);
+        if (step == 4)
+        {
+            background.producer = std::make_shared<FrameProducer>();
+            background.revision = 1;
+        }
+        if (step == 6)
+            ++background.revision;
+        base.prepare(background);
+        render_gl::Target target{step % 2 ? second.framebuffer : first.framebuffer, 64, 64};
+        history.attach(target, ages[step]);
+        REQUIRE_FALSE(history.damage());
+        const auto image = draw(static_cast<int>(step), target);
+        const auto damage = history.damage();
+        REQUIRE(damage);
+        // Step five offers age one on the wrong framebuffer. The other
+        // full redraws cover new storage, changed producer and revision.
+        REQUIRE((damage->front().width == 64) == (step != 2 && step != 3));
+        REQUIRE(image.pixels ==
+                draw(static_cast<int>(step), {reference.framebuffer, 64, 64}).pixels);
+        // Simulate a compositor updating only the reported pixels on the
+        // preceding image. capture() returns top-first rows, GL damage is
+        // bottom-first. These differ when UI or the model disappears.
+        for (const auto& r : *damage)
+        {
+            REQUIRE(r.x >= 0);
+            REQUIRE(r.y >= 0);
+            REQUIRE(r.width >= 0);
+            REQUIRE(r.height >= 0);
+            REQUIRE(r.width <= 64 - r.x);
+            REQUIRE(r.height <= 64 - r.y);
+            for (int y = r.y; y < r.y + r.height; ++y)
+            {
+                const auto offset = ((63 - y) * 64 + r.x) * 4;
+                std::copy_n(image.pixels.data() + offset, r.width * 4, presented.data() + offset);
+            }
+        }
+        REQUIRE(std::equal(presented.begin(), presented.end(), image.pixels.begin()));
+    }
+    REQUIRE(glGetError() == GL_NO_ERROR);
+}
+
 TEST_CASE("A host can reset vertex state before a cached model redraw", "[gpu][host]")
 {
     Context context;
@@ -1488,9 +1613,19 @@ TEST_CASE("Wallpaper ABI initializes the background and UI with early or late ou
     if (!early_size)
         REQUIRE(nekomote_wallpaper_set_output_size(wallpaper.get(), 64, 64) == NEKOMOTE_OK);
     nekomote_wallpaper_set_render_target(wallpaper.get(), output.framebuffer);
+    REQUIRE(nekomote_wallpaper_set_gl_surface_target(nullptr, output.framebuffer, 0) ==
+            NEKOMOTE_ERROR_INVALID_INPUT);
     for (int generation = 0; generation < 2; ++generation)
     {
+        nekomote_surface_damage damage{};
+        REQUIRE(nekomote_wallpaper_set_gl_surface_target(wallpaper.get(), output.framebuffer, 0) ==
+                NEKOMOTE_OK);
+        REQUIRE(nekomote_wallpaper_get_surface_damage(wallpaper.get(), &damage) ==
+                NEKOMOTE_ERROR_INVALID_INPUT);
         REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+        REQUIRE(nekomote_wallpaper_get_surface_damage(wallpaper.get(), &damage) == NEKOMOTE_OK);
+        REQUIRE(damage.regions[0].width == 64);
+        REQUIRE(damage.regions[0].height == 64);
         const auto corner = pixel(reader.capture({output.framebuffer, 64, 64}), 1, 1);
         REQUIRE(corner[0] == 0);
         REQUIRE(corner[1] == (expected_background < 0 ? 0 : 180));
@@ -1527,9 +1662,25 @@ TEST_CASE("Wallpaper ABI initializes the background and UI with early or late ou
         const auto draw_still = [&]
         {
             REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 0) == NEKOMOTE_OK);
+            REQUIRE(nekomote_wallpaper_get_surface_damage(wallpaper.get(), &damage) ==
+                    NEKOMOTE_ERROR_INVALID_INPUT);
+            REQUIRE(nekomote_wallpaper_set_gl_surface_target(wallpaper.get(), output.framebuffer,
+                                                             1) == NEKOMOTE_OK);
             REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
             REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), 1.f / 60) == NEKOMOTE_OK);
         };
+        draw_still();
+        const auto retained = reader.capture({output.framebuffer, 64, 64});
+        glBindFramebuffer(GL_FRAMEBUFFER, output.framebuffer);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.9f, 0.1f, 0.6f, 0.7f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        nekomote_wallpaper_set_render_target(wallpaper.get(), output.framebuffer);
+        REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+        REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), 0) == NEKOMOTE_OK);
+        REQUIRE(nekomote_wallpaper_get_surface_damage(wallpaper.get(), &damage) ==
+                NEKOMOTE_ERROR_INVALID_INPUT);
+        REQUIRE(reader.capture({output.framebuffer, 64, 64}).pixels == retained.pixels);
         draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 0);
         REQUIRE(nekomote_wallpaper_seconds_until_update(wallpaper.get()) == 0);

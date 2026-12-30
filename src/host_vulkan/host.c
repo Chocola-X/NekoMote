@@ -955,15 +955,15 @@ static int submit(VkHostC* h)
     return 0;
 }
 
-static uint32_t present_rectangles(const VkHostC* h, const nekomote_vk_damage* damage,
+static uint32_t present_rectangles(const VkHostC* h, const nekomote_surface_damage* damage,
                                    VkRectLayerKHR* rects)
 {
     if (!h->incremental_swapchain || !h->direct_frame || !h->present_count || !damage)
         return 0;
     uint32_t used = 0;
-    for (uint32_t i = 0; i < NEKOMOTE_VK_DAMAGE_REGIONS; ++i)
+    for (uint32_t i = 0; i < NEKOMOTE_SURFACE_DAMAGE_REGIONS; ++i)
     {
-        const nekomote_vk_region r = damage->regions[i];
+        const nekomote_surface_region r = damage->regions[i];
         if (!r.width || !r.height)
             continue;
         // Fall back to the complete image if a hint cannot be used.
@@ -976,7 +976,7 @@ static uint32_t present_rectangles(const VkHostC* h, const nekomote_vk_damage* d
     return used;
 }
 
-int vk_host_c_present(VkHostC* h, const nekomote_vk_damage* changes)
+int vk_host_c_present(VkHostC* h, const nekomote_surface_damage* changes)
 {
     if (submit(h) != 0)
         return -1;
@@ -990,7 +990,7 @@ int vk_host_c_present(VkHostC* h, const nekomote_vk_damage* changes)
     pi.swapchainCount = 1;
     pi.pSwapchains = &h->swapchain;
     pi.pImageIndices = &h->image_index;
-    VkRectLayerKHR rects[NEKOMOTE_VK_DAMAGE_REGIONS];
+    VkRectLayerKHR rects[NEKOMOTE_SURFACE_DAMAGE_REGIONS];
     const VkPresentRegionKHR damage = {present_rectangles(h, changes, rects), rects};
     const VkPresentRegionsKHR hints = {VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR, NULL, 1, &damage};
     if (damage.rectangleCount)

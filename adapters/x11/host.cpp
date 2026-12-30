@@ -263,6 +263,8 @@ class Host::Impl
     Window root_ = None, window_ = None;
     Colormap colormap_ = None;
     GLXContext context_ = nullptr;
+    bool buffer_age_{false};
+    bool surface_invalidated_{true};
 #if defined(NEKOMOTE_HAS_VULKAN)
     VkHostC vk_host_{};
 #endif
@@ -495,6 +497,7 @@ void Host::Impl::create_window()
         if (!glXMakeCurrent(display_, window_, context_))
             throw std::runtime_error("cannot make GLX context current");
         nekomote::host_gpu::verify_opengl(options_.gpu, load_gl);
+        buffer_age_ = extension(extensions, "GLX_EXT_buffer_age");
         if (extension(extensions, "GLX_EXT_swap_control"))
         {
             auto interval =
@@ -632,6 +635,7 @@ void Host::Impl::refresh_availability()
     if (!wallpaper_ || host_unavailable_ == unavailable)
         return;
     host_unavailable_ = unavailable;
+    surface_invalidated_ = true;
     next_gaze_query_ = {};
     check(nekomote_wallpaper_set_output_available(wallpaper_, !unavailable),
           "set host availability");
@@ -715,11 +719,13 @@ void Host::Impl::handle_event(const XEvent& event)
             closed_ = true;
             break;
         case Expose:
+            surface_invalidated_ = true;
             if (event.xexpose.count == 0)
                 check(nekomote_wallpaper_set_output_size(wallpaper_, width_, height_),
                       "refresh wallpaper output");
             break;
         case ConfigureNotify:
+            surface_invalidated_ = true;
             if (event.xconfigure.width != width_ || event.xconfigure.height != height_)
             {
                 width_ = event.xconfigure.width;
@@ -913,6 +919,14 @@ void Host::Impl::render()
         check(vk_host_c_bind_target(&vk_host_, wallpaper_, target), "set Vulkan target");
     }
 #endif
+    if (buffer_age_ && nekomote_wallpaper_has_background(wallpaper_))
+    {
+        unsigned age = 0;
+        if (!surface_invalidated_)
+            glXQueryDrawable(display_, window_, GLX_BACK_BUFFER_AGE_EXT, &age);
+        check(nekomote_wallpaper_set_gl_surface_target(wallpaper_, 0, age), "set GLX surface");
+        surface_invalidated_ = false;
+    }
     check(nekomote_wallpaper_render_frame(wallpaper_), "render wallpaper");
     check(nekomote_wallpaper_render_ui(wallpaper_, static_cast<float>(dt)), "render controls");
     if (!options_.capture.empty() && rendered_frames_ + 1 == options_.frames)

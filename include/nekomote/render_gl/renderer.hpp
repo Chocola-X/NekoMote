@@ -2,6 +2,7 @@
 
 #include <nekomote/image.hpp>
 #include <nekomote/render_frame.hpp>
+#include <nekomote/render_surface.hpp>
 
 #include <array>
 #include <cstddef>
@@ -18,27 +19,21 @@ using GlLoader = GlProc (*)(const char*);
 // Renderer owns no window/context. Every method and destruction require the
 // same current GL context on its owning graphics thread. Host restores state
 // when sharing a context; this backend owns the state during render calls.
+using render::Capacity;
+using render::SurfaceHistory;
+using render::TargetContents;
+using render::View;
 struct Target
 {
     std::uint32_t framebuffer{0};
     int width{0}, height{0};
-};
-struct View
-{
-    float origin_x{0}, origin_y{0}, scale{1};
-    std::array<float, 4> clear{0, 0, 0, 0}; // premultiplied target clear
-    float alpha{1};                         // global alpha multiplier for all drawn fragments
-    bool flip_x{false};                     // mirror model horizontally about output center
-};
-enum class TargetContents
-{
-    Clear,
-    Preserve
-};
-struct Capacity
-{
-    std::size_t vertices{0}, indices{0}, commands{0}, textures{0};
-    std::size_t mask_commands{0}, masks{0};
+    SurfaceHistory* history{nullptr}; // Borrowed for this frame, see SurfaceHistory::attach.
+    // The default framebuffer is a real image. Zero is reserved for invalid history.
+    std::uint64_t image_key() const noexcept
+    {
+        return std::uint64_t{framebuffer} + 1;
+    }
+    static constexpr auto origin = render::TargetOrigin::BottomLeft;
 };
 class Renderer
 {

@@ -125,7 +125,7 @@ class TouchOverlay
                            std::span(indices_).first(index_count),
                            std::span(commands_).first(command_count)});
         renderer_.render({static_cast<float>(width) * .5f, static_cast<float>(height) * .5f, 1},
-                         BackendContents::Preserve, width, height);
+                         render::TargetContents::Preserve, width, height);
     }
 
   private:

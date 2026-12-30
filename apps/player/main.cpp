@@ -15,7 +15,7 @@
 
 // GLFW owns native windows; keep EGL headers from importing Xlib macros.
 #define EGL_NO_X11
-#include <EGL/egl.h>
+#include <nekomote/host_gpu/egl_buffer_age.hpp>
 
 #include <cstdlib>
 #include <cstring>
@@ -528,6 +528,7 @@ struct Surface
     int logical_width{}, logical_height{}, framebuffer_width{}, framebuffer_height{};
     bool paused{false}, minimized{false}, output_unavailable{false};
     bool presentation_dirty{true};
+    bool surface_invalidated{true};
     ui::Context* ui_context{nullptr};
     const ui::IconState* ui_icon{nullptr};
     const ui::SidebarState* ui_sidebar{nullptr};
@@ -557,6 +558,7 @@ struct Surface
         minimized = value;
         if (value)
             cancel_volume_drag();
+        surface_invalidated = true;
         presentation_dirty = true;
         controller->set_minimized(value);
     }
@@ -565,6 +567,7 @@ struct Surface
         output_unavailable = value;
         if (value)
             cancel_volume_drag();
+        surface_invalidated = true;
         presentation_dirty = true;
         controller->set_output_unavailable(value);
     }
@@ -592,11 +595,13 @@ struct Surface
         auto& s = get(w);
         s.framebuffer_width = width;
         s.framebuffer_height = height;
+        s.surface_invalidated = true;
         s.presentation_dirty = true;
     }
     static void refresh(GLFWwindow* w) noexcept
     {
         get(w).presentation_dirty = true;
+        get(w).surface_invalidated = true;
     }
     static void move(GLFWwindow* w, double x, double y) noexcept
     {
@@ -972,6 +977,10 @@ int run(int argc, char** argv)
         }
     }
     Surface surface{&controller};
+    const EGLDisplay display = o.vulkan() ? EGL_NO_DISPLAY : eglGetCurrentDisplay();
+    const bool retained_gl =
+        !touch_overlay && o.capture.empty() && host_gpu::supports_buffer_age(display);
+    render::SurfaceHistory gl_history;
     // On X11 these two synchronous queries each require a round trip. Track
     // logical and pixel dimensions separately, including scale-only changes.
     glfwSetWindowUserPointer(window.get(), &surface);
@@ -1286,7 +1295,10 @@ int run(int argc, char** argv)
             check(controller.last_error());
         }
         if (w != last_width || h != last_height)
+        {
             surface.presentation_dirty = true;
+            surface.surface_invalidated = true;
+        }
         while (const auto audio_command = controller.pop_audio_command())
             if (gpu.device)
                 (void)gpu.device->submit(*audio_command);
@@ -1375,14 +1387,40 @@ int run(int argc, char** argv)
         RenderFrame bg_frame{};
         if (controller.has_background())
             bg_frame = controller.current_instance()->background_frame();
+        if (retained_gl)
+        {
+            // Exposures can invalidate pixels on every window buffer. A
+            // frame without a base also breaks the chain of known images.
+            render_gl::Target target{0, w, h};
+            if (!bg_frame.commands.empty())
+            {
+                const auto age =
+                    surface.surface_invalidated
+                        ? 0U
+                        : host_gpu::buffer_age(display, eglGetCurrentSurface(EGL_DRAW));
+                if (!age)
+                    gl_history = {};
+                gl_history.attach(target, age);
+                surface.surface_invalidated = false;
+            }
+            else
+                surface.surface_invalidated = true;
+            gpu.renderer->set_gl_history(target.history);
+            if (gpu.background_renderer)
+                gpu.background_renderer->set_gl_history(target.history);
+            if (gpu.previous_renderer)
+                gpu.previous_renderer->set_gl_history(target.history);
+            if (ui_ready)
+                ui_renderer.set_target(target);
+        }
         if (!bg_frame.commands.empty())
         {
             gpu.background_renderer->prepare(bg_frame);
             gpu.background_renderer->release_unused_textures();
-            gpu.background_renderer->render({0, 0, 1, clear}, player::BackendContents::Clear, w, h);
+            gpu.background_renderer->render({0, 0, 1, clear}, render::TargetContents::Clear, w, h);
         }
-        const auto target_contents = !bg_frame.commands.empty() ? player::BackendContents::Preserve
-                                                                : player::BackendContents::Clear;
+        const auto target_contents = !bg_frame.commands.empty() ? render::TargetContents::Preserve
+                                                                : render::TargetContents::Clear;
         if (in_crossfade)
         {
             gpu.previous_renderer->render({static_cast<float>(w) * .5f, static_cast<float>(h) * .5f,
@@ -1391,7 +1429,7 @@ int run(int argc, char** argv)
                                           target_contents, w, h);
             gpu.renderer->render({static_cast<float>(w) * .5f, static_cast<float>(h) * .5f, 1,
                                   clear, fade_alpha, controller.mirror()},
-                                 player::BackendContents::Preserve, w, h);
+                                 render::TargetContents::Preserve, w, h);
         }
         else
         {
@@ -1671,7 +1709,14 @@ int run(int argc, char** argv)
 #endif
         }
         else
+        {
             glfwSwapBuffers(window.get());
+            if (retained_gl && glfwGetError(nullptr) != GLFW_NO_ERROR)
+            {
+                surface.presentation_dirty = true;
+                surface.surface_invalidated = true;
+            }
+        }
         limit_frame(now);
         if (o.measure != 0 && !surface.minimized)
         {

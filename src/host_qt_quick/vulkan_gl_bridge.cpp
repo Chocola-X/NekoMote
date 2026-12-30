@@ -301,9 +301,10 @@ struct VulkanGlBridge::Impl
             // does not establish GL/Vulkan import compatibility.
             if (std::memcmp(driver_uuid.data(), ids.driverUUID, VK_UUID_SIZE) != 0)
                 continue;
-            if (std::none_of(
-                    uuids.begin(), uuids.end(), [&ids](const auto& uuid)
-                    { return std::memcmp(uuid.data(), ids.deviceUUID, VK_UUID_SIZE) == 0; }))
+            if (std::none_of(uuids.begin(), uuids.end(),
+                             [&ids](const auto& uuid) {
+                                 return std::memcmp(uuid.data(), ids.deviceUUID, VK_UUID_SIZE) == 0;
+                             }))
                 continue;
             vk_check(vkEnumerateDeviceExtensionProperties(candidate, nullptr, &count, nullptr),
                      "Enumerate device extensions");
@@ -676,7 +677,7 @@ struct VulkanGlBridge::Impl
                 requested.height()};
     }
 
-    void present(unsigned qt_fbo, const nekomote_vk_damage& damage)
+    void present(unsigned qt_fbo, const nekomote_surface_damage& damage)
     {
         require_context();
         if (!recording)
@@ -855,7 +856,7 @@ VulkanGlBridge::Frame VulkanGlBridge::begin_frame(QSize size)
     const auto target = impl_->begin_frame(size);
     return {target, impl_->image_released ? 1U : 0U};
 }
-void VulkanGlBridge::present(unsigned qt_fbo, const nekomote_vk_damage& damage)
+void VulkanGlBridge::present(unsigned qt_fbo, const nekomote_surface_damage& damage)
 {
     impl_->present(qt_fbo, damage);
 }

@@ -1554,20 +1554,15 @@ extern "C"
         return bind_vk_target(wp, target, rows, image_age);
     }
 
-    nekomote_error nekomote_wallpaper_get_vk_surface_damage(const nekomote_wallpaper* wp,
-                                                            nekomote_vk_damage* damage)
+    nekomote_error nekomote_wallpaper_get_surface_damage(const nekomote_wallpaper* wp,
+                                                         nekomote_surface_damage* damage)
     {
         if (!wp || !wp->instance || !damage)
         {
             set_error(NEKOMOTE_ERROR_INVALID_INPUT, "null wallpaper or damage output");
             return NEKOMOTE_ERROR_INVALID_INPUT;
         }
-#if defined(NEKOMOTE_HAS_VULKAN)
-        return wallpaper_call([&] { return wp->instance->vk_surface_damage(*damage); });
-#else
-        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan backend not built");
-        return NEKOMOTE_ERROR_UNSUPPORTED;
-#endif
+        return wallpaper_call([&] { return wp->instance->surface_damage(*damage); });
     }
 
     nekomote_error nekomote_wallpaper_set_config_path(nekomote_wallpaper* wp, const char* path)
@@ -1691,6 +1686,17 @@ extern "C"
     {
         if (wp && wp->instance)
             wp->instance->set_render_target_fbo(fbo);
+    }
+
+    nekomote_error nekomote_wallpaper_set_gl_surface_target(nekomote_wallpaper* wp, uint32_t fbo,
+                                                            uint32_t image_age)
+    {
+        if (!wp || !wp->instance)
+        {
+            set_error(NEKOMOTE_ERROR_INVALID_INPUT, "null wallpaper");
+            return NEKOMOTE_ERROR_INVALID_INPUT;
+        }
+        return wallpaper_call([&] { return wp->instance->set_gl_surface(fbo, image_age); });
     }
 
     nekomote_error nekomote_wallpaper_set_ui_top_inset(nekomote_wallpaper* wp, int pixels)

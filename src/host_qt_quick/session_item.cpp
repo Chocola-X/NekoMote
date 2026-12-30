@@ -179,15 +179,7 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
     {
         if (!state_)
         {
-            if (auto* context = QOpenGLContext::currentContext())
-            {
-                auto* gl = context->functions();
-                gl->glDisable(GL_SCISSOR_TEST);
-                gl->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                gl->glClearColor(0, 0, 0, 0);
-                gl->glClear(GL_COLOR_BUFFER_BIT);
-                reset_gl_state();
-            }
+            clear_output();
             return;
         }
         if (faulted_)
@@ -218,6 +210,13 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
                 output_size_ = {};
                 clock_attached_ = false;
                 needs_rebuild_ = false;
+            }
+            // An unconfigured item has no model draw to initialize the
+            // FBO. Discard the old output without acquiring a device image.
+            if (!state_->loaded && (assets_mode_ ? assets_dir_.empty() : model_path_.empty()))
+            {
+                clear_output();
+                return;
             }
 #if defined(NEKOMOTE_HAS_VULKAN)
             if (bridge_)
@@ -280,9 +279,9 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
             }
             if (!state_->loaded)
             {
-                if (assets_mode_ && !assets_dir_.empty())
+                if (assets_mode_)
                     check(nekomote_wallpaper_load_initial(state_->wallpaper.get()), "load initial");
-                else if (!assets_mode_ && !model_path_.empty())
+                else
                     check(nekomote_wallpaper_load_model(state_->wallpaper.get(),
                                                         model_path_.c_str(), session_path_.c_str()),
                           "load model");
@@ -330,13 +329,10 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
                 else
 #endif
                 {
-                    auto* gl = QOpenGLContext::currentContext()->functions();
-                    gl->glDisable(GL_SCISSOR_TEST);
-                    gl->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    gl->glClearColor(0, 0, 0, 0);
-                    gl->glClear(GL_COLOR_BUFFER_BIT);
-                    nekomote_wallpaper_set_render_target(state_->wallpaper.get(),
-                                                         framebufferObject()->handle());
+                    check(nekomote_wallpaper_set_gl_surface_target(state_->wallpaper.get(),
+                                                                   framebufferObject()->handle(),
+                                                                   framebuffer_dirty_ ? 0U : 1U),
+                          "set OpenGL surface");
                 }
                 check(nekomote_wallpaper_render_frame(state_->wallpaper.get()), "render frame");
                 check(nekomote_wallpaper_render_ui(state_->wallpaper.get(),
@@ -345,10 +341,9 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
 #if defined(NEKOMOTE_HAS_VULKAN)
                 if (bridge_)
                 {
-                    nekomote_vk_damage damage{};
-                    check(
-                        nekomote_wallpaper_get_vk_surface_damage(state_->wallpaper.get(), &damage),
-                        "query Vulkan surface damage");
+                    nekomote_surface_damage damage{};
+                    check(nekomote_wallpaper_get_surface_damage(state_->wallpaper.get(), &damage),
+                          "query Vulkan surface damage");
                     bridge_->present(framebufferObject()->handle(), damage);
                 }
 #endif
@@ -412,6 +407,19 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
     void failed(QString diagnostic);
 
   private:
+    void clear_output()
+    {
+        framebuffer_dirty_ = true;
+        if (auto* context = QOpenGLContext::currentContext())
+        {
+            auto* gl = context->functions();
+            gl->glDisable(GL_SCISSOR_TEST);
+            gl->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            gl->glClearColor(0, 0, 0, 0);
+            gl->glClear(GL_COLOR_BUFFER_BIT);
+            reset_gl_state();
+        }
+    }
     void reset_gl_state()
     {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)

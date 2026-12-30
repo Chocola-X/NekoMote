@@ -108,8 +108,7 @@ void verify_input_limit(const QString& assets)
     window.show();
     wait_for([&] { return item.queryRenderedFrames() >= 3 || item.status() == 2; });
     require(item.status() == 1, "input fixture failed to load");
-    const auto snapshot = [&]
-    {
+    const auto snapshot = [&] {
         return static_cast<nekomote::qt_quick::WallpaperItemBase&>(item)
             .get_item_state()
             .global_gaze;
@@ -274,7 +273,10 @@ int main(int argc, char** argv)
         QObject::connect(item.get(), &nekomote::qt_quick::WallpaperItemBase::failed, &window,
                          [&](const QString& message) { error = message; });
         window.show();
-        wait_for([&] { return item->queryRenderedFrames() >= 4 || !error.isEmpty(); });
+        // A deterministic pose has no elapsed animation time. Once its FBO is
+        // populated, further timer ticks should reuse those pixels.
+        wait_for(
+            [&] { return item->queryRenderedFrames() >= (measure ? 4u : 1u) || !error.isEmpty(); });
         require(error.isEmpty(), qPrintable(error));
         auto* timer = item->findChild<QTimer*>();
         require(timer && timer->isActive() && timer->interval() == 17, "60 FPS timer missing");
@@ -337,7 +339,12 @@ int main(int argc, char** argv)
         };
         if (measure)
             run_for(2000);
-        sample("limited60", false);
+        const auto limited = sample(measure ? "limited60" : "fixed60", false);
+        if (!measure)
+        {
+            require(timer_ticks >= 3, "fixed pose did not receive frame timer ticks");
+            require(limited == 0, "unchanged fixed pose was redrawn");
+        }
         item->setPaused(true);
         run_for(250);
         const auto before = measure ? QImage{} : capture(*item);
@@ -384,6 +391,9 @@ int main(int argc, char** argv)
             run_for(150);
             require(sample("paused_reloaded", true) == 0,
                     "paused model reload did not settle after synchronizing playback");
+            // Resume a running clock before checking the number of new draws.
+            state->deterministic = false;
+            state->config_dirty = true;
         }
         item->setPaused(false);
         auto frames = item->queryRenderedFrames();
@@ -418,7 +428,6 @@ int main(int argc, char** argv)
         wait_for([&] { return item->queryRenderedFrames() > frames + 2; });
         if (!measure)
         {
-            state->deterministic = false;
             for (int fps : {0, 60, 0})
             {
                 frames = item->queryRenderedFrames();

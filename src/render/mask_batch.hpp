@@ -1,6 +1,7 @@
 #pragma once
 
 #include <nekomote/render_frame.hpp>
+#include <nekomote/render_surface.hpp>
 
 #include <array>
 #include <cstddef>
@@ -65,11 +66,6 @@ inline void collect_mask_bounds(const RenderFrame& frame, std::vector<MaskBounds
         if (draw.mask.valid())
             include(bounds[draw.mask.value - 1].content, draw);
 }
-
-struct Clip
-{
-    int x{0}, y{0}, width{0}, height{0};
-};
 
 // RGB5_A1 union blending leaves channels with zero source unchanged. Both shaders
 // use 1 = green, 2 = red, 3 = blue. Zero disables masking.

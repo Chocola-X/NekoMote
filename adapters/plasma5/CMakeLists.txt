@@ -6,8 +6,8 @@ if(NEKOMOTE_BUILD_PLASMA_PROBE)
     message(FATAL_ERROR "Plasma 6 probes are not Plasma 5 hosts; set NEKOMOTE_BUILD_PLASMA_PROBE=OFF")
 endif()
 foreach(target nekomote_model nekomote_runtime nekomote_asset_io nekomote_stb
-               nekomote_application nekomote_render_gl nekomote_abi nekomote_audio
-               nekomote_ui nekomote_gl_loader)
+               nekomote_application nekomote_render_surface nekomote_render_gl nekomote_abi
+               nekomote_audio nekomote_ui nekomote_gl_loader)
     set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endforeach()
 if(TARGET nekomote_render_vk)

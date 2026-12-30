@@ -106,7 +106,8 @@ void main() {
         color.a *= use_mask < 0 ? 1.0 - coverage : coverage;
     }
     if (protection_pass != 0 && color.a < 0.0000001) discard;
-    frag=vec4(premultiply != 0 ? color.rgb*color.a : color.rgb,color.a);
+    // A full base over opaque black yields premultiplied RGB and alpha 1.
+    frag=vec4(premultiply != 0 ? color.rgb*color.a : color.rgb,premultiply == 2 ? 1.0 : color.a);
 })";
 constexpr const char* kBlitVertex = R"(
 #if __VERSION__ < 130
@@ -373,6 +374,8 @@ struct Renderer::Impl
     std::vector<DrawCommand> commands, mask_commands;
     std::vector<MaskDefinition> masks;
     std::vector<MaskBounds> mask_bounds;
+    Bounds coverage;
+    bool base_quad{};
     std::size_t mask_command_capacity{0}, mask_capacity{0};
     std::size_t vertex_capacity{0}, index_capacity{0}, command_capacity{0}, texture_capacity{0};
     std::uint64_t prepared_revision{0};
@@ -666,13 +669,13 @@ void Renderer::prepare(RenderFrame frame)
         frame.mask_commands.size() > p.mask_command_capacity ||
         frame.masks.size() > p.mask_capacity)
         throw std::runtime_error("frame exceeds reserved capacity");
-    const auto coverage =
+    p.coverage =
         render::validate_geometry(frame, p.es2() ? std::numeric_limits<std::uint16_t>::max()
                                                  : std::numeric_limits<std::uint32_t>::max());
     if (frame.composition == ColorComposition::ProtectedStraight &&
         p.shared->api == ShaderApi::Desktop)
     {
-        p.horizontal_extent = std::max({0.f, -coverage.left, coverage.right});
+        p.horizontal_extent = std::max({0.f, -p.coverage.left, p.coverage.right});
     }
     if (p.es2())
     {
@@ -712,6 +715,7 @@ void Renderer::prepare(RenderFrame frame)
         if (mask.first_command > frame.mask_commands.size() ||
             mask.command_count > frame.mask_commands.size() - mask.first_command)
             throw std::runtime_error("invalid mask command range");
+    p.base_quad = render::is_base_quad(frame, p.coverage);
     render::collect_mask_bounds(frame, p.mask_bounds);
 
     glBindBuffer(GL_ARRAY_BUFFER, p.vbo);
@@ -881,6 +885,32 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     if (compact && (!p.centered_ready || view.origin_x != static_cast<float>(target.width) * 0.5f ||
                     view.scale != 1.0f))
         throw std::runtime_error("compact output requires centered preparation and unit scale");
+    // Replay a stable, single-texture base only in the regions previously
+    // covered by foreground. A solid clear can still report presentation damage.
+    const bool restore_base = target.history && contents == TargetContents::Clear &&
+                              p.composition == ColorComposition::PremultipliedOver &&
+                              p.commands.size() == 1 && !p.commands.front().mask.valid() &&
+                              p.prepared_revision && p.prepared_producer;
+    const bool opaque_base = contents == TargetContents::Clear && p.base_quad &&
+                             view.origin_x == 0 && view.origin_y == 0 && view.scale == 1 &&
+                             view.clear == std::array<float, 4>{0, 0, 0, 1} &&
+                             p.coverage.right == static_cast<float>(target.width) &&
+                             p.coverage.bottom == static_cast<float>(target.height);
+    SurfaceHistory::Regions restore{};
+    if (restore_base)
+    {
+        const auto* texture = p.find_texture(p.commands.front().texture);
+        if (!texture)
+            throw std::runtime_error("prepared base texture is unavailable");
+        restore = target.history->restore(target, view, p.prepared_revision, p.prepared_producer,
+                                          texture->image);
+    }
+    else if (target.history)
+    {
+        if (contents == TargetContents::Clear)
+            target.history->restore(target, {0, 0, 1, view.clear}, 0, {}, {});
+        target.history->cover_model(clip(p.coverage, target, view));
+    }
     const RectangleBinding rectangle_binding(p.shared->atlas_target);
     const GLuint color_fbo = isolated ? p.color_target->framebuffer : target.framebuffer;
     glBindFramebuffer(GL_FRAMEBUFFER, color_fbo);
@@ -897,7 +927,9 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         glClearColor(0, 0, 0, 0);
     else
         glClearColor(view.clear[0], view.clear[1], view.clear[2], view.clear[3]);
-    if (isolated || contents == TargetContents::Clear)
+    if (restore_base)
+        glEnable(GL_SCISSOR_TEST);
+    else if (!opaque_base && (isolated || contents == TargetContents::Clear))
         glClear(GL_COLOR_BUFFER_BIT);
     glUseProgram(p.shared->program);
     if (p.legacy())
@@ -915,7 +947,7 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
     glUniform1i(p.shared->flip_x, view.flip_x ? 1 : 0);
     glUniform2f(p.shared->projection, 2.0f / static_cast<float>(target.width),
                 -2.0f / static_cast<float>(target.height));
-    int premultiply = straight ? 0 : 1;
+    int premultiply = straight ? 0 : (opaque_base ? 2 : 1);
     glUniform1i(p.shared->premultiply, premultiply);
     glUniform1i(p.shared->protection_pass, 0);
     glUniform1i(p.shared->mask_write, 0);
@@ -999,7 +1031,8 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             glUniform1i(p.shared->use_mask, 0);
         }
         p.bind_texture(command.texture, uv_texture);
-        const int command_premultiply = command.blend == BlendMode::Multiply || !straight ? 1 : 0;
+        const int command_premultiply =
+            opaque_base ? 2 : (command.blend == BlendMode::Multiply || !straight ? 1 : 0);
         if (command_premultiply != premultiply)
         {
             premultiply = command_premultiply;
@@ -1025,9 +1058,22 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                 glBlendFuncSeparate(straight ? GL_SRC_ALPHA : GL_ONE, GL_ONE_MINUS_SRC_ALPHA,
                                     GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
-        p.draw_elements(command);
+        if (restore_base)
+        {
+            for (const auto area : restore)
+            {
+                if (!area.width || !area.height)
+                    continue;
+                glScissor(area.x, area.y, area.width, area.height);
+                if (!opaque_base)
+                    glClear(GL_COLOR_BUFFER_BIT);
+                p.draw_elements(command);
+            }
+        }
+        else
+            p.draw_elements(command);
     }
-    if (masked)
+    if (masked || restore_base)
         glDisable(GL_SCISSOR_TEST);
     if (isolated)
     {

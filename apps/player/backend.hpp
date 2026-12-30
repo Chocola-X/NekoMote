@@ -12,10 +12,10 @@
 #include <nekomote/render_frame.hpp>
 #include <nekomote/render_gl/renderer.hpp>
 #include <nekomote/render_gl/ui_renderer.hpp>
+#include <nekomote/render_surface.hpp>
 
 #include <GLFW/glfw3.h>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -31,24 +31,6 @@
 
 namespace nekomote::player
 {
-struct BackendView
-{
-    float origin_x{0}, origin_y{0}, scale{1};
-    std::array<float, 4> clear{0, 0, 0, 0};
-    float alpha{1};
-    bool flip_x{false};
-};
-enum class BackendContents
-{
-    Clear,
-    Preserve
-};
-struct BackendCapacity
-{
-    std::size_t vertices{0}, indices{0}, commands{0}, textures{0};
-    std::size_t mask_commands{0}, masks{0};
-};
-
 // Player GPU boundary. Application sessions only produce RenderFrame; this
 // execution object never decides model switching, input or wallpaper settings.
 class BackendRenderer
@@ -85,13 +67,13 @@ class BackendRenderer
 #endif
         return peer;
     }
-    void reserve(BackendCapacity c)
+    void reserve(render::Capacity c)
     {
         if (gl_)
-            gl_->reserve({c.vertices, c.indices, c.commands, c.textures, c.mask_commands, c.masks});
+            gl_->reserve(c);
 #if defined(NEKOMOTE_HAS_VULKAN)
         if (vk_)
-            vk_->reserve({c.vertices, c.indices, c.commands, c.textures, c.mask_commands, c.masks});
+            vk_->reserve(c);
 #endif
     }
     void upload_texture(TextureId id, ImageViewRgba8 image, TextureRegion region = {})
@@ -141,6 +123,10 @@ class BackendRenderer
             vk_->prepare_centered(frame, width, height, alpha);
 #endif
     }
+    void set_gl_history(render::SurfaceHistory* history) noexcept
+    {
+        gl_history_ = history;
+    }
 #if defined(NEKOMOTE_HAS_VULKAN)
     void set_target(render_vk::Target target, VkHost& host)
     {
@@ -148,21 +134,16 @@ class BackendRenderer
         host_ = &host;
     }
 #endif
-    void render(const BackendView& v, BackendContents contents, int width, int height)
+    void render(const render::View& view, render::TargetContents contents, int width, int height)
     {
         if (gl_)
-            gl_->render({0, width, height},
-                        {v.origin_x, v.origin_y, v.scale, v.clear, v.alpha, v.flip_x},
-                        contents == BackendContents::Clear ? render_gl::TargetContents::Clear
-                                                           : render_gl::TargetContents::Preserve);
+            gl_->render({0, width, height, gl_history_}, view, contents);
 #if defined(NEKOMOTE_HAS_VULKAN)
         if (vk_)
         {
             if (!host_ || target_.width != width || target_.height != height)
                 throw std::runtime_error("Vulkan renderer target not bound");
-            vk_->render(target_, {v.origin_x, v.origin_y, v.scale, v.clear, v.alpha, v.flip_x},
-                        contents == BackendContents::Clear ? render_vk::TargetContents::Clear
-                                                           : render_vk::TargetContents::Preserve);
+            vk_->render(target_, view, contents);
         }
 #endif
     }
@@ -190,6 +171,7 @@ class BackendRenderer
   private:
     BackendRenderer() = default;
     std::unique_ptr<render_gl::Renderer> gl_;
+    render::SurfaceHistory* gl_history_{nullptr};
 #if defined(NEKOMOTE_HAS_VULKAN)
     std::unique_ptr<render_vk::Renderer> vk_;
     render_vk::Target target_{};
@@ -268,6 +250,11 @@ class BackendUiRenderer
         if (vk_)
             vk_->destroy_icon(id);
 #endif
+    }
+    void set_target(render_gl::Target target)
+    {
+        if (gl_)
+            gl_->set_render_target(target.framebuffer, target.history);
     }
 #if defined(NEKOMOTE_HAS_VULKAN)
     void set_target(render_vk::Target target)

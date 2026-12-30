@@ -1,6 +1,7 @@
 #pragma once
 
 #include <nekomote/image.hpp>
+#include <nekomote/render_surface.hpp>
 #include <nekomote/ui/font.hpp>
 #include <nekomote/ui/painter.hpp>
 
@@ -60,7 +61,7 @@ class UiRenderer : public nekomote::ui::Painter
     bool init(int viewport_width, int viewport_height);
     void resize(int viewport_width, int viewport_height);
     // Backend-local host target, bound by the next begin_frame().
-    void set_render_target(std::uint32_t framebuffer);
+    void set_render_target(std::uint32_t framebuffer, render::SurfaceHistory* history = nullptr);
     bool init_font(const std::string& font_path, float pixel_height);
 
     // Icon texture management. Returns an opaque ID for use with draw_icon.
@@ -103,6 +104,8 @@ class UiRenderer : public nekomote::ui::Painter
   private:
     bool initialized_{false};
     std::uint32_t framebuffer_{0};
+    render::SurfaceHistory* history_{nullptr};
+    void cover(const std::vector<float>& vertices) const noexcept;
     float global_alpha_{1.0f};
     int viewport_width_{0};
     int viewport_height_{0};
