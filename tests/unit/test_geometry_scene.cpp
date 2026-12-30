@@ -3647,8 +3647,8 @@ TEST_CASE("Curved grid vertices and individual hit samples agree through both ro
 {
     auto asset = rig();
     asset.parts.resize(1);
-    // Integer grid points keep the saved corner projection exact. The enclosing
-    // curve still projects to non-binary UVs, including points beyond its edge.
+    // Grid points land on integer pixels, but the interpolation ratios and
+    // the enclosing curve's UVs need not be exactly representable.
     asset.icons["atlas/a"] = {"atlas", 5, 2, 18, 18, 3, 1};
     auto sprite_layer = layer("sprite", 0, sprite());
     sprite_layer.mesh_division = 10;
@@ -3682,14 +3682,18 @@ TEST_CASE("Curved grid vertices and individual hit samples agree through both ro
     const auto vertices = instance.frame().vertices;
     REQUIRE(vertices.size() == 7 * 7);
     REQUIRE(vertices[24].x != 6.0f);
+    // Fused multiply-add can leave a double-precision residual at zero when
+    // interpolating opposite corners. Keep the tolerance below one float ULP
+    // at every nonzero grid coordinate in this fixture.
+    constexpr double kProjectionTolerance = 1e-12;
     for (std::size_t i = 0; i < vertices.size(); ++i)
     {
         const Vec2 pixel{5.0f + 3.0f * static_cast<float>(i % 7),
                          2.0f + 3.0f * static_cast<float>(i / 7)};
         const auto expected = instance.sample_atlas_point(node, pixel);
         CAPTURE(i);
-        REQUIRE(vertices[i].x == expected.x);
-        REQUIRE(vertices[i].y == expected.y);
+        REQUIRE_THAT(vertices[i].x, Catch::Matchers::WithinAbs(expected.x, kProjectionTolerance));
+        REQUIRE_THAT(vertices[i].y, Catch::Matchers::WithinAbs(expected.y, kProjectionTolerance));
     }
 }
 

@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -93,11 +94,16 @@ def check_manifest(stage):
 
 
 def elf_info(path):
-    header = run("readelf", "-h", str(path))
-    machine = re.search(r"Machine:\s*(.+)", header).group(1).strip()
+    # readelf translates field names such as "Machine" using the host locale.
+    env = dict(os.environ, LC_ALL="C")
+    header = run("readelf", "-h", str(path), env=env)
+    match = re.search(r"Machine:\s*(.+)", header)
+    if not match:
+        raise ValueError(f"missing ELF architecture in {path}")
+    machine = match.group(1).strip()
     if machine not in MACHINES:
         raise ValueError(f"unsupported ELF architecture: {machine}")
-    dynamic = run("readelf", "-d", str(path))
+    dynamic = run("readelf", "-d", str(path), env=env)
     needed = re.findall(r"\(NEEDED\).*\[(.+?)\]", dynamic)
     if any("/" in name for name in needed):
         raise ValueError(f"non-relocatable DT_NEEDED in {path}")
@@ -105,7 +111,7 @@ def elf_info(path):
     for entry in [entry for group in paths for entry in group.split(":")]:
         if entry and not (entry == "$ORIGIN" or entry.startswith("$ORIGIN/")):
             raise ValueError(f"non-relative RPATH in {path}: {entry}")
-    symbols = run("readelf", "--dyn-syms", "--wide", str(path))
+    symbols = run("readelf", "--dyn-syms", "--wide", str(path), env=env)
     undefined = "\n".join(line for line in symbols.splitlines() if " UND " in line)
     # Qt explicitly excludes its private API from its binary compatibility promise.
     public_qt5_exports = []
