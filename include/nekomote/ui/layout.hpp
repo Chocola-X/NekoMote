@@ -29,7 +29,9 @@ class Context
     void clear_input_clip_rect();
 
     void begin_frame();
-    void end_frame();
+    // Finish consuming input. A press can activate a menu entry after its
+    // previous value was drawn. Present the result on the next callback.
+    bool end_frame();
 
     bool captures_mouse() const
     {

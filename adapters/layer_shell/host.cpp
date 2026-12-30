@@ -4,6 +4,7 @@
 
 #include <nekomote/host_gpu/gl_context.hpp>
 #include <nekomote/host_gpu/gpu.hpp>
+#include <nekomote/host_session/display_context.hpp>
 #include <nekomote/host_session/monitor.hpp>
 
 #include "desktop_gaze.hpp"
@@ -875,8 +876,9 @@ void Host::Impl::create_toplevel()
     if (!toplevel_)
         throw std::runtime_error("cannot create renderer toplevel");
     static const xdg_toplevel_listener events{
-        [](void*, xdg_toplevel*, int32_t, int32_t, wl_array*) {}, [](void* data, xdg_toplevel*)
-        { static_cast<Impl*>(data)->surface_closed_ = true; }, nullptr, nullptr};
+        [](void*, xdg_toplevel*, int32_t, int32_t, wl_array*) {},
+        [](void* data, xdg_toplevel*) { static_cast<Impl*>(data)->surface_closed_ = true; },
+        nullptr, nullptr};
     listen_check(xdg_toplevel_add_listener(toplevel_, &events, this));
     xdg_toplevel_set_app_id(toplevel_, "uk.nekopara.nekomote.gnome45");
     xdg_toplevel_set_title(toplevel_, "NekoMote");
@@ -1488,14 +1490,21 @@ void Host::Impl::render()
             update_desktop_gaze();
         check(nekomote_wallpaper_advance(wallpaper_, dt), "advance wallpaper");
     }
-    const bool paused = nekomote_wallpaper_paused(wallpaper_) != 0;
-    if (!retry_frame_ && paused && options_.capture.empty() &&
-        !nekomote_wallpaper_needs_render(wallpaper_))
+    // A retained window already contains this image. Keep polling at the
+    // selected rate. Uncapped presentation relies on the window system for
+    // pacing, and fixed-step diagnostics count actual submitted frames.
+    if (!retry_frame_ && !options_.frames && !nekomote_wallpaper_needs_render(wallpaper_))
     {
-        last_frame_ = now;
-        idle_wait_ = true;
-        next_frame_ = now + std::chrono::milliseconds(500);
-        return;
+        idle_wait_ = nekomote_wallpaper_paused(wallpaper_) != 0;
+        const auto delay =
+            idle_wait_ ? std::chrono::milliseconds(500)
+                       : host_session::frame_interval(nekomote_wallpaper_fps_limit(wallpaper_));
+        if (delay > Clock::duration::zero())
+        {
+            last_frame_ = now;
+            next_frame_ = now + delay;
+            return;
+        }
     }
     idle_wait_ = false;
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -1548,12 +1557,7 @@ void Host::Impl::render()
     retry_frame_ = false;
     ++rendered_frames_;
     last_frame_ = now;
-    const int fps = nekomote_wallpaper_fps_limit(wallpaper_);
-    if (fps < 0)
-        throw std::runtime_error("invalid wallpaper FPS limit");
-    next_frame_ = fps ? now + std::chrono::duration_cast<Clock::duration>(
-                                  std::chrono::duration<double>(1.0 / fps))
-                      : now;
+    next_frame_ = now + host_session::frame_interval(nekomote_wallpaper_fps_limit(wallpaper_));
     if (options_.frames && rendered_frames_ >= options_.frames)
         closed_ = true;
 }

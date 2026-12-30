@@ -78,12 +78,14 @@ void Context::begin_frame()
         painter_->begin_frame();
 }
 
-void Context::end_frame()
+bool Context::end_frame()
 {
+    const bool pressed = mouse_pressed_;
     clear_input_clip_rect();
     mouse_pressed_ = false;
     mouse_released_ = false;
     scroll_delta_ = 0.0f;
+    return pressed;
 }
 
 bool Context::toggle_icon(IconState& icon, std::uint32_t texture_id)

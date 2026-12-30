@@ -1154,6 +1154,22 @@ int run(int argc, char** argv)
     {
         glfwSetKeyCallback(window.get(), Surface::key);
     }
+    const auto limit_frame = [&](Clock::time_point now)
+    {
+        if (current_fps_limit > 0)
+        {
+            const auto deadline = now + std::chrono::duration_cast<Clock::duration>(
+                                            std::chrono::duration<double>(1.0 / current_fps_limit));
+            while (!glfwWindowShouldClose(window.get()))
+            {
+                const auto remaining =
+                    std::chrono::duration<double>(deadline - Clock::now()).count();
+                if (remaining <= 0)
+                    break;
+                glfwWaitEventsTimeout(remaining);
+            }
+        }
+    };
     while (!glfwWindowShouldClose(window.get()))
     {
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -1284,8 +1300,7 @@ int run(int argc, char** argv)
         else
             controller.set_audio_level(0);
         const auto begin = Clock::now();
-        if (o.capture.empty())
-            controller.advance(elapsed);
+        const bool redraw = o.capture.empty() && controller.advance(elapsed);
         // A fade can end during advance. Retire its GPU resources before the
         // next recording, while all previous submissions are complete.
         if (gpu.previous_renderer && !controller.previous_instance())
@@ -1307,6 +1322,15 @@ int run(int argc, char** argv)
         }
         check(controller.last_error());
         controller.clear_error();
+        // The compositor retains the displayed window. Still poll, advance
+        // and pace every tick. Measurements always count actual submissions.
+        if (!redraw && !surface.presentation_dirty && !surface.paused && current_fps_limit > 0 &&
+            o.measure == 0 && o.capture.empty() && o.check_window.empty() &&
+            (!ui_ready || !controller.config().show_fps))
+        {
+            limit_frame(now);
+            continue;
+        }
         controller.prepare_frame();
         check(controller.last_error(), controller.current_program(),
               controller.current_character_name());
@@ -1377,6 +1401,8 @@ int run(int argc, char** argv)
         }
         if (touch_overlay)
             touch_overlay->render(*controller.current_instance(), w, h);
+        const float icon_scale = ui_icon.press_scale;
+        bool menu_pressed = false;
         if (ui_ready && (o.capture.empty() || !o.capture_ui.empty()) && o.check_window.empty())
         {
             ui_context.begin_frame();
@@ -1449,7 +1475,7 @@ int run(int argc, char** argv)
                 ui_sidebar.moved = false;
             }
             ui_icon.position_reset = ui_sidebar.position_reset = false;
-            ui_context.end_frame();
+            menu_pressed = ui_context.end_frame() && ui_sidebar.open;
             ui_renderer.end_frame();
         }
         if (!o.capture.empty())
@@ -1628,8 +1654,10 @@ int run(int argc, char** argv)
             }
             check(controller.last_error());
         }
-        surface.presentation_dirty = (ui_ready && ui::has_pending_animation(ui_icon, ui_sidebar)) ||
-                                     controller.current_instance()->frame().revision == 0;
+        surface.presentation_dirty =
+            (ui_ready && (menu_pressed || ui::has_pending_animation(ui_icon, ui_sidebar) ||
+                          (!surface.paused && icon_scale != ui_icon.press_scale))) ||
+            controller.current_instance()->frame().revision == 0;
         const auto cpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
         if (o.vulkan())
         {
@@ -1644,19 +1672,7 @@ int run(int argc, char** argv)
         }
         else
             glfwSwapBuffers(window.get());
-        if (current_fps_limit > 0)
-        {
-            const auto deadline = now + std::chrono::duration_cast<Clock::duration>(
-                                            std::chrono::duration<double>(1.0 / current_fps_limit));
-            while (!glfwWindowShouldClose(window.get()))
-            {
-                const auto remaining =
-                    std::chrono::duration<double>(deadline - Clock::now()).count();
-                if (remaining <= 0)
-                    break;
-                glfwWaitEventsTimeout(remaining);
-            }
-        }
+        limit_frame(now);
         if (o.measure != 0 && !surface.minimized)
         {
             // Sample consecutive successful frame completions. The animation

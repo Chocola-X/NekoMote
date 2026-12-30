@@ -633,7 +633,9 @@ nekomote_error WallpaperInstance::advance(double dt)
     if (audio_device_)
         audio_device_->set_volume(panel_.muted ? 0.0f : panel_.volume);
     controller_.set_audio_level(audio_device_ ? audio_device_->snapshot().rms : 0.0f);
-    controller_.advance(dt);
+    const bool redraw = controller_.advance(dt);
+    if (!paused_ && (redraw || controller_.config().show_fps))
+        presentation_dirty_ = true;
     // advance can retire the previous session on this frame. Drop the
     // matching renderer before recording into the new target.
     if (previous_renderer_ && !controller_.previous_instance())
@@ -855,8 +857,10 @@ nekomote_error WallpaperInstance::render_ui(float dt)
         panel_.text_ready = true;
     }
     const auto revision = controller_.current_instance()->frame().revision;
+    const float icon_scale = panel_.icon.press_scale;
     draw_ui(*painter, std::min(dt, .25f));
     presentation_dirty_ = presentation_dirty_ ||
+                          (!paused_ && panel_.icon.press_scale != icon_scale) ||
                           ui::has_pending_animation(panel_.icon, panel_.sidebar) ||
                           controller_.current_instance()->frame().revision != revision;
     return NEKOMOTE_OK;
@@ -924,7 +928,8 @@ void WallpaperInstance::draw_ui(ui::Painter& painter, float dt)
         panel_.icon.moved = panel_.sidebar.moved = false;
     }
     panel_.icon.position_reset = panel_.sidebar.position_reset = false;
-    ui_context_.end_frame();
+    if (ui_context_.end_frame() && panel_.sidebar.open)
+        presentation_dirty_ = true;
     painter.end_frame();
 }
 

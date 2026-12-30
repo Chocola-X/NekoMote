@@ -151,7 +151,9 @@ class WallpaperController
     std::filesystem::path background_path(int index) const noexcept;
 
     // === Session advance ===
-    void advance(double elapsed_seconds);
+    // True when this step needs a model or transition redraw. Callers also
+    // track target, input, UI and resource changes, and check last_error().
+    bool advance(double elapsed_seconds);
     void prepare_frame();
 
     // === Fit ===

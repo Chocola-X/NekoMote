@@ -1016,6 +1016,10 @@ void SessionInstance::clear_background() noexcept
     data.bg_fade_progress = 1.0;
     data.bg_fade_duration = 0;
 }
+bool SessionInstance::background_fading() const noexcept
+{
+    return impl_->bg_target.texture.value != 0;
+}
 RenderFrame SessionInstance::background_frame() const noexcept
 {
     auto& data = *impl_;

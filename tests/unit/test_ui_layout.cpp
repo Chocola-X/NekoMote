@@ -316,6 +316,22 @@ TEST_CASE("UI Input capture state machine", "[ui_layout]")
     sidebar.dragging = false;
 }
 
+TEST_CASE("A menu press requests one more draw even when released in the same frame", "[ui_layout]")
+{
+    MockPainter painter;
+    Context ctx;
+    ctx.init(&painter);
+    ctx.mouse_move(40, 20);
+    ctx.mouse_button(0, 1);
+    ctx.mouse_button(0, 0);
+    ctx.begin_frame();
+    REQUIRE(ctx.drawer_header("Group", false, 0, 0, 160, 40, Style{}));
+    REQUIRE(ctx.end_frame());
+    ctx.begin_frame();
+    REQUIRE_FALSE(ctx.drawer_header("Group", true, 0, 0, 160, 40, Style{}));
+    REQUIRE_FALSE(ctx.end_frame());
+}
+
 TEST_CASE("UI Icon toggle vs drag distinction", "[ui_layout]")
 {
     MockPainter painter;

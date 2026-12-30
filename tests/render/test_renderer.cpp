@@ -1498,31 +1498,54 @@ TEST_CASE("Wallpaper ABI initializes the background and UI with early or late ou
         const auto icon = pixel(reader.capture({output.framebuffer, 64, 64}), 34, 30);
         REQUIRE(icon[0] > 200);
         REQUIRE(icon[2] > 200);
+        if (generation == 0)
+        {
+            // Even a retained output must advance on every callback. At
+            // 120 Hz two callbacks accumulate one authored animation tick.
+            REQUIRE_FALSE(nekomote_wallpaper_paused(wallpaper.get()));
+            REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 0) == NEKOMOTE_OK);
+            REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+            REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), 0) == NEKOMOTE_OK);
+            REQUIRE_FALSE(nekomote_wallpaper_needs_render(wallpaper.get()));
+            REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 120) == NEKOMOTE_OK);
+            REQUIRE_FALSE(nekomote_wallpaper_needs_render(wallpaper.get()));
+            REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 120) == NEKOMOTE_OK);
+            REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()));
+            REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+            REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), 0) == NEKOMOTE_OK);
+            REQUIRE_FALSE(nekomote_wallpaper_needs_render(wallpaper.get()));
+        }
         REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), -1) == NEKOMOTE_ERROR_INVALID_INPUT);
         REQUIRE(nekomote_wallpaper_set_paused(wallpaper.get(), 1) == NEKOMOTE_OK);
-        const auto draw_paused = [&]
+        const auto draw_still = [&]
         {
             REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 0) == NEKOMOTE_OK);
             REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
             REQUIRE(nekomote_wallpaper_render_ui(wallpaper.get(), 1.f / 60) == NEKOMOTE_OK);
         };
-        draw_paused();
+        draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 0);
         REQUIRE(nekomote_wallpaper_set_ui_open(wallpaper.get(), 1) == NEKOMOTE_OK);
-        draw_paused();
+        draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 1);
         for (int i = 0; i < 30; ++i)
-            draw_paused();
+            draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 0);
+        // An open, settled panel can also be retained while playing.
+        REQUIRE(nekomote_wallpaper_set_paused(wallpaper.get(), 0) == NEKOMOTE_OK);
+        draw_still();
+        REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 0) == NEKOMOTE_OK);
+        REQUIRE_FALSE(nekomote_wallpaper_needs_render(wallpaper.get()));
+        REQUIRE(nekomote_wallpaper_set_paused(wallpaper.get(), 1) == NEKOMOTE_OK);
         REQUIRE(nekomote_wallpaper_set_ui_open(wallpaper.get(), 0) == NEKOMOTE_OK);
-        draw_paused();
+        draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 1);
         for (int i = 0; i < 30; ++i)
-            draw_paused();
+            draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 0);
         REQUIRE(nekomote_wallpaper_fit(wallpaper.get()) == NEKOMOTE_OK);
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 1);
-        draw_paused();
+        draw_still();
         REQUIRE(nekomote_wallpaper_needs_render(wallpaper.get()) == 0);
         nekomote_wallpaper_reset_gl(wallpaper.get());
         if (generation == 0)

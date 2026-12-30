@@ -314,11 +314,9 @@ class WallpaperRenderer final : public QObject, public QQuickFramebufferObject::
                       "advance wallpaper");
             state_->initialized_time = state_->initialized_time || !paused_;
             state_->previous_time = now;
-            // needs_render tracks presentation changes, not animation playback.
-            // Keep advancing/polling and dispatching input before this check;
-            // only a paused, unchanged frame can reuse the existing FBO.
-            if (framebuffer_dirty_ || !nekomote_wallpaper_paused(state_->wallpaper.get()) ||
-                nekomote_wallpaper_needs_render(state_->wallpaper.get()))
+            // This FBO still contains the previous complete image. Always
+            // advance and dispatch input first, even between two animation ticks.
+            if (framebuffer_dirty_ || nekomote_wallpaper_needs_render(state_->wallpaper.get()))
             {
 #if defined(NEKOMOTE_HAS_VULKAN)
                 if (bridge_)

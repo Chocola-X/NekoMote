@@ -107,6 +107,37 @@ struct LayoutFixture
 };
 } // namespace
 
+TEST_CASE("Controller reports the last background fade step between two model ticks",
+          "[controller][background][presentation]")
+{
+    LayoutFixture fixture;
+    WallpaperController controller;
+    fixture.install(controller);
+    controller.set_output_size(800, 600);
+    controller.advance(0);
+    controller.prepare_frame();
+    REQUIRE(controller.last_error());
+    const auto* session = controller.current_instance();
+    const auto revision = session->frame().revision;
+    REQUIRE(revision != 0);
+
+    constexpr double step = 1.0 / 240;
+    const nekomote::TextureId first{1}, second{2};
+    controller.confirm_background(-1, {}, first, 2, 2, 0);
+    controller.confirm_background(-1, first, second, 2, 2, 2 * step);
+    REQUIRE(controller.advance(step));
+    REQUIRE(session->background_frame().commands.size() == 2);
+    REQUIRE(controller.advance(step));
+    const auto final = session->background_frame();
+    REQUIRE(final.commands.size() == 1);
+    REQUIRE(final.commands.front().texture == second);
+    REQUIRE(session->frame().revision == revision);
+    REQUIRE_FALSE(controller.advance(step));
+    REQUIRE(controller.advance(step));
+    REQUIRE(session->frame().revision == 0);
+    REQUIRE(controller.last_error());
+}
+
 TEST_CASE("External gaze overrides hover without routing local gestures", "[controller][pointer]")
 {
     LayoutFixture fixture;

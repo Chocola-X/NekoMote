@@ -314,9 +314,11 @@ void Host::Impl::initialize_display()
     }
     if (available.empty())
         throw std::runtime_error("no active XRandR output");
-    auto chosen = std::find_if(
-        available.begin(), available.end(), [&](const Output& value)
-        { return options_.output.empty() ? value.primary : value.name == options_.output; });
+    auto chosen = std::find_if(available.begin(), available.end(),
+                               [&](const Output& value) {
+                                   return options_.output.empty() ? value.primary
+                                                                  : value.name == options_.output;
+                               });
     if (chosen == available.end())
     {
         if (!options_.output.empty())
@@ -649,8 +651,9 @@ void Host::Impl::update_output()
         if (output_present_)
             std::cerr << "XRandR query interrupted: " << error.what() << "; waiting\n";
     }
-    const auto selected = std::find_if(available.begin(), available.end(), [&](const Output& value)
-                                       { return value.name == output_.name; });
+    const auto selected =
+        std::find_if(available.begin(), available.end(),
+                     [&](const Output& value) { return value.name == output_.name; });
     if (selected == available.end())
     {
         if (output_present_)
@@ -883,16 +886,21 @@ void Host::Impl::render()
         sample_gaze(now);
         check(nekomote_wallpaper_advance(wallpaper_, dt), "advance wallpaper");
     }
-    const bool paused = nekomote_wallpaper_paused(wallpaper_) != 0;
-    if (!retry_frame_ && paused && options_.capture.empty() &&
-        !nekomote_wallpaper_needs_render(wallpaper_))
+    // A retained window already contains this image. Keep polling at the
+    // selected rate. Uncapped presentation relies on the window system for
+    // pacing, and fixed-step diagnostics count actual submitted frames.
+    if (!retry_frame_ && !options_.frames && !nekomote_wallpaper_needs_render(wallpaper_))
     {
-        // Keep polling asynchronous/session work, but leave the last presented
-        // framebuffer untouched while the paused presentation is stable.
-        last_frame_ = now;
-        idle_wait_ = true;
-        next_frame_ = now + std::chrono::milliseconds(500);
-        return;
+        idle_wait_ = nekomote_wallpaper_paused(wallpaper_) != 0;
+        const auto delay =
+            idle_wait_ ? std::chrono::milliseconds(500)
+                       : host_session::frame_interval(nekomote_wallpaper_fps_limit(wallpaper_));
+        if (delay > Clock::duration::zero())
+        {
+            last_frame_ = now;
+            next_frame_ = now + delay;
+            return;
+        }
     }
     idle_wait_ = false;
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -929,12 +937,7 @@ void Host::Impl::render()
     retry_frame_ = false;
     ++rendered_frames_;
     last_frame_ = now;
-    const int fps = nekomote_wallpaper_fps_limit(wallpaper_);
-    if (fps < 0)
-        throw std::runtime_error("invalid wallpaper FPS limit");
-    next_frame_ = fps ? now + std::chrono::duration_cast<Clock::duration>(
-                                  std::chrono::duration<double>(1.0 / fps))
-                      : now;
+    next_frame_ = now + host_session::frame_interval(nekomote_wallpaper_fps_limit(wallpaper_));
     if (options_.frames && rendered_frames_ >= options_.frames)
         closed_ = true;
 }

@@ -684,12 +684,17 @@ void WallpaperController::advance_fade(double elapsed_seconds)
     }
 }
 
-void WallpaperController::advance(double elapsed_seconds)
+bool WallpaperController::advance(double elapsed_seconds)
 {
+    // Sample before advancing so the last frame of a fade is always presented.
+    const bool running = !paused_ && !minimized_ && !output_unavailable_;
+    const bool transition = running && elapsed_seconds > 0 &&
+                            (switch_state_ == SwitchState::CrossFade ||
+                             (current_instance_ && current_instance_->background_fading()));
     update_background_phase();
     if (current_instance_)
     {
-        if (!paused_ && !minimized_ && !output_unavailable_)
+        if (running)
             update_gaze();
         accept(current_instance_->advance(elapsed_seconds));
     }
@@ -701,6 +706,7 @@ void WallpaperController::advance(double elapsed_seconds)
     // Character and background transitions share the runtime's bounded budget.
     // Host unavailability and user pause freeze both models and the transition.
     advance_fade(elapsed_seconds);
+    return transition || (current_instance_ && !current_instance_->frame().revision);
 }
 
 void WallpaperController::prepare_frame()

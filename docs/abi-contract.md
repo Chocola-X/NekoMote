@@ -27,11 +27,14 @@ application/ui；拥有 instance/device/surface/swapchain 和提交。所有输�
 到 UI、点击或拖拽，也不额外请求重绘。暂停或失去输出丢弃样本，恢复后重新提交。
 X11 和 layer-shell 启动配置的 `nekomote_launch_options.global_gaze` 使用 0/1，省略时默认开启。
 
-`nekomote_wallpaper_needs_render` 由实例的串行求值线程查询，表示未呈现的输入/输出、
-模型或 UI 更新及未完成的 UI 动画。暂停且返回 0 时可跳过 prepare/render/present，
-仍需低频 advance 轮询异步完成并处理输入、resize、expose 和宿主呈现重试；事件应立即
-结束空闲等待。正常运行仍按 FPS 调度。绘制模型和 UI 后再次查询，面板完全展开/关闭后
-可以静止；UI 动画时间独立于模型暂停。此查询不代替 Vulkan fence/WSI 生命周期契约。
+`nekomote_wallpaper_needs_render` 由实例的串行求值线程在处理输入并调用
+`advance` 后查询。它覆盖未呈现的输出、角色、背景和 UI 变化，包含动画步和渐变。
+上次 `render_frame` 和 `render_ui` 均成功且宿主保留完整画面时，返回 0 可沿用
+该图像。宿主每次更换、重建或发现目标失效，都要强制重画，同名同尺寸也一样。
+正常播放继续按 FPS 调度输入、求值和加载轮询。仅在暂停后可降低轮询频率，
+仍要处理异步完成、输入、尺寸、曝光以及呈现重试。绘制 UI 后再次查询可判断
+面板等动画是否还需继续。UI 动画时间独立于模型暂停。此查询不代替 Vulkan
+fence/WSI 生命周期契约。
 
 `nekomote_wallpaper_fps_limit` 在求值线程读取已保存的帧率限制（0 表示不限帧，错误句柄返回 -1）；GUI 线程只能读取宿主发布的原子快照，不能直接并发查询 Controller。KDE 壁纸 item 依据该值调度更新。
 
