@@ -525,7 +525,7 @@ void apply_background_gpu(GpuHolder& gpu, const fs::path& bg_path, double fade_d
 struct Surface
 {
     application::WallpaperController* controller;
-    GLFWwindow* window;
+    int logical_width{}, logical_height{}, framebuffer_width{}, framebuffer_height{};
     bool paused{false}, minimized{false}, output_unavailable{false};
     bool presentation_dirty{true};
     ui::Context* ui_context{nullptr};
@@ -570,15 +570,29 @@ struct Surface
     }
     Vec2 point(double x, double y) const noexcept
     {
-        int w = 0, h = 0, fw = 0, fh = 0;
-        glfwGetWindowSize(window, &w, &h);
-        glfwGetFramebufferSize(window, &fw, &fh);
-        return {static_cast<float>(w > 0 ? x * fw / w - fw * .5 : 0),
-                static_cast<float>(h > 0 ? y * fh / h - fh * .5 : 0)};
+        return {static_cast<float>(logical_width > 0 ? x * framebuffer_width / logical_width -
+                                                           framebuffer_width * .5
+                                                     : 0),
+                static_cast<float>(logical_height > 0 ? y * framebuffer_height / logical_height -
+                                                            framebuffer_height * .5
+                                                      : 0)};
     }
     static Surface& get(GLFWwindow* w) noexcept
     {
         return *static_cast<Surface*>(glfwGetWindowUserPointer(w));
+    }
+    static void window_size(GLFWwindow* w, int width, int height) noexcept
+    {
+        auto& s = get(w);
+        s.logical_width = width;
+        s.logical_height = height;
+    }
+    static void framebuffer_size(GLFWwindow* w, int width, int height) noexcept
+    {
+        auto& s = get(w);
+        s.framebuffer_width = width;
+        s.framebuffer_height = height;
+        s.presentation_dirty = true;
     }
     static void refresh(GLFWwindow* w) noexcept
     {
@@ -660,10 +674,8 @@ struct Surface
     }
     void fit() noexcept
     {
-        int w = 0, h = 0;
         presentation_dirty = true;
-        glfwGetFramebufferSize(window, &w, &h);
-        controller->fit_to_output(w, h);
+        controller->fit_to_output(framebuffer_width, framebuffer_height);
     }
     static void key(GLFWwindow* w, int key, int, int action, int) noexcept
     {
@@ -959,7 +971,14 @@ int run(int argc, char** argv)
                                  controller);
         }
     }
-    Surface surface{&controller, window.get()};
+    Surface surface{&controller};
+    // On X11 these two synchronous queries each require a round trip. Track
+    // logical and pixel dimensions separately, including scale-only changes.
+    glfwSetWindowUserPointer(window.get(), &surface);
+    glfwSetWindowSizeCallback(window.get(), Surface::window_size);
+    glfwSetFramebufferSizeCallback(window.get(), Surface::framebuffer_size);
+    glfwGetWindowSize(window.get(), &surface.logical_width, &surface.logical_height);
+    glfwGetFramebufferSize(window.get(), &surface.framebuffer_width, &surface.framebuffer_height);
     player::BackendUiRenderer ui_renderer;
     ui::Context ui_context;
     ui::FpsOverlay fps_overlay;
@@ -975,9 +994,7 @@ int run(int argc, char** argv)
     bool ui_ready = false;
     if (assets_mode)
     {
-        int fw = 0, fh = 0;
-        glfwGetFramebufferSize(window.get(), &fw, &fh);
-        if (!ui_renderer.init(o.backend, fw, fh
+        if (!ui_renderer.init(o.backend, surface.framebuffer_width, surface.framebuffer_height
 #if defined(NEKOMOTE_HAS_VULKAN)
                               ,
                               vk_ctx_ptr
@@ -1014,7 +1031,7 @@ int run(int argc, char** argv)
         }
         else
         {
-            ui_icon.x = static_cast<float>(fw) - 60;
+            ui_icon.x = static_cast<float>(surface.framebuffer_width) - 60;
             ui_icon.y = 16;
         }
         if (controller.config().sidebar_position_saved && controller.config().sidebar_free)
@@ -1028,9 +1045,7 @@ int run(int argc, char** argv)
         surface.ui_icon = &ui_icon;
         surface.ui_sidebar = &ui_sidebar;
     }
-    int initial_width = 0, initial_height = 0;
-    glfwGetFramebufferSize(window.get(), &initial_width, &initial_height);
-    controller.set_output_size(initial_width, initial_height);
+    controller.set_output_size(surface.framebuffer_width, surface.framebuffer_height);
     if (o.fit && !assets_mode)
     {
         controller.prepare_frame();
@@ -1081,7 +1096,6 @@ int run(int argc, char** argv)
     int current_fps_limit = o.fps > 0 ? o.fps : controller.config().fps;
     if (o.capture.empty())
     {
-        glfwSetWindowUserPointer(window.get(), &surface);
         glfwSetWindowRefreshCallback(window.get(), Surface::refresh);
         glfwSetCursorPosCallback(window.get(), Surface::move);
         glfwSetCursorEnterCallback(window.get(), Surface::enter);
@@ -1169,8 +1183,8 @@ int run(int argc, char** argv)
                     if (bg_index >= 0 &&
                         bg_index < static_cast<int>(controller.catalog().backgrounds.size()))
                         bg_path = controller.background_path(bg_index);
-                    int width = 0, height = 0;
-                    glfwGetFramebufferSize(window.get(), &width, &height);
+                    const int width = surface.framebuffer_width;
+                    const int height = surface.framebuffer_height;
                     std::optional<GpuCandidate> ready;
                     try
                     {
@@ -1246,8 +1260,9 @@ int run(int argc, char** argv)
         const auto now = Clock::now();
         const auto elapsed = std::chrono::duration<double>(now - previous).count();
         previous = now;
-        int w = 0, h = 0;
-        glfwGetFramebufferSize(window.get(), &w, &h);
+        glfwGetFramebufferSize(window.get(), &surface.framebuffer_width,
+                               &surface.framebuffer_height);
+        const int w = surface.framebuffer_width, h = surface.framebuffer_height;
         const bool unavailable = w <= 0 || h <= 0;
         if (unavailable != surface.output_unavailable)
         {
@@ -1531,8 +1546,16 @@ int run(int argc, char** argv)
             {
                 int logical_width = 0, logical_height = 0;
                 glfwGetWindowSize(window.get(), &logical_width, &logical_height);
-                if (logical_width == 640 && logical_height == 800)
+                if (logical_width == 640 && logical_height == 800 &&
+                    surface.logical_width == logical_width &&
+                    surface.logical_height == logical_height)
                 {
+                    // Check both units at a non-central point after the real
+                    // resize, including fractional display scale factors.
+                    const auto point = surface.point(160, 600);
+                    if (point.x != -static_cast<float>(w) * .25f ||
+                        point.y != static_cast<float>(h) * .25f)
+                        throw std::runtime_error("stale pointer scale after window resize");
                     Surface::key(window.get(), GLFW_KEY_F, 0, GLFW_PRESS, 0);
                 }
                 else if (Clock::now() < resize_deadline)
@@ -1714,6 +1737,8 @@ int run(int argc, char** argv)
     glfwSetKeyCallback(window.get(), nullptr);
     glfwSetWindowRefreshCallback(window.get(), nullptr);
     glfwSetWindowIconifyCallback(window.get(), nullptr);
+    glfwSetWindowSizeCallback(window.get(), nullptr);
+    glfwSetFramebufferSizeCallback(window.get(), nullptr);
     glfwSetWindowUserPointer(window.get(), nullptr);
     return 0;
 }

@@ -195,21 +195,20 @@ static Host g_host;
 /* GLFW callbacks                                                     */
 /* ------------------------------------------------------------------ */
 
-static int output_position(GLFWwindow* w, double* x, double* y)
+static int output_position(double* x, double* y)
 {
-    int width = 0, height = 0, output_width = 0, output_height = 0;
-    glfwGetWindowSize(w, &width, &height);
-    glfwGetFramebufferSize(w, &output_width, &output_height);
-    if (width <= 0 || height <= 0 || output_width <= 0 || output_height <= 0)
+    if (g_host.win_width <= 0 || g_host.win_height <= 0 || g_host.fb_width <= 0 ||
+        g_host.fb_height <= 0)
         return 0;
-    *x *= (double)output_width / width;
-    *y *= (double)output_height / height;
+    *x *= (double)g_host.fb_width / g_host.win_width;
+    *y *= (double)g_host.fb_height / g_host.win_height;
     return 1;
 }
 
 static void on_cursor_pos(GLFWwindow* w, double x, double y)
 {
-    if (!output_position(w, &x, &y))
+    (void)w;
+    if (!output_position(&x, &y))
         return;
     nekomote_wallpaper_pointer_move(g_host.wp, x, y, (uint64_t)(glfwGetTime() * 1000.0));
 }
@@ -220,7 +219,7 @@ static void on_cursor_enter(GLFWwindow* w, int entered)
     {
         double x = 0, y = 0;
         glfwGetCursorPos(w, &x, &y);
-        if (output_position(w, &x, &y))
+        if (output_position(&x, &y))
             nekomote_wallpaper_pointer_enter(g_host.wp, x, y);
     }
     else
@@ -260,12 +259,19 @@ static void on_key(GLFWwindow* w, int key, int scancode, int action, int modifie
     nekomote_wallpaper_key(g_host.wp, ak, ma);
 }
 
+// Logical size and framebuffer size can change independently.
+static void on_window_size(GLFWwindow* w, int width, int height)
+{
+    (void)w;
+    g_host.win_width = width;
+    g_host.win_height = height;
+}
+
 static void on_framebuffer_size(GLFWwindow* w, int width, int height)
 {
     (void)w;
     g_host.fb_width = width;
     g_host.fb_height = height;
-    glfwGetWindowSize(w, &g_host.win_width, &g_host.win_height);
     nekomote_wallpaper_set_output_size(g_host.wp, width, height);
 }
 
@@ -739,6 +745,7 @@ int main(int argc, char** argv)
         glfwSetMouseButtonCallback(window, on_mouse_button);
         glfwSetScrollCallback(window, on_scroll);
         glfwSetKeyCallback(window, on_key);
+        glfwSetWindowSizeCallback(window, on_window_size);
         glfwSetFramebufferSizeCallback(window, on_framebuffer_size);
     }
 
