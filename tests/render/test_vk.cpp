@@ -348,6 +348,38 @@ TEST_CASE("Vulkan target clear preserve and top-left atlas coordinates match Ope
     REQUIRE(pixel(images.second, 52, 16)[0] > 240);
 }
 
+TEST_CASE("Large atlas uploads preserve every row and the partial final strip",
+          "[gpu][vulkan][atlas]")
+{
+    // Odd stride and dimensions, with three output samples at texel centres.
+    // Use an independently generated reference so the backends cannot agree
+    // merely because they both repeated or skipped the same rows.
+    constexpr int columns = 3, block = 515, height = 1627;
+    ImageRgba8 atlas{columns * block, height, {}}, expected{columns, height, {}};
+    atlas.pixels.resize(static_cast<std::size_t>(atlas.width) * height * 4);
+    auto* out = atlas.pixels.data();
+    for (int y = 0; y < height; ++y)
+    {
+        for (int x = 0; x < columns; ++x)
+        {
+            const std::array<std::uint8_t, 4> colour{static_cast<std::uint8_t>(x * 100),
+                                                     static_cast<std::uint8_t>((y * 71) % 256),
+                                                     static_cast<std::uint8_t>(y / 8), 255};
+            expected.pixels.insert(expected.pixels.end(), colour.begin(), colour.end());
+            for (int i = 0; i < block; ++i)
+                out = std::copy(colour.begin(), colour.end(), out);
+        }
+    }
+    Fixture f;
+    f.upload(TextureId{1}, atlas);
+    const auto vertices = quad(0, 0, columns, height, 0, 0, 1, 1);
+    const std::array<DrawCommand, 1> commands{{{TextureId{1}, 0, 6, BlendMode::Over}}};
+    f.draw({vertices, std::span(kIndices).first(6), commands}, {}, columns, height);
+    const auto images = f.capture();
+    require_same_picture(expected, images.first);
+    require_same_picture(expected, images.second);
+}
+
 TEST_CASE("Vulkan protected composition keeps translated and mirrored edges over a backdrop",
           "[gpu][vulkan]")
 {

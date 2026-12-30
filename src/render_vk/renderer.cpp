@@ -489,9 +489,14 @@ struct Renderer::Impl
             image.pixels.size() !=
                 static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4)
             throw std::runtime_error("invalid or unsupported texture dimensions");
-        auto staging = create_mapped_buffer(ctx.device, ctx.physical_device, image.pixels.size(),
+        // Large atlases can otherwise duplicate the full image in host-visible
+        // memory. The graphics queue supports copies of any number of RGBA rows.
+        constexpr std::size_t kStagingBytes = 4 * 1024 * 1024;
+        const auto pitch = static_cast<std::size_t>(image.width) * 4;
+        const auto rows = std::clamp<std::size_t>(kStagingBytes / pitch, 1,
+                                                  static_cast<std::size_t>(image.height));
+        auto staging = create_mapped_buffer(ctx.device, ctx.physical_device, rows * pitch,
                                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(staging.mapped_data, image.pixels.data(), image.pixels.size());
         VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         const auto limit = shared->renderable_atlas_limit;
         if (static_cast<std::uint32_t>(image.width) <= limit.width &&
@@ -499,18 +504,32 @@ struct Renderer::Impl
             usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         auto result = create_image(ctx.device, ctx.physical_device, image.width, image.height,
                                    VK_FORMAT_R8G8B8A8_UNORM, usage);
-        const auto upload_commands = begin_one_time_commands(ctx.device, upload_pool);
-        record_image_barrier(upload_commands, result.handle, VK_IMAGE_LAYOUT_UNDEFINED,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {static_cast<std::uint32_t>(image.width),
-                            static_cast<std::uint32_t>(image.height), 1};
-        vkCmdCopyBufferToImage(upload_commands, staging.handle, result.handle,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        record_image_barrier(upload_commands, result.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        end_one_time_commands(ctx.device, ctx.graphics_queue, upload_pool, upload_commands);
+        // The fence for each transfer protects reuse of the mapped storage.
+        // The image stays in TRANSFER_DST across all disjoint row copies.
+        for (int y = 0; y < image.height;)
+        {
+            const int height = std::min(static_cast<int>(rows), image.height - y);
+            std::memcpy(staging.mapped_data,
+                        image.pixels.data() + static_cast<std::size_t>(y) * pitch,
+                        static_cast<std::size_t>(height) * pitch);
+            const auto upload_commands = begin_one_time_commands(ctx.device, upload_pool);
+            if (y == 0)
+                record_image_barrier(upload_commands, result.handle, VK_IMAGE_LAYOUT_UNDEFINED,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageOffset.y = y;
+            copy.imageExtent = {static_cast<std::uint32_t>(image.width),
+                                static_cast<std::uint32_t>(height), 1};
+            vkCmdCopyBufferToImage(upload_commands, staging.handle, result.handle,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            y += height;
+            if (y == image.height)
+                record_image_barrier(upload_commands, result.handle,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            end_one_time_commands(ctx.device, ctx.graphics_queue, upload_pool, upload_commands);
+        }
         return result;
     }
 };
