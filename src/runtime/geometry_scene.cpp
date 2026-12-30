@@ -707,6 +707,7 @@ struct MorphPose
 {
     const model::MorphMesh& mesh;
     std::array<float, model::kMaxMorphRank> weights;
+    std::uint32_t active_rank{0};
 
     // The node owns one immutable mesh. A cursor can survive a branch
     // switch, but both time bounds must still agree on re-entry.
@@ -760,22 +761,36 @@ struct MorphPose
             weights[k] = left + (column(last) - left) * t;
             bit += width;
         }
+        // The original rank remains the stride between vertices. Trim only
+        // the zero suffix of this pose after interpolation.
+        active_rank = m.rank;
+        while (active_rank && weights[active_rank - 1] == 0)
+            --active_rank;
     }
     // Interleave independent vertices to hide the dependency chain of a
     // long basis sum. Each coordinate retains its original accumulation order.
     template <std::size_t Count>
     std::array<Vec2, Count> points(std::size_t first) const noexcept
     {
-        std::array<Vec2, Count> result;
+        // Process both coordinates of a vertex together. Explicit component
+        // loads keep the asset alignment and the order of each sum unchanged.
+        using Coordinates [[gnu::vector_size(2 * sizeof(float))]] = float;
+        std::array<Coordinates, Count> sums;
         for (std::size_t j = 0; j < Count; ++j)
-            result[j] = {mesh.positions[2 * (first + j)], mesh.positions[2 * (first + j) + 1]};
-        for (std::size_t k = 0; k < mesh.rank; ++k)
+        {
+            const auto index = 2 * (first + j);
+            sums[j] = Coordinates{mesh.positions[index], mesh.positions[index + 1]};
+        }
+        for (std::size_t k = 0; k < active_rank; ++k)
             for (std::size_t j = 0; j < Count; ++j)
             {
                 const auto index = 2 * ((first + j) * mesh.rank + k);
-                result[j].x += mesh.deltas[index] * weights[k];
-                result[j].y += mesh.deltas[index + 1] * weights[k];
+                const Coordinates delta{mesh.deltas[index], mesh.deltas[index + 1]};
+                sums[j] += delta * weights[k];
             }
+        std::array<Vec2, Count> result;
+        for (std::size_t j = 0; j < Count; ++j)
+            result[j] = {sums[j][0], sums[j][1]};
         return result;
     }
 };

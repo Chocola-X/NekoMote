@@ -4633,6 +4633,63 @@ TEST_CASE("Geometry capacity covers changing atlas aspect ratios without frame a
     REQUIRE(varying_instance.frame().vertices.empty());
 }
 
+TEST_CASE("Morph vertices and atlas samples agree across zero and signed weight columns",
+          "[runtime][scene]")
+{
+    auto input = rig();
+    auto& part = input.parts[1].layers[0];
+    part.type = kMorphLayer;
+    part.mesh_division = 0;
+    part.parameterize = field(0);
+    part.parameter = {{"phase", 0, 3, 3, 0, true}};
+    MorphMesh mesh;
+    // Nine vertices exercise complete groups and the single-vertex path, also
+    // used when projecting a touch point from an arbitrary atlas triangle.
+    for (int i = 0; i < 9; ++i)
+    {
+        const float x = static_cast<float>(i % 3);
+        const float y = static_cast<float>(i / 3);
+        const float n = static_cast<float>(i + 1);
+        mesh.positions.insert(mesh.positions.end(), {x * 4, y * 2});
+        mesh.uv.insert(mesh.uv.end(), {x / 2, y / 2});
+        mesh.deltas.insert(mesh.deltas.end(), {n, 1, 1, -n, -n, 2 * n});
+    }
+    mesh.indices = {0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4, 3, 4, 7, 3, 7, 6, 4, 5, 8, 4, 8, 7};
+    mesh.rank = 3;
+    mesh.weight_bits = {4, 4, 4};
+    mesh.times = {0, 1, 2, 3};
+    // (2, -1, 3), (0, 1, -3), (0, 0, 0), (1, 0, 2).
+    mesh.weights = {0xf2, 3, 0x10, 0x0d, 0, 0, 1, 2, 0, 0};
+    part.morph = std::make_shared<const MorphMesh>(std::move(mesh));
+    const auto compiled = runtime::compile_geometry_scene(input);
+    REQUIRE(compiled.scene);
+    runtime::GeometryInstance instance(*compiled.scene);
+    const auto phase = compiled.scene->find_variable("phase");
+    const auto check = [&](float time, Vec2 offset, Vec2 step)
+    {
+        REQUIRE(instance.set_parameter(phase, time));
+        REQUIRE(instance.evaluate());
+        REQUIRE(instance.build_frame());
+        const auto frame = instance.frame();
+        REQUIRE(frame.vertices.size() == 9);
+        REQUIRE(instance.primitives().size() == 1);
+        const auto id = instance.primitives().front().node;
+        for (std::size_t i = 0; i < frame.vertices.size(); ++i)
+        {
+            CAPTURE(time, i);
+            const Vec2 atlas{4 * static_cast<float>(i % 3), 2 * static_cast<float>(i / 3)};
+            const auto expected = Vec2{12, 23} + atlas + offset + step * static_cast<float>(i + 1);
+            near({frame.vertices[i].x, frame.vertices[i].y}, expected);
+            near(instance.sample_atlas_point(id, atlas), expected);
+        }
+    };
+    check(0, {-1, 2}, {-1, 7});
+    check(0.5f, {0, 1}, {1, 0});
+    check(2, {}, {});
+    check(3, {0, 1}, {-1, 4});
+    check(1, {1, 0}, {3, -7});
+}
+
 TEST_CASE("Morph weights follow exact keys, nearby frames and large seeks across branches",
           "[runtime][scene]")
 {
