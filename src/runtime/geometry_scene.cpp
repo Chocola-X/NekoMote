@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <map>
@@ -949,16 +950,20 @@ namespace
 struct GridCoverage
 {
     std::pair<int, int> dimensions{};
-    // Top-left vertex of each retained cell in the original row-major order.
-    std::vector<std::uint32_t> cells;
+    // grid() bounds (nx + 1) + ny by kMaximumMeshDivision + 4. Every
+    // top-left offset in row-major order is smaller than (nx + 1) * ny.
+    static constexpr int kMaxSum = kMaximumMeshDivision + 4;
+    static_assert(kMaxSum * kMaxSum / 4 <= std::numeric_limits<std::uint16_t>::max());
+    std::vector<std::uint16_t> cells;
 };
 
 GridCoverage sprite_coverage(const model::IconRect& rect, std::pair<int, int> dimensions,
-                             const AtlasView& atlas)
+                             const AtlasView& atlas, std::vector<std::uint16_t>& occupied_cells)
 {
     const auto& image = atlas.image;
     const auto [nx, ny] = dimensions;
     GridCoverage result{dimensions, {}};
+    occupied_cells.clear();
     // Expand on both sides for bilinear filtering and Float32 UV rounding.
     // Reject out-of-atlas rectangles before converting any coordinate to int.
     const auto transform = atlas.region.texel_transform(image.width, image.height);
@@ -983,14 +988,37 @@ GridCoverage sprite_coverage(const model::IconRect& rect, std::pair<int, int> di
             image.height, static_cast<int>(std::ceil(edge(rect.top, rect.height, y + 1, ny))) -
                               atlas.region.top + border);
         const auto stride = static_cast<std::size_t>(image.width) * 4;
+        if (left >= right || top >= bottom)
+            return false;
+        const int middle_y = top + (bottom - top) / 2;
+        const int middle_x = left + (right - left) / 2;
+        // A hit proves coverage. A miss still requires the entire rectangle,
+        // including the two-texel filter margin.
+        const auto alpha_at = [&](int column, int row)
+        {
+            return image.pixels[static_cast<std::size_t>(row) * stride +
+                                static_cast<std::size_t>(column) * 4 + 3];
+        };
+        if (alpha_at(middle_x, middle_y) || alpha_at(left, top) || alpha_at(right - 1, top) ||
+            alpha_at(left, bottom - 1) || alpha_at(right - 1, bottom - 1))
+            return true;
         for (int row = top; row < bottom; ++row)
         {
             const auto offset = static_cast<std::size_t>(row) * stride;
-            // A row reduction lets the compiler test multiple RGBA pixels at once.
-            std::uint8_t alpha = 0;
+            // Reduce full RGBA words without alignment or aliasing assumptions.
+            // Read the fourth byte in memory order on either endian.
+            std::uint32_t combined = 0;
             for (int column = left; column < right; ++column)
-                alpha |= image.pixels[offset + static_cast<std::size_t>(column) * 4 + 3];
-            if (alpha != 0)
+            {
+                std::uint32_t rgba;
+                std::memcpy(&rgba,
+                            image.pixels.data() + offset + static_cast<std::size_t>(column) * 4,
+                            sizeof(rgba));
+                combined |= rgba;
+            }
+            std::array<std::uint8_t, 4> channels;
+            std::memcpy(channels.data(), &combined, sizeof(combined));
+            if (channels[3] != 0)
                 return true;
         }
         return false;
@@ -998,9 +1026,9 @@ GridCoverage sprite_coverage(const model::IconRect& rect, std::pair<int, int> di
     for (int y = 0; y < ny; ++y)
         for (int x = 0; x < nx; ++x)
             if (occupied(x, y))
-                result.cells.push_back(static_cast<std::uint32_t>(y * (nx + 1) + x));
-    if (result.cells.size() == static_cast<std::size_t>(nx * ny))
-        return {dimensions, {}};
+                occupied_cells.push_back(static_cast<std::uint16_t>(y * (nx + 1) + x));
+    if (occupied_cells.size() != static_cast<std::size_t>(nx * ny))
+        result.cells = occupied_cells;
     return result;
 }
 } // namespace
@@ -1096,6 +1124,9 @@ struct GeometryInstance::Impl
         // Bound work and storage even for many keys aliasing large rectangles.
         // Other resolutions and unplanned sprites retain their original grid.
         std::size_t remaining_cells = scene.index_capacity / 6;
+        // Reuse the scratch list across sprites. Fully occupied grids
+        // need no stored offsets and the others keep only their exact size.
+        std::vector<std::uint16_t> occupied_cells;
         std::size_t remaining_pixels = 0;
         for (const auto& atlas : atlases)
             remaining_pixels += atlas.image.pixels.size() / 4;
@@ -1123,7 +1154,8 @@ struct GeometryInstance::Impl
                     continue;
                 remaining_cells -= cells;
                 remaining_pixels -= static_cast<std::size_t>(area);
-                coverage[id] = sprite_coverage(r.rect, dimensions, atlases[r.texture.value - 1]);
+                coverage[id] = sprite_coverage(r.rect, dimensions, atlases[r.texture.value - 1],
+                                               occupied_cells);
             }
         }
     }

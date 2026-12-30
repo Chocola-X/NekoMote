@@ -722,6 +722,25 @@ TEST_CASE("Transparent cells respect filtering, placement and sprite changes", "
         REQUIRE(frame.commands[0].index_count == 96);
         REQUIRE(frame.commands[1].index_count == 96);
     }
+    SECTION("the last grid cell at maximum subdivision retains both corners")
+    {
+        input.parts[1].layers[0].mesh_division = 256;
+        auto compiled = runtime::compile_geometry_scene(input);
+        REQUIRE(compiled.scene);
+        ImageRgba8 image{64, 32, std::vector<std::uint8_t>(64 * 32 * 4)};
+        image.pixels[(31 * 64 + 31) * 4 + 3] = 255;
+        const runtime::AtlasView atlas{image, {}};
+        runtime::GeometryInstance instance(*compiled.scene, {&atlas, 1});
+        REQUIRE(instance.evaluate());
+        REQUIRE(instance.build_frame());
+        const auto frame = instance.frame();
+        REQUIRE(frame.vertices.size() == 130 * 130);
+        REQUIRE(frame.indices.size() >= 6);
+        REQUIRE(frame.indices.size() < 129 * 129 * 6);
+        REQUIRE(frame.indices[frame.indices.size() - 2] == frame.vertices.size() - 1);
+        REQUIRE(frame.indices.back() == frame.vertices.size() - 2);
+    }
+
     SECTION("nearest alpha across a cell boundary is retained after cropping")
     {
         input.textures.front().width = 72;
@@ -729,6 +748,13 @@ TEST_CASE("Transparent cells respect filtering, placement and sprite changes", "
         auto compiled = runtime::compile_geometry_scene(input);
         REQUIRE(compiled.scene);
         ImageRgba8 image{64, 32, std::vector<std::uint8_t>(64 * 32 * 4)};
+        // Nonzero RGB alone must not count as coverage, even on the fast path.
+        for (std::size_t offset = 0; offset < image.pixels.size(); offset += 4)
+        {
+            image.pixels[offset] = 255;
+            image.pixels[offset + 1] = 1;
+            image.pixels[offset + 2] = 255;
+        }
         // Source (8, 8) and (55, 23) each touch four cells. Even alpha 1 counts.
         image.pixels[(4 * 64 + 4) * 4 + 3] = 1;
         image.pixels[(19 * 64 + 51) * 4 + 3] = 255;
