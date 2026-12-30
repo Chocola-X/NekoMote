@@ -82,14 +82,14 @@ void write_atomic(const std::filesystem::path& path, const nlohmann::json& docum
     const auto resolved = std::filesystem::absolute(path).lexically_normal();
     std::filesystem::create_directories(resolved.parent_path());
     const auto content = document.dump(2) + "\n";
-    auto pattern =
-        (resolved.parent_path() / ("." + resolved.filename().string() + ".XXXXXX")).string();
-    std::vector<char> temporary(pattern.begin(), pattern.end());
-    temporary.push_back('\0');
+    std::string name{"."};
+    name += resolved.filename().string();
+    name += ".XXXXXX";
+    auto temporary = (resolved.parent_path() / name).string();
     const int fd = ::mkstemp(temporary.data());
     if (fd < 0)
         throw std::system_error(errno, std::generic_category(),
-                                "cannot create config temporary " + pattern);
+                                "cannot create config temporary for " + resolved.string());
     struct Pending
     {
         int fd;
