@@ -51,7 +51,13 @@ if draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"; then
         exit 1
     fi
 else
-    gh release create "$TAG" --verify-tag --draft --title "NekoMote $TAG" --generate-notes
+    notes_file="$TOOLS_DIR/../docs/releases/$TAG.md"
+    notes_args=()
+    if [[ -f "$notes_file" ]]; then
+        notes_args=(--notes-file "$notes_file")
+    fi
+    gh release create "$TAG" --verify-tag --draft --title "NekoMote $TAG" \
+        --generate-notes "${notes_args[@]}"
 fi
 gh release upload "$TAG" "${ASSETS[@]}" --clobber
 # An upload failure leaves a draft, never a publicly incomplete release.

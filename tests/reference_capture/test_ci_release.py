@@ -37,6 +37,13 @@ class ReleaseTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        tools = self.root / "tools"
+        tools.mkdir()
+        self.script = tools / SCRIPT.name
+        self.script.write_bytes(SCRIPT.read_bytes())
+        (tools / "plasma_distribution.py").symlink_to(SCRIPT.with_name("plasma_distribution.py"))
+        self.notes = self.root / "docs/releases/v0.5.0.md"
+        self.notes.parent.mkdir(parents=True)
         self.assets = self.root / "packages"
         self.assets.mkdir()
         for name in ARCHIVES:
@@ -101,7 +108,7 @@ elif operation == ["release", "upload"] and os.environ.get("MOCK_GH_UPLOAD_FAIL"
             hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\n")
 
     def run_release(self, tag="v0.5.0"):
-        return subprocess.run(["bash", str(SCRIPT), tag, str(self.assets)],
+        return subprocess.run(["bash", str(self.script), tag, str(self.assets)],
                               env=self.env, capture_output=True, text=True)
 
     def calls(self):
@@ -110,6 +117,7 @@ elif operation == ["release", "upload"] and os.environ.get("MOCK_GH_UPLOAD_FAIL"
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def test_complete_set_is_uploaded_before_publishing(self):
+        self.notes.with_name("v0.5.1.md").write_text("Another version")
         result = self.run_release()
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls()
@@ -117,16 +125,29 @@ elif operation == ["release", "upload"] and os.environ.get("MOCK_GH_UPLOAD_FAIL"
         self.assertIn("--draft", calls[1])
         self.assertIn("--verify-tag", calls[1])
         self.assertIn("--generate-notes", calls[1])
+        self.assertNotIn("--notes-file", calls[1])
         expected = {f"{name}{suffix}" for name in ARCHIVES
                     for suffix in ("", ".sha256")}
         self.assertEqual(set(calls[2][3:-1]), expected)
         self.assertIn("--draft=false", calls[3])
 
+    def test_matching_notes_supplement_github_generated_notes(self):
+        self.notes.write_text("## Highlights\n\nRelease notes\n")
+        result = self.run_release()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = self.calls()[1]
+        self.assertEqual(create[:3], ["release", "create", "v0.5.0"])
+        self.assertIn("--generate-notes", create)
+        path = Path(create[create.index("--notes-file") + 1])
+        self.assertEqual(path.resolve(), self.notes)
+
     def test_draft_can_resume_without_creating_another_release(self):
+        self.notes.write_text("## Highlights")
         self.env["MOCK_GH_STATE"] = "draft"
         result = self.run_release()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([call[1] for call in self.calls()], ["view", "upload", "edit"])
+        self.assertNotIn("--notes-file", self.calls()[-1])
 
     def test_published_release_is_never_overwritten(self):
         self.env["MOCK_GH_STATE"] = "published"

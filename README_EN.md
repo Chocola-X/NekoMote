@@ -238,7 +238,7 @@ To uninstall, run `bash install.sh uninstall` from the extracted directory. See 
 
 ## Asset Preparation & Import
 
-The NekoMote runtime strictly consumes **schema 6** compressed binary models (`model.nkm`) and **version 1** interaction sessions (`session.nks.json`).
+The NekoMote runtime uses **schema 6** compressed binary models (`model.nkm`) and **version 2** interaction sessions (`session.nks.json`). For version 1 sessions, run the [one-time migration](docs/asset-format.md#交互会话-v2) on a copy of your assets.
 
 > [!NOTE]
 > **Open Asset Library & Custom Model Support**:
@@ -273,6 +273,16 @@ You can directly clone or download pre-imported, pre-cropped asset packages from
      --output assets/characters --report assets/import-report.json
    python3 tools/import_backgrounds.py --reference-root <unpacked_root> --dest assets
    ```
+
+### Method 3: Convert Live2D Models and Motions (Experimental)
+
+Follow the [Live2D import guide](docs/live2d-import.md) to convert Cubism models with the offline Python tool. [NekoMoteAssets-Yui](https://github.com/Chocola-X/NekoMoteAssets-Yui) walks through the process using Yui from N.E.K.O. It shows how to convert three outfits, group meshes into touch regions, and assign multiple motions for the player to choose from at random.
+
+### Method 4: Create Animated Characters from Reference Art
+
+[NekoMoteAssets-AI-Moe](https://github.com/Chocola-X/NekoMoteAssets-AI-Moe) explores how an AI agent can build characters directly in NekoMote’s model format. The agent used image generation and scripts to fill in hidden details, separate layers, and build deformation meshes, then refined the animations based on human feedback. Try the nine full-body characters to see how hair and clothing overlap, how the eyes follow the pointer, and how each character responds to touch.
+
+See the [model authoring guide](docs/model-authoring.md) for the steps from layer separation and rigging to interaction and testing.
 
 ### Asset Directory Structure
 

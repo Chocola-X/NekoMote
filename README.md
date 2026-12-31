@@ -238,8 +238,6 @@ gnome-extensions prefs nekomote@nekopara.uk
 
 ## 资产准备与导入
 
-从角色设计稿制作新模型，请先读[从正视图制作动态立绘](docs/model-authoring.md)，了解拆层、绑定、交互和验收流程。
-
 NekoMote 运行时只接受当前 **schema 6** 压缩二进制模型（`model.nkm`）与 **version 2** 交互会话（`session.nks.json`）。已有 v1 资产请先在副本上执行[一次性会话迁移](docs/asset-format.md#交互会话-v2)，模型与语音无需重建。
 
 > [!NOTE]
@@ -287,6 +285,14 @@ build/dev/bin/nekomote_player --model experiments/hero/model.nkm \
 ```
 
 播放使用支持三角网格图层的新版 NekoMote，无需 SDK。动作放在其他目录时，在转换命令末尾加 `--motions 目录 --idle 待机动作名`，动作名不含 `.motion3.json`。该目录会替换入口的动作列表，需包含待机。没有动作时会生成默认姿态。加 `--interactions interactions.json` 可按区域绑定动作和可选语音，直接生成交互型号。详见[常见输入情况](docs/live2d-import.md#先按手里的文件选择流程)、[按动作名预览](docs/live2d-import.md#查看清单和单独播放)、[加入资产库](docs/live2d-import.md#放入资产库)和[配置点击反应](docs/live2d-wallpaper.md)。
+
+想跟着真实模型复现转换流程，可以参考 [NekoMoteAssets-Yui](https://github.com/Chocola-X/NekoMoteAssets-Yui)。示例使用 N.E.K.O. 随附的 Yui 模型和动作，演示如何转换三套服装、从网格划分触摸区域，并为同一部位绑定多个随机播放的动作。
+
+### 方式四：从角色设计稿制作动态立绘
+
+[NekoMoteAssets-AI-Moe](https://github.com/Chocola-X/NekoMoteAssets-AI-Moe) 是一次直接按 NekoMote 模型格式制作动态立绘的实验。Agent 从角色设定图出发，借助图像生成和脚本补绘遮挡部分、拆分图层、制作变形网格，再根据试玩反馈调整动作。资产包包含 9 位角色的全身立绘，可以观察发丝和衣物的遮挡、视线跟随与触摸反应。
+
+想制作自己的角色，请参考[从正视图制作动态立绘](docs/model-authoring.md)，了解拆层、绑定、交互和验收流程。
 
 ### 规范资产目录结构
 

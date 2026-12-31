@@ -175,8 +175,8 @@ git push origin v0.5.0
 ```
 
 标签必须指向包含发布工作流的提交；标签本身是发布版本，不需要单独更新 CMake 中的
-内部工程版本。发布工作流使用该标签提交内的五个可复用工作流及构建脚本，等待全部
-矩阵任务成功，收集当前 run 的十份归档与各自的 `.sha256` 文件：
+内部工程版本。发布工作流使用该标签提交内的六个可复用工作流及构建脚本，等待全部
+矩阵任务成功，收集当前 run 的十二份归档与各自的 `.sha256` 文件：
 
 | Release 附件 | 内容 |
 | --- | --- |
@@ -190,15 +190,23 @@ git push origin v0.5.0
 | `nekomote-layer-shell-debian12-aarch64.tar.gz` | Layer-shell ARM64 独立程序 |
 | `nekomote-x11-almalinux8-x86_64.tar.gz` | X11 x86_64 独立程序 |
 | `nekomote-x11-almalinux8-aarch64.tar.gz` | X11 ARM64 独立程序 |
+| `nekomote-gnome45-ubuntu22-x86_64.tar.gz` | GNOME Shell 45+ x86_64 扩展 |
+| `nekomote-gnome45-ubuntu22-aarch64.tar.gz` | GNOME Shell 45+ ARM64 扩展 |
 
-本体、KDE5、KDE6、layer-shell 和 X11 的 ARM64 均使用 `ubuntu-24.04-arm` 原生 runner，在相应架构的
+本体、KDE5、KDE6、layer-shell、X11 和 GNOME 的 ARM64 均使用 `ubuntu-24.04-arm` 原生 runner，在相应架构的
 固定基线镜像中编译。focal 的 Python 和两个镜像中的 Node 下载按架构校验 SHA256；
 不使用 x86 模拟器，不将这些构建工具捆绑进发行包。
 
 发布前检查附件齐全且 SHA256 一致；之后创建 draft、上传全部附件，上传成功后转为
-正式 Release 并设为 Latest，说明由 GitHub 自动生成。构建或校验失败不创建 Release；
+正式 Release 并设为 Latest。构建或校验失败不创建 Release；
 上传失败保留 draft，可从 Actions 重跑。已经公开的同版本不会被覆盖，应使用新标签。
 Release 页面可直接下载归档；Actions 中继续保留各平台测试、审计和失败日志。
+
+发布说明按需编写。在打标签之前把 `docs/releases/<完整标签>.md` 提交到该版本，
+例如 `v0.8.0` 对应 [docs/releases/v0.8.0.md](releases/v0.8.0.md)。
+首次创建草稿时，CI 将该文件的正文放在 GitHub 自动生成的 PR 和贡献者摘要之前。
+没有同名文件时只使用自动摘要。重跑会沿用已有草稿的正文，避免重复添加说明。
+正文中的仓库文件链接请使用带版本标签的完整 GitHub URL，便于从 Release 页面打开。
 
 仅发布 job 获得 `contents: write`，构建 job 仍为只读。使用内置 `GITHUB_TOKEN`，
 无需配置额外 PAT，也不安装或修改桌面。工作流配置依据 GitHub 的
